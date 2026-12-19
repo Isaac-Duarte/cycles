@@ -403,7 +403,7 @@ void eval_surface_bsdf_nee(VkShaderData sd,
         bsdf_pdf += pick_prob * pdf_c;
       }
     }
-    else if (sc.type == VK_BSDF_SHEEN) {
+    else if ((SPEC_SVM_FEATURES & SVM_FEAT_GLOSSY_GLASS) != 0u && sc.type == VK_BSDF_SHEEN) {
       if (cosNO_sc > 0.0) {
         vec3 B = cross(sc.N, sc.T);
         vec3 lo = vec3(dot(sc.T, wo), dot(B, wo), cosNO_sc);
@@ -423,8 +423,9 @@ void eval_surface_bsdf_nee(VkShaderData sd,
         bsdf_pdf += pick_prob * pdf_c;
       }
     }
-    else if (closure_is_glossy(sc.type) || closure_is_glass(sc.type) ||
-             closure_is_refraction(sc.type))
+    else if ((SPEC_SVM_FEATURES & SVM_FEAT_GLOSSY_GLASS) != 0u &&
+             (closure_is_glossy(sc.type) || closure_is_glass(sc.type) ||
+              closure_is_refraction(sc.type)))
     {
       float ax = sc.roughness;
       float ay = sc.alpha_y;
@@ -898,7 +899,7 @@ void main()
   float pick_prob = max(sc.sample_weight, 1e-6) / total_w;
 
   /* BSSRDF entry bounce -> integrator_intersect_subsurface (subsurface.h:85) */
-  if (sc.type == VK_BSDF_BSSRDF) {
+  if ((SPEC_SVM_FEATURES & SVM_FEAT_SSS) != 0u && sc.type == VK_BSDF_BSSRDF) {
     uint next_rng_offset = rng_offset + uint(PRNG_BOUNCE_NUM);
     vec2 rand_sss = path_rng_2D(rng_pixel, sample_idx, next_rng_offset + uint(PRNG_SUBSURFACE_BSDF));
     vec3 sss_wo = vec3(0.0);

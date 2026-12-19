@@ -5,6 +5,8 @@
 #version 460
 #extension GL_EXT_ray_query : require
 
+#define SVM_ONLY_REFRACTIVE_BSDF
+#define SVM_NO_SKY
 #include "light.glsl"
 #include "state.glsl"
 #include "svm.glsl"
@@ -96,21 +98,32 @@ bool mnee_scene_intersect(vec3 ray_P,
   isect.object = OBJECT_NONE;
   isect.type = PRIMITIVE_NONE;
 
-  if (params.data_ext.integrator.bvh_use_hwrt != 0u) {
+  if (SPEC_USE_HWRT != 0u) {
     if (!bvh_ray_valid(ray_P, ray_D, ray_tmin) || ray_tmin >= ray_tmax) {
       return false;
     }
     U32Buf prim_off_buf = U32Buf(params.arrays.object_prim_offset);
+    int self_local_prim = (self_obj != OBJECT_NONE && self_prim != PRIM_NONE) ?
+                              (self_prim - int(prim_off_buf.v[self_obj])) :
+                              PRIM_NONE;
+    int light_local_prim = (light_obj != OBJECT_NONE && light_prim != PRIM_NONE) ?
+                               (light_prim - int(prim_off_buf.v[light_obj])) :
+                               PRIM_NONE;
     rayQueryEXT rq;
-    rayQueryInitializeEXT(
-        rq, vk_tlas, 0u, PATH_RAY_VISIBILITY_TRANSMIT & 0xFFu, ray_P, ray_tmin, ray_D, ray_tmax);
+    rayQueryInitializeEXT(rq,
+                          vk_tlas,
+                          gl_RayFlagsNoOpaqueEXT,
+                          PATH_RAY_VISIBILITY_TRANSMIT & 0xFFu,
+                          ray_P,
+                          ray_tmin,
+                          ray_D,
+                          ray_tmax);
     while (rayQueryProceedEXT(rq)) {
       if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
         int cand_obj = rayQueryGetIntersectionInstanceIdEXT(rq, false);
-        int cand_prim = int(prim_off_buf.v[cand_obj]) +
-                        rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
-        if ((cand_obj == self_obj && cand_prim == self_prim) ||
-            (cand_obj == light_obj && cand_prim == light_prim))
+        int cand_local = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+        if ((cand_obj == self_obj && cand_local == self_local_prim) ||
+            (cand_obj == light_obj && cand_local == light_local_prim))
         {
           continue;
         }

@@ -74,21 +74,40 @@ void main()
   isect.type = PRIMITIVE_NONE;
 
   bool hit = false;
-  if (params.data_ext.integrator.bvh_use_hwrt != 0u) {
+  if (SPEC_USE_HWRT != 0u) {
     if (bvh_ray_valid(ray_P, ray_D, ray_tmin) && ray_tmin < ray_tmax) {
       U32Buf prim_off_buf = U32Buf(params.arrays.object_prim_offset);
       rayQueryEXT rq;
-      rayQueryInitializeEXT(rq, vk_tlas, 0u, visibility & 0xFFu, ray_P, ray_tmin, ray_D, ray_tmax);
-      while (rayQueryProceedEXT(rq)) {
-        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
-        {
-          int cand_obj = rayQueryGetIntersectionInstanceIdEXT(rq, false);
-          int cand_prim = int(prim_off_buf.v[cand_obj]) +
-                          rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
-          if (cand_obj == last_object && cand_prim == last_prim) {
-            continue;
+      if (last_object == OBJECT_NONE) {
+        /* Primary camera & post-volume scatter rays: opaque fast path (zero candidate suspends) */
+        rayQueryInitializeEXT(
+            rq, vk_tlas, gl_RayFlagsOpaqueEXT, visibility & 0xFFu, ray_P, ray_tmin, ray_D, ray_tmax);
+        while (rayQueryProceedEXT(rq)) {
+        }
+      }
+      else {
+        int self_local_prim = (last_prim != PRIM_NONE) ?
+                                  (last_prim - int(prim_off_buf.v[last_object])) :
+                                  PRIM_NONE;
+        rayQueryInitializeEXT(rq,
+                              vk_tlas,
+                              gl_RayFlagsNoOpaqueEXT,
+                              visibility & 0xFFu,
+                              ray_P,
+                              ray_tmin,
+                              ray_D,
+                              ray_tmax);
+        while (rayQueryProceedEXT(rq)) {
+          if (rayQueryGetIntersectionTypeEXT(rq, false) ==
+              gl_RayQueryCandidateIntersectionTriangleEXT)
+          {
+            if (rayQueryGetIntersectionInstanceIdEXT(rq, false) == last_object &&
+                rayQueryGetIntersectionPrimitiveIndexEXT(rq, false) == self_local_prim)
+            {
+              continue;
+            }
+            rayQueryConfirmIntersectionEXT(rq);
           }
-          rayQueryConfirmIntersectionEXT(rq);
         }
       }
       if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {

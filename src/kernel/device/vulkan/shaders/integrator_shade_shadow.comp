@@ -5,6 +5,8 @@
 #version 460
 
 #define SVM_NO_SURFACE_BSDF
+#define SVM_NO_SKY
+#define SVM_NO_BUMP_NORMALS
 #include "state.glsl"
 #include "svm.glsl"
 #include "volume.glsl"

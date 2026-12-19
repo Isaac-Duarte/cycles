@@ -17,14 +17,13 @@ layout(set = 0, binding = 3) uniform sampler3D vk_tex3d[];
  * and src/kernel/svm/types.h)
  */
 
-const uint SVM_STACK_SIZE = 64u;
 const uint SVM_STACK_INVALID = 255u;
 const uint SVM_INPUT_STACK_OFFSET_MASK = 0x7FC00000u;
 
-/* Workgroup shared SVM stack: 64 threads * 64 floats = 16 KiB (<= 32 KiB limit).
- * Eliminates per-thread private scratch frame bloat and GLSL array copy-in/copy-out.
- * All shaders including svm.glsl must use local_size_x = 64. */
-shared float s_svm_stack[64][SVM_STACK_SIZE];
+/* Transposed workgroup shared SVM stack: [slot][lane] eliminates 32-way bank
+ * conflicts and specializes depth via SPEC_SVM_STACK_SIZE (e.g. 32 slots = 8 KiB,
+ * doubling AGX3c occupancy). All shaders including svm.glsl must use local_size_x = 64. */
+shared float s_svm_stack[SPEC_SVM_STACK_SIZE][64];
 
 const uint NODE_END = 0u;
 const uint NODE_SHADER_JUMP = 1u;
@@ -946,39 +945,39 @@ vec3 xyz_to_rgb_clamped(vec3 xyz)
 }
 
 /* --------------------------------------------------------------------
- * Shared-Memory SVM Stack Accessors (ZERO array copy overhead)
+ * Transposed Shared-Memory SVM Stack Accessors (conflict-free [slot][lane])
  */
 
 float svm_stack_get(uint off)
 {
-  return (off < SVM_STACK_SIZE) ? s_svm_stack[gl_LocalInvocationID.x][off] : 0.0;
+  return (off < SPEC_SVM_STACK_SIZE) ? s_svm_stack[off][gl_LocalInvocationID.x] : 0.0;
 }
 
 vec3 svm_stack_get3(uint off)
 {
-  if (off + 2u < SVM_STACK_SIZE) {
+  if (off + 2u < SPEC_SVM_STACK_SIZE) {
     uint lid = gl_LocalInvocationID.x;
-    return vec3(s_svm_stack[lid][off + 0u],
-                s_svm_stack[lid][off + 1u],
-                s_svm_stack[lid][off + 2u]);
+    return vec3(s_svm_stack[off + 0u][lid],
+                s_svm_stack[off + 1u][lid],
+                s_svm_stack[off + 2u][lid]);
   }
   return vec3(0.0);
 }
 
 void svm_stack_set(uint off, float val)
 {
-  if (off < SVM_STACK_SIZE) {
-    s_svm_stack[gl_LocalInvocationID.x][off] = val;
+  if (off < SPEC_SVM_STACK_SIZE) {
+    s_svm_stack[off][gl_LocalInvocationID.x] = val;
   }
 }
 
 void svm_stack_set3(uint off, vec3 val)
 {
-  if (off + 2u < SVM_STACK_SIZE) {
+  if (off + 2u < SPEC_SVM_STACK_SIZE) {
     uint lid = gl_LocalInvocationID.x;
-    s_svm_stack[lid][off + 0u] = val.x;
-    s_svm_stack[lid][off + 1u] = val.y;
-    s_svm_stack[lid][off + 2u] = val.z;
+    s_svm_stack[off + 0u][lid] = val.x;
+    s_svm_stack[off + 1u][lid] = val.y;
+    s_svm_stack[off + 2u][lid] = val.z;
   }
 }
 
@@ -1816,9 +1815,11 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
     case NODE_CLOSURE_HOLDOUT: {
       uint mw_off = nodes.v[offset + 0] & 0xFFu;
       offset += 1;
-      float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : svm_stack_get(mw_off);
-      if (mw > 0.0) {
-        g_svm_has_holdout = true;
+      if ((SPEC_SVM_FEATURES & SVM_FEAT_TRANSPARENT) != 0u) {
+        float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : svm_stack_get(mw_off);
+        if (mw > 0.0) {
+          g_svm_has_holdout = true;
+        }
       }
       break;
     }
@@ -1857,13 +1858,13 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       uint mw_off = nodes.v[offset + 1] & 0xFFu;
       offset += 2;
 #ifdef SVM_NO_SURFACE_BSDF
-      if (ctype == CLOSURE_BSDF_TRANSPARENT_ID) {
+      if (ctype == CLOSURE_BSDF_TRANSPARENT_ID && (SPEC_SVM_FEATURES & SVM_FEAT_TRANSPARENT) != 0u) {
         float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : svm_stack_get(mw_off);
         if (mw > 0.0) {
           g_svm_transparent_weight += max(closure_weight * mw, vec3(0.0));
         }
       }
-      else if (ctype == CLOSURE_BSDF_PRINCIPLED_ID) {
+      else if (ctype == CLOSURE_BSDF_PRINCIPLED_ID && (SPEC_SVM_FEATURES & SVM_FEAT_PRINCIPLED) != 0u) {
         float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : svm_stack_get(mw_off);
         if (mw > 0.0) {
           float alpha = saturatef(svm_load_in_f(nodes.v[offset + 11]));
@@ -1878,6 +1879,139 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
         }
       }
       offset += svm_bsdf_payload_uints(ctype);
+#elif defined(SVM_ONLY_REFRACTIVE_BSDF)
+      float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : svm_stack_get(mw_off);
+      if (ctype == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID ||
+          ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID ||
+          ctype == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID)
+      {
+        vec3 col = max(svm_load_in_v3(nodes, offset + 0), vec3(0.0));
+        float rough = sqr(saturatef(svm_load_in_f(nodes.v[offset + 3])));
+        float aniso = clamp(svm_load_in_f(nodes.v[offset + 4]), -0.99, 0.99);
+        float rot = svm_load_in_f(nodes.v[offset + 5]);
+        float ior_in = max(svm_load_in_f(nodes.v[offset + 6]), 1e-5);
+        uint u9 = nodes.v[offset + 9];
+        uint n_off = u9 & 0xFFu;
+        uint t_off = (u9 >> 8u) & 0xFFu;
+        offset += 10;
+        if (mw > 0.0) {
+          vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
+          if (is_zero_v3(N)) N = sd.N;
+          N = maybe_ensure_valid_specular_reflection(sd, N);
+          vec3 T = vec3(0.0);
+          float ax = rough;
+          float ay = rough;
+          if (t_off != SVM_STACK_INVALID && abs(aniso) > 1e-4) {
+            T = svm_stack_get3(t_off);
+            if (rot != 0.0) {
+              T = rotate_around_axis(T, N, rot * M_2PI_F);
+            }
+            if (aniso < 0.0) {
+              ax = rough / (1.0 + aniso);
+              ay = rough * (1.0 + aniso);
+            }
+            else {
+              ax = rough * (1.0 - aniso);
+              ay = rough / (1.0 - aniso);
+            }
+          }
+          float eta = sd.backfacing ? (1.0 / ior_in) : ior_in;
+          uint btype = (ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID) ?
+                           VK_BSDF_GLASS_BECKMANN :
+                           VK_BSDF_GLASS_GGX;
+          vec3 w_eff = max(closure_weight * mw, vec3(0.0));
+          if (ctype == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID) {
+            w_eff *= vk_ggx_multiscatter_scale(true, ax, ay, eta, dot(sd.wi, N), col);
+          }
+          svm_add_closure_ext(btype,
+                              VK_FRESNEL_DIELECTRIC,
+                              w_eff,
+                              col,
+                              vec3(1.0),
+                              N,
+                              T,
+                              ax,
+                              ay,
+                              eta,
+                              average_v3(w_eff));
+        }
+      }
+      else if (ctype == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID ||
+               ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID)
+      {
+        float alpha = sqr(saturatef(svm_load_in_f(nodes.v[offset + 0])));
+        float ior_in = max(svm_load_in_f(nodes.v[offset + 1]), 1e-5);
+        uint n_off = nodes.v[offset + 2] & 0xFFu;
+        offset += 3;
+        if (mw > 0.0) {
+          vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
+          if (is_zero_v3(N)) N = sd.N;
+          N = maybe_ensure_valid_specular_reflection(sd, N);
+          float eta = sd.backfacing ? (1.0 / ior_in) : ior_in;
+          uint btype = (ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID) ?
+                           VK_BSDF_REFRACTION_BECKMANN :
+                           VK_BSDF_REFRACTION_GGX;
+          svm_add_closure(btype, max(closure_weight * mw, vec3(0.0)), vec3(1.0), N, alpha, eta);
+        }
+      }
+      else if (ctype == CLOSURE_BSDF_PRINCIPLED_ID && (SPEC_SVM_FEATURES & SVM_FEAT_PRINCIPLED) != 0u)
+      {
+        uint dist = nodes.v[offset + 0];
+        float ior_in = max(svm_load_in_f(nodes.v[offset + 1]), 1e-5);
+        float rough = saturatef(svm_load_in_f(nodes.v[offset + 2]));
+        float metallic = saturatef(svm_load_in_f(nodes.v[offset + 5]));
+        float trans_w = saturatef(svm_load_in_f(nodes.v[offset + 6]));
+        vec3 base_col = max(svm_load_in_v3(nodes, offset + 8), vec3(0.0));
+        vec3 clamped_base = min(base_col, vec3(1.0));
+        float opacity = saturatef(svm_load_in_f(nodes.v[offset + 11]));
+        uint u13 = nodes.v[offset + 13];
+        uint n_off = u13 & 0xFFu;
+        uint t_off = (u13 >> 8u) & 0xFFu;
+        vec3 spec_tint = max(svm_load_in_v3(nodes, offset + 14), vec3(0.0));
+        float aniso = saturatef(svm_load_in_f(nodes.v[offset + 18]));
+        float aniso_rot = svm_load_in_f(nodes.v[offset + 19]);
+        offset += 46;
+        if (mw > 0.0 && trans_w > 1e-5) {
+          vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
+          if (is_zero_v3(N)) N = sd.N;
+          vec3 N_spec = maybe_ensure_valid_specular_reflection(sd, N);
+          bool is_multiggx = (dist == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID);
+          float ax = sqr(rough);
+          float ay = sqr(rough);
+          vec3 T = vec3(0.0);
+          if (aniso > 0.0 && t_off != SVM_STACK_INVALID) {
+            T = svm_stack_get3(t_off);
+            float aspect = sqrt(1.0 - aniso * 0.9);
+            ax /= aspect;
+            ay *= aspect;
+            if (aniso_rot != 0.0) {
+              T = rotate_around_axis(T, N, aniso_rot * M_2PI_F);
+            }
+          }
+          float eta = sd.backfacing ? (1.0 / ior_in) : ior_in;
+          vec3 tw_eff = vec3(mw * opacity * (1.0 - metallic) * trans_w);
+          vec3 trans_tint = sqrt(clamped_base);
+          vec3 f0_t = clamp(vec3(F0_from_ior(ior_in)) * spec_tint, vec3(0.0), vec3(1.0));
+          if (is_multiggx) {
+            tw_eff *= vk_ggx_multiscatter_scale(
+                true, ax, ay, eta, max(dot(sd.wi, N_spec), 0.0), trans_tint);
+          }
+          svm_add_closure_ext(VK_BSDF_GLASS_GGX,
+                              VK_FRESNEL_GEN_SCHLICK,
+                              tw_eff,
+                              f0_t,
+                              trans_tint,
+                              N_spec,
+                              T,
+                              ax,
+                              ay,
+                              eta,
+                              average_v3(tw_eff) * max(average_v3(trans_tint), 0.1));
+        }
+      }
+      else {
+        offset += svm_bsdf_payload_uints(ctype);
+      }
 #else
       float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : svm_stack_get(mw_off);
       bool reflective_caustics = (params.data.integrator.caustics_reflective != 0) ||
@@ -1899,10 +2033,11 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
           svm_add_closure(btype, max(closure_weight * mw, vec3(0.0)), col, N, rough, 1.0);
         }
       }
-      else if (ctype == CLOSURE_BSDF_MICROFACET_GGX_ID ||
-               ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_ID ||
-               ctype == CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID ||
-               ctype == CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID)
+      else if ((SPEC_SVM_FEATURES & SVM_FEAT_GLOSSY_GLASS) != 0u &&
+               (ctype == CLOSURE_BSDF_MICROFACET_GGX_ID ||
+                ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_ID ||
+                ctype == CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID ||
+                ctype == CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID))
       {
         vec3 col = max(svm_load_in_v3(nodes, offset + 0), vec3(0.0));
         float rough = sqr(saturatef(svm_load_in_f(nodes.v[offset + 3])));
@@ -1943,9 +2078,10 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
               btype, VK_FRESNEL_NONE, w_eff, col, vec3(1.0), N, T, ax, ay, 1.0, average_v3(w_eff));
         }
       }
-      else if (ctype == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID ||
-               ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID ||
-               ctype == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID)
+      else if ((SPEC_SVM_FEATURES & SVM_FEAT_GLOSSY_GLASS) != 0u &&
+               (ctype == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID ||
+                ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID ||
+                ctype == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID))
       {
         vec3 col = max(svm_load_in_v3(nodes, offset + 0), vec3(0.0));
         float rough = sqr(saturatef(svm_load_in_f(nodes.v[offset + 3])));
@@ -1998,8 +2134,9 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
                               average_v3(w_eff));
         }
       }
-      else if (ctype == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID ||
-               ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID)
+      else if ((SPEC_SVM_FEATURES & SVM_FEAT_GLOSSY_GLASS) != 0u &&
+               (ctype == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID ||
+                ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID))
       {
         float alpha = sqr(saturatef(svm_load_in_f(nodes.v[offset + 0])));
         float ior_in = max(svm_load_in_f(nodes.v[offset + 1]), 1e-5);
@@ -2016,7 +2153,8 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
           svm_add_closure(btype, max(closure_weight * mw, vec3(0.0)), vec3(1.0), N, alpha, eta);
         }
       }
-      else if (ctype == CLOSURE_BSDF_TRANSPARENT_ID) {
+      else if ((SPEC_SVM_FEATURES & SVM_FEAT_TRANSPARENT) != 0u &&
+               ctype == CLOSURE_BSDF_TRANSPARENT_ID) {
         offset += 2;
         if (mw > 0.0) {
           vec3 tw = max(closure_weight * mw, vec3(0.0));
@@ -2035,7 +2173,8 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
               VK_BSDF_TRANSLUCENT, max(closure_weight * mw, vec3(0.0)), vec3(1.0), N, 0.0, 1.0);
         }
       }
-      else if (ctype == CLOSURE_BSDF_SHEEN_ID || ctype == CLOSURE_BSDF_ASHIKHMIN_VELVET_ID) {
+      else if ((SPEC_SVM_FEATURES & SVM_FEAT_GLOSSY_GLASS) != 0u &&
+               (ctype == CLOSURE_BSDF_SHEEN_ID || ctype == CLOSURE_BSDF_ASHIKHMIN_VELVET_ID)) {
         float rough = saturatef(svm_load_in_f(nodes.v[offset + 0]));
         uint n_off = nodes.v[offset + 1] & 0xFFu;
         offset += 2;
@@ -2045,9 +2184,10 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
           svm_setup_sheen(sd, max(closure_weight * mw, vec3(0.0)), N, rough);
         }
       }
-      else if (ctype == CLOSURE_BSSRDF_BURLEY_ID || ctype == CLOSURE_BSSRDF_RANDOM_WALK_ID ||
-               ctype == CLOSURE_BSSRDF_RANDOM_WALK_LEGACY_ID ||
-               ctype == CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID)
+      else if ((SPEC_SVM_FEATURES & SVM_FEAT_SSS) != 0u &&
+               (ctype == CLOSURE_BSSRDF_BURLEY_ID || ctype == CLOSURE_BSSRDF_RANDOM_WALK_ID ||
+                ctype == CLOSURE_BSSRDF_RANDOM_WALK_LEGACY_ID ||
+                ctype == CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID))
       {
         vec3 rad = max(svm_load_in_v3(nodes, offset + 0), vec3(0.0));
         float scale = max(svm_load_in_f(nodes.v[offset + 3]), 0.0);
@@ -2084,7 +2224,9 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
           }
         }
       }
-      else if (ctype == CLOSURE_BSDF_PRINCIPLED_ID) {
+      else if ((SPEC_SVM_FEATURES & SVM_FEAT_PRINCIPLED) != 0u &&
+               ctype == CLOSURE_BSDF_PRINCIPLED_ID)
+      {
         /* Exact Principled BSDF v2 layering (matches src/kernel/svm/closure.h:100-460) */
         uint dist = nodes.v[offset + 0];
         float ior_in = max(svm_load_in_f(nodes.v[offset + 1]), 1e-5);
@@ -2328,7 +2470,8 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
           }
         }
       }
-      else if (ctype == CLOSURE_BSDF_PHYSICAL_CONDUCTOR || ctype == CLOSURE_BSDF_F82_CONDUCTOR) {
+      else if ((SPEC_SVM_FEATURES & SVM_FEAT_GLOSSY_GLASS) != 0u &&
+               (ctype == CLOSURE_BSDF_PHYSICAL_CONDUCTOR || ctype == CLOSURE_BSDF_F82_CONDUCTOR)) {
         vec3 base_or_ior = clamp(svm_load_in_v3(nodes, offset + 1), vec3(0.0), vec3(1.0));
         vec3 edge_or_k = clamp(svm_load_in_v3(nodes, offset + 4), vec3(0.0), vec3(1.0));
         float rough = sqr(saturatef(svm_load_in_f(nodes.v[offset + 7])));
@@ -2536,6 +2679,10 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       break;
     }
     case NODE_TEX_CHECKER: {
+      if ((SPEC_SVM_FEATURES & SVM_FEAT_NOISE_PROCEDURAL) == 0u) {
+        offset += 8;
+        break;
+      }
       vec3 col1 = svm_load_in_v3(nodes, offset + 0);
       vec3 col2 = svm_load_in_v3(nodes, offset + 3);
       float scale = svm_load_in_f(nodes.v[offset + 6]);
@@ -2545,7 +2692,7 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       uint fac_off = (u7 >> 16u) & 0xFFu;
       offset += 8;
 
-      vec3 co = (co_off < SVM_STACK_SIZE) ? svm_stack_get3(co_off) : sd.P;
+      vec3 co = (co_off < SPEC_SVM_STACK_SIZE) ? svm_stack_get3(co_off) : sd.P;
       float f = svm_checker(co * scale);
       if (col_off != SVM_STACK_INVALID) {
         svm_stack_set3(col_off, (f == 1.0) ? col1 : col2);
@@ -2556,6 +2703,10 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       break;
     }
     case NODE_TEX_NOISE: {
+      if ((SPEC_SVM_FEATURES & SVM_FEAT_NOISE_PROCEDURAL) == 0u) {
+        offset += 12;
+        break;
+      }
       uint dims = nodes.v[offset + 0];
       uint ntype = nodes.v[offset + 1];
       bool do_norm = (nodes.v[offset + 2] != 0u);
@@ -2573,7 +2724,7 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       uint col_off = (u11 >> 16u) & 0xFFu;
       offset += 12;
 
-      vec3 v_in = (vec_off < SVM_STACK_SIZE) ? svm_stack_get3(vec_off) : sd.P;
+      vec3 v_in = (vec_off < SPEC_SVM_STACK_SIZE) ? svm_stack_get3(vec_off) : sd.P;
       vec4 p = (dims == 1u) ? vec4(w_in * scale, 0.0, 0.0, 0.0) :
                               vec4(v_in * scale, w_in * scale);
       if (distort != 0.0) {
@@ -2607,6 +2758,10 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       break;
     }
     case NODE_TEX_WAVE: {
+      if ((SPEC_SVM_FEATURES & SVM_FEAT_NOISE_PROCEDURAL) == 0u) {
+        offset += 11;
+        break;
+      }
       uint wtype = nodes.v[offset + 0];
       uint bands_dir = nodes.v[offset + 1];
       uint rings_dir = nodes.v[offset + 2];
@@ -2623,7 +2778,7 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       uint fac_off = (u10 >> 16u) & 0xFFu;
       offset += 11;
 
-      vec3 co = (co_off < SVM_STACK_SIZE) ? svm_stack_get3(co_off) : sd.P;
+      vec3 co = (co_off < SPEC_SVM_STACK_SIZE) ? svm_stack_get3(co_off) : sd.P;
       float f = svm_wave_eval(
           wtype, bands_dir, rings_dir, profile, co * scale, distort, detail, dscale, drough, phase);
       if (fac_off != SVM_STACK_INVALID) {
@@ -2640,6 +2795,10 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
     case NODE_TEX_IMAGE_BOX_DERIVATIVE:
     case NODE_TEX_ENVIRONMENT:
     case NODE_TEX_ENVIRONMENT_DERIVATIVE: {
+      if ((SPEC_SVM_FEATURES & SVM_FEAT_IMAGE_TEX) == 0u) {
+        offset += 7;
+        break;
+      }
       int img_id = int(nodes.v[offset + 0]);
       uint param1 = nodes.v[offset + 1];
       vec3 missing_col = svm_load_in_v3(nodes, offset + 2);
@@ -2654,7 +2813,7 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       bool is_box = (node_type == NODE_TEX_IMAGE_BOX || node_type == NODE_TEX_IMAGE_BOX_DERIVATIVE);
       bool is_env = (node_type == NODE_TEX_ENVIRONMENT ||
                      node_type == NODE_TEX_ENVIRONMENT_DERIVATIVE);
-      vec3 co = (co_off < SVM_STACK_SIZE) ?
+      vec3 co = (co_off < SPEC_SVM_STACK_SIZE) ?
                     svm_stack_get3(co_off) :
                     (is_env ? sd.P : (is_box ? vec3(0.0) : vec3(sd.u, sd.v, 0.0)));
       vec4 missing_rgba = vec4(missing_col, missing_a);
@@ -2757,8 +2916,16 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       uint dir_off = u1 & 0xFFu;
       uint out_off = (u1 >> 8u) & 0xFFu;
       offset += 2;
+#ifdef SVM_NO_SKY
+      offset += (sky_type == 0u || sky_type == 1u) ? 32 : 12;
+      break;
+#else
+      if ((SPEC_SVM_FEATURES & SVM_FEAT_SKY) == 0u) {
+        offset += (sky_type == 0u || sky_type == 1u) ? 32 : 12;
+        break;
+      }
 
-      vec3 dir = (dir_off < SVM_STACK_SIZE) ? safe_normalize(svm_stack_get3(dir_off)) : sd.P;
+      vec3 dir = (dir_off < SPEC_SVM_STACK_SIZE) ? safe_normalize(svm_stack_get3(dir_off)) : sd.P;
       if (sky_type == 0u || sky_type == 1u) {
         float sunphi = uintBitsToFloat(nodes.v[offset + 0]);
         float suntheta = uintBitsToFloat(nodes.v[offset + 1]);
@@ -2828,6 +2995,7 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
         xyz += vk_image_interp_2d(texture_id, vec2(sx, sy), vec4(1.0, 0.0, 1.0, 1.0)).xyz;
         svm_stack_set3(out_off, xyz_to_rgb_clamped(xyz));
       }
+#endif
       break;
     }
     case NODE_CONVERT:
@@ -3255,13 +3423,17 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       break;
     }
     case NODE_TEX_GRADIENT: {
+      if ((SPEC_SVM_FEATURES & SVM_FEAT_NOISE_PROCEDURAL) == 0u) {
+        offset += 2;
+        break;
+      }
       uint gtype = nodes.v[offset + 0];
       uint u1 = nodes.v[offset + 1];
       uint co_off = u1 & 0xFFu;
       uint fac_off = (u1 >> 8u) & 0xFFu;
       uint col_off = (u1 >> 16u) & 0xFFu;
       offset += 2;
-      vec3 p = (co_off < SVM_STACK_SIZE) ? svm_stack_get3(co_off) : sd.P;
+      vec3 p = (co_off < SPEC_SVM_STACK_SIZE) ? svm_stack_get3(co_off) : sd.P;
       float f = 0.0;
       if (gtype == 0u) f = p.x;
       else if (gtype == 1u) { float r = max(p.x, 0.0); f = r * r; }
@@ -3278,6 +3450,10 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       break;
     }
     case NODE_TEX_WHITE_NOISE: {
+      if ((SPEC_SVM_FEATURES & SVM_FEAT_NOISE_PROCEDURAL) == 0u) {
+        offset += 6;
+        break;
+      }
       uint dims = nodes.v[offset + 0];
       vec3 v = svm_load_in_v3(nodes, offset + 1);
       float w = svm_load_in_f(nodes.v[offset + 4]);
@@ -3300,6 +3476,10 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       break;
     }
     case NODE_TEX_MAGIC: {
+      if ((SPEC_SVM_FEATURES & SVM_FEAT_NOISE_PROCEDURAL) == 0u) {
+        offset += 3;
+        break;
+      }
       float scale = svm_load_in_f(nodes.v[offset + 0]);
       float dist = svm_load_in_f(nodes.v[offset + 1]);
       uint u2 = nodes.v[offset + 2];
@@ -3308,13 +3488,17 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       uint col_off = (u2 >> 16u) & 0xFFu;
       uint fac_off = (u2 >> 24u) & 0xFFu;
       offset += 3;
-      vec3 co = (co_off < SVM_STACK_SIZE) ? svm_stack_get3(co_off) : sd.P;
+      vec3 co = (co_off < SPEC_SVM_STACK_SIZE) ? svm_stack_get3(co_off) : sd.P;
       vec3 col = vk_magic_eval(co, scale, depth, dist);
       if (fac_off != SVM_STACK_INVALID) svm_stack_set(fac_off, average_v3(col));
       if (col_off != SVM_STACK_INVALID) svm_stack_set3(col_off, col);
       break;
     }
     case NODE_TEX_BRICK: {
+      if ((SPEC_SVM_FEATURES & SVM_FEAT_NOISE_PROCEDURAL) == 0u) {
+        offset += 19;
+        break;
+      }
       vec3 col1 = svm_load_in_v3(nodes, offset + 0);
       vec3 col2 = svm_load_in_v3(nodes, offset + 3);
       vec3 mortar = svm_load_in_v3(nodes, offset + 6);
@@ -3334,7 +3518,7 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       uint col_off = (u17 >> 24u) & 0xFFu;
       uint fac_off = u18 & 0xFFu;
       offset += 19;
-      vec3 co = (co_off < SVM_STACK_SIZE) ? svm_stack_get3(co_off) : sd.P;
+      vec3 co = (co_off < SPEC_SVM_STACK_SIZE) ? svm_stack_get3(co_off) : sd.P;
       vec2 f2 = vk_brick_eval(
           co * scale, m_size, m_smooth, bias, b_width, r_height, off_amt, off_freq, sq_amt, sq_freq);
       if (f2.y != 1.0) {
@@ -3345,6 +3529,10 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       break;
     }
     case NODE_TEX_VORONOI: {
+      if ((SPEC_SVM_FEATURES & SVM_FEAT_NOISE_PROCEDURAL) == 0u) {
+        offset += 13;
+        break;
+      }
       uint dims = nodes.v[offset + 0];
       uint feature = nodes.v[offset + 1];
       uint metric = nodes.v[offset + 2];
@@ -3367,7 +3555,7 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       uint rad_off = (u12 >> 16u) & 0xFFu;
       offset += 13;
 
-      vec3 co3 = (co_off < SVM_STACK_SIZE) ? svm_stack_get3(co_off) : sd.P;
+      vec3 co3 = (co_off < SPEC_SVM_STACK_SIZE) ? svm_stack_get3(co_off) : sd.P;
       vec4 coord = (dims == 1u) ? vec4(w_in, 0.0, 0.0, 0.0) : vec4(co3, w_in);
       coord *= scale;
 
@@ -3419,6 +3607,14 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
     }
     case NODE_TANGENT:
     case NODE_TANGENT_DERIVATIVE: {
+#ifdef SVM_NO_BUMP_NORMALS
+      offset += 4;
+      break;
+#else
+      if ((SPEC_SVM_FEATURES & SVM_FEAT_BUMP) == 0u) {
+        offset += 4;
+        break;
+      }
       uint dtype = nodes.v[offset + 0];
       uint axis = nodes.v[offset + 1];
       int attr_id = int(nodes.v[offset + 2]);
@@ -3445,9 +3641,18 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
         tang = cross(sd.N, safe_normalize(cross(tang, sd.N)));
       }
       svm_stack_set3(out_off, tang);
+#endif
       break;
     }
     case NODE_NORMAL_MAP: {
+#ifdef SVM_NO_BUMP_NORMALS
+      offset += 10;
+      break;
+#else
+      if ((SPEC_SVM_FEATURES & SVM_FEAT_BUMP) == 0u) {
+        offset += 10;
+        break;
+      }
       uint space = nodes.v[offset + 0];
       int invert_green = int(nodes.v[offset + 1]);
       /* int use_orig = int(nodes.v[offset + 2]); */
@@ -3505,6 +3710,7 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       }
       if (is_zero_v3(N)) N = sd.N;
       svm_stack_set3(out_off, N);
+#endif
       break;
     }
     case NODE_SEPARATE_VECTOR:
@@ -3641,9 +3847,13 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       break;
     }
     case NODE_SET_BUMP: {
-#ifdef SVM_NO_SURFACE_BSDF
+#if defined(SVM_NO_SURFACE_BSDF) || defined(SVM_NO_BUMP_NORMALS)
       offset += 5;
 #else
+      if ((SPEC_SVM_FEATURES & SVM_FEAT_BUMP) == 0u) {
+        offset += 5;
+        break;
+      }
       float scale = svm_load_in_f(nodes.v[offset + 0]);
       float strength = max(svm_load_in_f(nodes.v[offset + 1]), 0.0);
       float bump_fw = uintBitsToFloat(nodes.v[offset + 2]);
@@ -3721,7 +3931,9 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
         vec3 T, B;
         make_orthonormals(N, T, B);
         bool only_local = (ao_flags & NODE_AO_ONLY_LOCAL) != 0u;
-        bool use_hwrt = (params.data_ext.integrator.bvh_use_hwrt != 0u);
+        int self_local_prim = (SPEC_USE_HWRT != 0u && only_local && sd.prim != PRIM_NONE) ?
+                                  (sd.prim - int(U32Buf(params.arrays.object_prim_offset).v[sd.object])) :
+                                  PRIM_NONE;
         int unoccluded = 0;
 
         for (int s = 0; s < ao_samples; ++s) {
@@ -3734,37 +3946,49 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
           vec3 ao_P = ray_offset(sd.P, (dot(D, sd.Ng) >= 0.0) ? sd.Ng : -sd.Ng);
           bool occluded = false;
 
-          if (use_hwrt) {
+          if (SPEC_USE_HWRT != 0u) {
             if (bvh_ray_valid(ao_P, D, 0.0)) {
-              U32Buf prim_off_buf = U32Buf(params.arrays.object_prim_offset);
-              uint mask = only_local ? 0xFFu : (PATH_RAY_VISIBILITY_SHADOW_OPAQUE & 0xFFu);
-              rayQueryEXT rq;
-              rayQueryInitializeEXT(rq,
-                                    vk_tlas,
-                                    gl_RayFlagsTerminateOnFirstHitEXT,
-                                    mask,
-                                    ao_P,
-                                    0.0,
-                                    D,
-                                    ao_dist);
-              while (rayQueryProceedEXT(rq)) {
-                if (rayQueryGetIntersectionTypeEXT(rq, false) ==
-                    gl_RayQueryCandidateIntersectionTriangleEXT)
-                {
-                  int c_obj = rayQueryGetIntersectionInstanceIdEXT(rq, false);
-                  if (only_local && c_obj != sd.object) {
-                    continue;
-                  }
-                  int c_prim = int(prim_off_buf.v[c_obj]) +
-                               rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
-                  if (c_obj == sd.object && c_prim == sd.prim) {
-                    continue;
-                  }
-                  rayQueryConfirmIntersectionEXT(rq);
+              if (!only_local) {
+                /* Opaque visibility-only fast path (ao_P is already ray_offset away from sd.P) */
+                rayQueryEXT rq;
+                rayQueryInitializeEXT(rq,
+                                      vk_tlas,
+                                      gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                                      PATH_RAY_VISIBILITY_SHADOW_OPAQUE & 0xFFu,
+                                      ao_P,
+                                      0.0,
+                                      D,
+                                      ao_dist);
+                while (rayQueryProceedEXT(rq)) {
                 }
+                occluded = (rayQueryGetIntersectionTypeEXT(rq, true) !=
+                            gl_RayQueryCommittedIntersectionNoneEXT);
               }
-              occluded = (rayQueryGetIntersectionTypeEXT(rq, true) !=
-                          gl_RayQueryCommittedIntersectionNoneEXT);
+              else {
+                rayQueryEXT rq;
+                rayQueryInitializeEXT(rq,
+                                      vk_tlas,
+                                      gl_RayFlagsNoOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                                      0xFFu,
+                                      ao_P,
+                                      0.0,
+                                      D,
+                                      ao_dist);
+                while (rayQueryProceedEXT(rq)) {
+                  if (rayQueryGetIntersectionTypeEXT(rq, false) ==
+                      gl_RayQueryCandidateIntersectionTriangleEXT)
+                  {
+                    if (rayQueryGetIntersectionInstanceIdEXT(rq, false) != sd.object ||
+                        rayQueryGetIntersectionPrimitiveIndexEXT(rq, false) == self_local_prim)
+                    {
+                      continue;
+                    }
+                    rayQueryConfirmIntersectionEXT(rq);
+                  }
+                }
+                occluded = (rayQueryGetIntersectionTypeEXT(rq, true) !=
+                            gl_RayQueryCommittedIntersectionNoneEXT);
+              }
             }
           }
           else {
@@ -3809,9 +4033,10 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       if (is_zero_v3(N_in)) N_in = sd.N;
       vec3 N_out = N_in;
 #ifdef SVM_SHADER_RAYTRACE
-      if (radius > 0.0 && num_samples >= 1 && sd.object != OBJECT_NONE) {
+      if ((SPEC_SVM_FEATURES & SVM_FEAT_BUMP) != 0u && radius > 0.0 && num_samples >= 1 &&
+          sd.object != OBJECT_NONE)
+      {
         vec3 sum_N = vec3(0.0);
-        bool use_hwrt = (params.data_ext.integrator.bvh_use_hwrt != 0u);
         for (int s = 0; s < num_samples; ++s) {
           vec3 rnd = path_rng_3D(
               sd.rng_info.x,
@@ -3841,11 +4066,12 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
 
           BvhIntersection hit_i;
           bool got_hit = false;
-          if (use_hwrt) {
+          if (SPEC_USE_HWRT != 0u) {
             if (bvh_ray_valid(ray_P, ray_D, 0.0) && ray_tmax > 0.0) {
               U32Buf prim_off_buf = U32Buf(params.arrays.object_prim_offset);
               rayQueryEXT rq;
-              rayQueryInitializeEXT(rq, vk_tlas, 0u, 0xFFu, ray_P, 0.0, ray_D, ray_tmax);
+              rayQueryInitializeEXT(
+                  rq, vk_tlas, gl_RayFlagsNoOpaqueEXT, 0xFFu, ray_P, 0.0, ray_D, ray_tmax);
               while (rayQueryProceedEXT(rq)) {
                 if (rayQueryGetIntersectionTypeEXT(rq, false) ==
                     gl_RayQueryCandidateIntersectionTriangleEXT)

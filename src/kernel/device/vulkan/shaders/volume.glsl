@@ -16,14 +16,13 @@
  * Borealis AGX3c safe: ZERO pass-by-value arrays, <= 12 KiB shared memory.
  */
 
-const uint VOL_SVM_STACK_SIZE = 48u;
 const uint VOL_SVM_STACK_INVALID = 255u;
 const uint VOL_SVM_INPUT_STACK_OFFSET_MASK = 0x7FC00000u;
 
 #ifdef VULKAN_SHADERS_SVM_GLSL
 #  define VOL_SHARED_STACK s_svm_stack
 #else
-shared float s_vol_stack[64][VOL_SVM_STACK_SIZE];
+shared float s_vol_stack[SPEC_SVM_STACK_SIZE][64];
 #  define VOL_SHARED_STACK s_vol_stack
 #endif
 
@@ -137,39 +136,39 @@ vec3 g_vol_phase_weight[VOL_MAX_PHASES];
 float g_vol_phase_g[VOL_MAX_PHASES];
 
 /* --------------------------------------------------------------------
- * Shared Stack Accessors
+ * Transposed Shared Stack Accessors ([slot][lane] conflict-free)
  */
 
 float vol_stack_get(uint off)
 {
-  return (off < VOL_SVM_STACK_SIZE) ? VOL_SHARED_STACK[gl_LocalInvocationIndex][off] : 0.0;
+  return (off < SPEC_SVM_STACK_SIZE) ? VOL_SHARED_STACK[off][gl_LocalInvocationID.x] : 0.0;
 }
 
 void vol_stack_set(uint off, float val)
 {
-  if (off < VOL_SVM_STACK_SIZE) {
-    VOL_SHARED_STACK[gl_LocalInvocationIndex][off] = val;
+  if (off < SPEC_SVM_STACK_SIZE) {
+    VOL_SHARED_STACK[off][gl_LocalInvocationID.x] = val;
   }
 }
 
 vec3 vol_stack_get3(uint off)
 {
-  if (off + 2u < VOL_SVM_STACK_SIZE) {
-    uint lid = gl_LocalInvocationIndex;
-    return vec3(VOL_SHARED_STACK[lid][off + 0u],
-                VOL_SHARED_STACK[lid][off + 1u],
-                VOL_SHARED_STACK[lid][off + 2u]);
+  if (off + 2u < SPEC_SVM_STACK_SIZE) {
+    uint lid = gl_LocalInvocationID.x;
+    return vec3(VOL_SHARED_STACK[off + 0u][lid],
+                VOL_SHARED_STACK[off + 1u][lid],
+                VOL_SHARED_STACK[off + 2u][lid]);
   }
   return vec3(0.0);
 }
 
 void vol_stack_set3(uint off, vec3 v)
 {
-  if (off + 2u < VOL_SVM_STACK_SIZE) {
-    uint lid = gl_LocalInvocationIndex;
-    VOL_SHARED_STACK[lid][off + 0u] = v.x;
-    VOL_SHARED_STACK[lid][off + 1u] = v.y;
-    VOL_SHARED_STACK[lid][off + 2u] = v.z;
+  if (off + 2u < SPEC_SVM_STACK_SIZE) {
+    uint lid = gl_LocalInvocationID.x;
+    VOL_SHARED_STACK[off + 0u][lid] = v.x;
+    VOL_SHARED_STACK[off + 1u][lid] = v.y;
+    VOL_SHARED_STACK[off + 2u][lid] = v.z;
   }
 }
 
@@ -833,7 +832,7 @@ void svm_eval_volume_entry(vec3 P,
       uint fac_off = (u7 >> 16u) & 0xFFu;
       offset += 8;
 
-      vec3 co = (co_off < VOL_SVM_STACK_SIZE) ? vol_stack_get3(co_off) : P;
+      vec3 co = (co_off < SPEC_SVM_STACK_SIZE) ? vol_stack_get3(co_off) : P;
       float f = vol_svm_checker(co * scale);
       if (col_off != VOL_SVM_STACK_INVALID) {
         vol_stack_set3(col_off, (f == 1.0) ? col1 : col2);
@@ -854,7 +853,7 @@ void svm_eval_volume_entry(vec3 P,
       uint col_off = (u11 >> 16u) & 0xFFu;
       offset += 12;
 
-      vec3 p = ((vec_off < VOL_SVM_STACK_SIZE) ? vol_stack_get3(vec_off) : P) * scale;
+      vec3 p = ((vec_off < SPEC_SVM_STACK_SIZE) ? vol_stack_get3(vec_off) : P) * scale;
       int nch = (col_off != VOL_SVM_STACK_INVALID) ? 3 : 1;
       vec3 nres = vec3(0.0);
       for (int ch = 0; ch < nch; ++ch) {

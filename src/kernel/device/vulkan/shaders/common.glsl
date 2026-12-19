@@ -223,6 +223,24 @@ const int PRNG_BOUNCE_NUM = 16;
 const uint64_t KERNEL_FEATURE_LIGHT_TREE = (uint64_t(1) << 31);
 
 /* --------------------------------------------------------------------
+ * Pipeline Specialization Constants (must match src/device/vulkan/kernel.cpp)
+ */
+
+layout(constant_id = 0) const uint SPEC_USE_HWRT = 1u;
+layout(constant_id = 1) const uint SPEC_SVM_STACK_SIZE = 32u;
+layout(constant_id = 2) const uint SPEC_SVM_FEATURES = 0xFFFFFFFFu;
+
+const uint SVM_FEAT_PRINCIPLED = (1u << 0u);
+const uint SVM_FEAT_NOISE_PROCEDURAL = (1u << 1u);
+const uint SVM_FEAT_SKY = (1u << 2u);
+const uint SVM_FEAT_IMAGE_TEX = (1u << 3u);
+const uint SVM_FEAT_VOLUME = (1u << 4u);
+const uint SVM_FEAT_BUMP = (1u << 5u);
+const uint SVM_FEAT_SSS = (1u << 6u);
+const uint SVM_FEAT_TRANSPARENT = (1u << 7u);
+const uint SVM_FEAT_GLOSSY_GLASS = (1u << 8u);
+
+/* --------------------------------------------------------------------
  * Half-Float Helpers (IEEE-754 fp16 stored in uint16_t)
  */
 

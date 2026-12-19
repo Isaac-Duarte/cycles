@@ -187,22 +187,25 @@ bool sss_intersect_local(vec3 ray_P,
   isect.object = OBJECT_NONE;
   isect.type = PRIMITIVE_NONE;
 
-  if (params.data_ext.integrator.bvh_use_hwrt != 0u) {
+  if (SPEC_USE_HWRT != 0u) {
     if (!bvh_ray_valid(ray_P, ray_D, ray_tmin) || ray_tmin >= ray_tmax) {
       return false;
     }
     U32Buf prim_off_buf = U32Buf(params.arrays.object_prim_offset);
+    int self_local_prim = (self_prim != PRIM_NONE && local_object != OBJECT_NONE) ?
+                              (self_prim - int(prim_off_buf.v[local_object])) :
+                              PRIM_NONE;
     rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, vk_tlas, 0u, 0xFFu, ray_P, ray_tmin, ray_D, ray_tmax);
+    rayQueryInitializeEXT(
+        rq, vk_tlas, gl_RayFlagsNoOpaqueEXT, 0xFFu, ray_P, ray_tmin, ray_D, ray_tmax);
     while (rayQueryProceedEXT(rq)) {
       if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-        int cand_obj = rayQueryGetIntersectionInstanceIdEXT(rq, false);
-        if (cand_obj != local_object) {
+        if (rayQueryGetIntersectionInstanceIdEXT(rq, false) != local_object) {
           continue;
         }
-        int cand_prim = int(prim_off_buf.v[cand_obj]) +
-                        rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
-        if (self_prim != PRIM_NONE && cand_prim == self_prim) {
+        if (self_local_prim != PRIM_NONE &&
+            rayQueryGetIntersectionPrimitiveIndexEXT(rq, false) == self_local_prim)
+        {
           continue;
         }
         rayQueryConfirmIntersectionEXT(rq);

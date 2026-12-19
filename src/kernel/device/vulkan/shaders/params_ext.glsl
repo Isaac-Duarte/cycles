@@ -300,62 +300,13 @@ void state_set_shadow_link_last_object(int s, int val)
 }
 
 /* --------------------------------------------------------------------
- * Volume Guiding Denoised Pass Offsets
- *
- * Per src/scene/film.cpp (finalize_passes + passes_order_compare), passes are
- * sorted descending by num_components then ascending by PassType.
- * PASS_VOLUME_SCATTER (DENOISED) and PASS_VOLUME_TRANSMIT (DENOISED) are 1-component
- * RGBE passes with the smallest PassType of any 1-component pass (18, 19 < PASS_DEPTH 32),
- * so they always occupy the 2 float slots immediately preceding the first 1-component
- * data pass (which always includes pass_sample_count / pass_volume_majorant).
+ * Volume Guiding Denoised Pass Offsets (explicit fields in VulkanKernelParams)
  */
 
 void volume_guiding_denoised_offsets(out int out_scatter_denoised, out int out_transmit_denoised)
 {
-  out_scatter_denoised = PASS_UNUSED;
-  out_transmit_denoised = PASS_UNUSED;
-
-  if (params_data_ext.film.pass_volume_scatter == PASS_UNUSED ||
-      params_data_ext.film.pass_volume_transmit == PASS_UNUSED)
-  {
-    return;
-  }
-
-  int min_1comp = params.data.film.pass_stride;
-  int p;
-
-  p = params.data.film.pass_depth;
-  if (p != PASS_UNUSED) min_1comp = min(min_1comp, p);
-  p = params.data.film.pass_sample_count;
-  if (p != PASS_UNUSED) min_1comp = min(min_1comp, p);
-
-  p = params_data_ext.film.pass_roughness;
-  if (p != PASS_UNUSED) min_1comp = min(min_1comp, p);
-  p = params_data_ext.film.pass_motion_weight;
-  if (p != PASS_UNUSED) min_1comp = min(min_1comp, p);
-  p = params_data_ext.film.pass_object_id;
-  if (p != PASS_UNUSED) min_1comp = min(min_1comp, p);
-  p = params_data_ext.film.pass_material_id;
-  if (p != PASS_UNUSED) min_1comp = min(min_1comp, p);
-  p = params_data_ext.film.pass_volume_majorant;
-  if (p != PASS_UNUSED) min_1comp = min(min_1comp, p);
-  p = params_data_ext.film.pass_volume_majorant_sample_count;
-  if (p != PASS_UNUSED) min_1comp = min(min_1comp, p);
-  p = params_data_ext.film.pass_mist;
-  if (p != PASS_UNUSED) min_1comp = min(min_1comp, p);
-  p = params_data_ext.film.pass_aov_value;
-  if (p != PASS_UNUSED) min_1comp = min(min_1comp, p);
-  p = params_data_ext.film.pass_shadow_catcher_sample_count;
-  if (p != PASS_UNUSED) min_1comp = min(min_1comp, p);
-  p = params_data_ext.film.pass_denoising_roughness;
-  if (p != PASS_UNUSED) min_1comp = min(min_1comp, p);
-  p = params_data_ext.film.pass_denoising_depth;
-  if (p != PASS_UNUSED) min_1comp = min(min_1comp, p);
-
-  if (min_1comp >= 2 && min_1comp <= params.data.film.pass_stride) {
-    out_scatter_denoised = min_1comp - 2;
-    out_transmit_denoised = min_1comp - 1;
-  }
+  out_scatter_denoised = params.pass_volume_scatter_denoised;
+  out_transmit_denoised = params.pass_volume_transmit_denoised;
 }
 
 /* --------------------------------------------------------------------

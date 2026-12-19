@@ -359,7 +359,7 @@ void main()
         uint col_off = (u7 >> 8u) & 0xFFu;
         uint fac_off = (u7 >> 16u) & 0xFFu;
         offset += 8;
-        vec3 co = (co_off < VOL_SVM_STACK_SIZE) ? vol_stack_get3(co_off) : P;
+        vec3 co = (co_off < SPEC_SVM_STACK_SIZE) ? vol_stack_get3(co_off) : P;
         float f = vol_svm_checker(co * scale);
         if (col_off != VOL_SVM_STACK_INVALID) vol_stack_set3(col_off, (f == 1.0) ? col1 : col2);
         if (fac_off != VOL_SVM_STACK_INVALID) vol_stack_set(fac_off, f);
@@ -375,7 +375,7 @@ void main()
         uint val_off = (u11 >> 8u) & 0xFFu;
         uint col_off = (u11 >> 16u) & 0xFFu;
         offset += 12;
-        vec3 p = ((vec_off < VOL_SVM_STACK_SIZE) ? vol_stack_get3(vec_off) : P) * scale;
+        vec3 p = ((vec_off < SPEC_SVM_STACK_SIZE) ? vol_stack_get3(vec_off) : P) * scale;
         int nch = (col_off != VOL_SVM_STACK_INVALID) ? 3 : 1;
         vec3 nres = vec3(0.0);
         for (int ch = 0; ch < nch; ++ch) {

@@ -3,9 +3,134 @@
 # SPDX-License-Identifier: Apache-2.0
 
 find_program(VULKAN_GLSLC_EXECUTABLE NAMES glslc REQUIRED)
+find_program(VULKAN_SPIRV_OPT_EXECUTABLE NAMES spirv-opt)
 find_program(VULKAN_SPIRV_VAL_EXECUTABLE NAMES spirv-val)
 
 set(VULKAN_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
+
+# Non-inlining spirv-opt optimization pipeline: keeps heavy helpers (vk_lut_read,
+# svm_eval_surface, hash_uint*, bvh2_intersect, etc.) out-of-line as OpFunctionCalls,
+# shrinking large SPIR-V modules by ~25-45% and cutting compile times ~3x.
+set(VULKAN_SPIRV_OPT_FLAGS
+  --target-env=vulkan1.4
+  --scalar-block-layout
+  --eliminate-dead-functions
+  --eliminate-dead-code-aggressive
+  --merge-return
+  --ssa-rewrite
+  --eliminate-local-single-block
+  --eliminate-local-single-store
+  --ccp
+  --simplify-instructions
+  --redundancy-elimination
+  --cfg-cleanup
+  --eliminate-dead-branches
+  --eliminate-dead-const
+  --eliminate-dead-members
+  --strip-debug
+)
+
+# Compute exact transitive local header dependencies for a shader source file so
+# header edits (e.g. svm.glsl) only recompile shaders that actually include them.
+function(vulkan_shader_collect_deps shader_file out_var)
+  set(_queue "${shader_file}")
+  set(_visited "${shader_file}")
+  set(_deps "")
+  while(_queue)
+    list(POP_FRONT _queue _cur)
+    if(EXISTS "${_cur}")
+      file(STRINGS "${_cur}" _inc_lines REGEX "^[ \t]*#[ \t]*include[ \t]+\"[^\"]+\"")
+      foreach(_line ${_inc_lines})
+        if(_line MATCHES "\"([^\"]+)\"")
+          set(_inc_path "${VULKAN_SHADER_DIR}/${CMAKE_MATCH_1}")
+          list(FIND _visited "${_inc_path}" _seen)
+          if(_seen EQUAL -1)
+            list(APPEND _visited "${_inc_path}")
+            list(APPEND _queue "${_inc_path}")
+            list(APPEND _deps "${_inc_path}")
+          endif()
+        endif()
+      endforeach()
+    endif()
+  endwhile()
+  set(${out_var} "${_deps}" PARENT_SCOPE)
+endfunction()
+
+# Mega-shaders that benefit from non-inlining spirv-opt (eliminating 20-40x
+# exhaustive inlining of vk_lut_read, hash_uint*, svm_eval_volume_entry, etc.).
+# Small/specialized shaders (film_convert_*, intersect_*, paths_array) stay on
+# glslc -O so compile-time constants like FILM_VARIANT fold completely.
+set(VULKAN_NO_INLINE_SHADERS
+  integrator_shade_surface
+  integrator_shade_surface_raytrace
+  integrator_intersect_mnee
+  integrator_shade_shadow
+  integrator_shade_volume
+  integrator_shade_volume_ray_marching
+  integrator_shade_background
+  integrator_shade_light_forward
+  integrator_shade_light_nee
+  shader_eval_background
+)
+
+macro(vulkan_add_shader_target shader_name shader_src)
+  set(_shader_spv "${CMAKE_CURRENT_BINARY_DIR}/${shader_name}.spv")
+  vulkan_shader_collect_deps("${shader_src}" _shader_deps)
+  list(FIND VULKAN_NO_INLINE_SHADERS "${shader_name}" _is_no_inline)
+
+  if(VULKAN_SPIRV_OPT_EXECUTABLE AND NOT _is_no_inline EQUAL -1)
+    set(_shader_raw "${CMAKE_CURRENT_BINARY_DIR}/${shader_name}.raw.spv")
+    set(_compile_cmds
+      COMMAND ${VULKAN_GLSLC_EXECUTABLE}
+        --target-env=vulkan1.4
+        --target-spv=spv1.6
+        -O0
+        ${ARGN}
+        -I ${VULKAN_SHADER_DIR}
+        ${shader_src}
+        -o ${_shader_raw}
+      COMMAND ${VULKAN_SPIRV_OPT_EXECUTABLE}
+        ${VULKAN_SPIRV_OPT_FLAGS}
+        ${_shader_raw}
+        -o ${_shader_spv}
+      COMMAND ${CMAKE_COMMAND} -E rm -f ${_shader_raw}
+    )
+  else()
+    set(_compile_cmds
+      COMMAND ${VULKAN_GLSLC_EXECUTABLE}
+        --target-env=vulkan1.4
+        --target-spv=spv1.6
+        -O
+        ${ARGN}
+        -I ${VULKAN_SHADER_DIR}
+        ${shader_src}
+        -o ${_shader_spv}
+    )
+  endif()
+
+  if(VULKAN_SPIRV_VAL_EXECUTABLE)
+    add_custom_command(
+      OUTPUT ${_shader_spv}
+      ${_compile_cmds}
+      COMMAND ${VULKAN_SPIRV_VAL_EXECUTABLE}
+        --target-env vulkan1.4
+        --scalar-block-layout
+        ${_shader_spv}
+      DEPENDS ${shader_src} ${_shader_deps}
+      COMMENT "Compiling & validating Vulkan SPIR-V shader ${shader_name}.spv"
+    )
+  else()
+    add_custom_command(
+      OUTPUT ${_shader_spv}
+      ${_compile_cmds}
+      DEPENDS ${shader_src} ${_shader_deps}
+      COMMENT "Compiling Vulkan SPIR-V shader ${shader_name}.spv"
+    )
+  endif()
+
+  delayed_install("${CMAKE_CURRENT_BINARY_DIR}" "${shader_name}.spv" ${CYCLES_INSTALL_PATH}/lib/vulkan)
+  list(APPEND VULKAN_SPV_OUTPUTS ${_shader_spv})
+endmacro()
 
 set(VULKAN_SHADER_HEADERS
   ${VULKAN_SHADER_DIR}/common.glsl
@@ -97,43 +222,7 @@ set(VULKAN_FILM_CONVERT_DISPATCH_VARIANTS
 set(VULKAN_SPV_OUTPUTS "")
 
 foreach(shader_name ${VULKAN_COMPUTE_SHADERS})
-  set(shader_src "${VULKAN_SHADER_DIR}/${shader_name}.comp")
-  set(shader_spv "${CMAKE_CURRENT_BINARY_DIR}/${shader_name}.spv")
-
-  if(VULKAN_SPIRV_VAL_EXECUTABLE)
-    add_custom_command(
-      OUTPUT ${shader_spv}
-      COMMAND ${VULKAN_GLSLC_EXECUTABLE}
-        --target-env=vulkan1.4
-        --target-spv=spv1.6
-        -O
-        -I ${VULKAN_SHADER_DIR}
-        ${shader_src}
-        -o ${shader_spv}
-      COMMAND ${VULKAN_SPIRV_VAL_EXECUTABLE}
-        --target-env vulkan1.4
-        --scalar-block-layout
-        ${shader_spv}
-      DEPENDS ${shader_src} ${VULKAN_SHADER_HEADERS}
-      COMMENT "Compiling & validating Vulkan SPIR-V shader ${shader_name}.spv"
-    )
-  else()
-    add_custom_command(
-      OUTPUT ${shader_spv}
-      COMMAND ${VULKAN_GLSLC_EXECUTABLE}
-        --target-env=vulkan1.4
-        --target-spv=spv1.6
-        -O
-        -I ${VULKAN_SHADER_DIR}
-        ${shader_src}
-        -o ${shader_spv}
-      DEPENDS ${shader_src} ${VULKAN_SHADER_HEADERS}
-      COMMENT "Compiling Vulkan SPIR-V shader ${shader_name}.spv"
-    )
-  endif()
-
-  delayed_install("${CMAKE_CURRENT_BINARY_DIR}" "${shader_name}.spv" ${CYCLES_INSTALL_PATH}/lib/vulkan)
-  list(APPEND VULKAN_SPV_OUTPUTS ${shader_spv})
+  vulkan_add_shader_target("${shader_name}" "${VULKAN_SHADER_DIR}/${shader_name}.comp")
 endforeach()
 
 set(VULKAN_FILM_CONVERT_DISPATCH_SRC "${VULKAN_SHADER_DIR}/film_convert_dispatch.comp")
@@ -143,48 +232,13 @@ foreach(fc_entry ${VULKAN_FILM_CONVERT_DISPATCH_VARIANTS})
   list(GET fc_parts 1 fc_variant)
   list(GET fc_parts 2 fc_channels)
   list(GET fc_parts 3 fc_half_rgba)
-  set(shader_spv "${CMAKE_CURRENT_BINARY_DIR}/${fc_name}.spv")
-
-  if(VULKAN_SPIRV_VAL_EXECUTABLE)
-    add_custom_command(
-      OUTPUT ${shader_spv}
-      COMMAND ${VULKAN_GLSLC_EXECUTABLE}
-        --target-env=vulkan1.4
-        --target-spv=spv1.6
-        -O
-        -DFILM_VARIANT=${fc_variant}
-        -DFILM_CHANNELS=${fc_channels}
-        -DFILM_HALF_RGBA=${fc_half_rgba}
-        -I ${VULKAN_SHADER_DIR}
-        ${VULKAN_FILM_CONVERT_DISPATCH_SRC}
-        -o ${shader_spv}
-      COMMAND ${VULKAN_SPIRV_VAL_EXECUTABLE}
-        --target-env vulkan1.4
-        --scalar-block-layout
-        ${shader_spv}
-      DEPENDS ${VULKAN_FILM_CONVERT_DISPATCH_SRC} ${VULKAN_SHADER_HEADERS}
-      COMMENT "Compiling & validating Vulkan SPIR-V shader ${fc_name}.spv"
-    )
-  else()
-    add_custom_command(
-      OUTPUT ${shader_spv}
-      COMMAND ${VULKAN_GLSLC_EXECUTABLE}
-        --target-env=vulkan1.4
-        --target-spv=spv1.6
-        -O
-        -DFILM_VARIANT=${fc_variant}
-        -DFILM_CHANNELS=${fc_channels}
-        -DFILM_HALF_RGBA=${fc_half_rgba}
-        -I ${VULKAN_SHADER_DIR}
-        ${VULKAN_FILM_CONVERT_DISPATCH_SRC}
-        -o ${shader_spv}
-      DEPENDS ${VULKAN_FILM_CONVERT_DISPATCH_SRC} ${VULKAN_SHADER_HEADERS}
-      COMMENT "Compiling Vulkan SPIR-V shader ${fc_name}.spv"
-    )
-  endif()
-
-  delayed_install("${CMAKE_CURRENT_BINARY_DIR}" "${fc_name}.spv" ${CYCLES_INSTALL_PATH}/lib/vulkan)
-  list(APPEND VULKAN_SPV_OUTPUTS ${shader_spv})
+  vulkan_add_shader_target(
+    "${fc_name}"
+    "${VULKAN_FILM_CONVERT_DISPATCH_SRC}"
+    "-DFILM_VARIANT=${fc_variant}"
+    "-DFILM_CHANNELS=${fc_channels}"
+    "-DFILM_HALF_RGBA=${fc_half_rgba}"
+  )
 endforeach()
 
 add_custom_target(cycles_kernel_vulkan

@@ -561,6 +561,8 @@ struct VulkanKernelParams {
   VulkanKernelDataExt data_ext;
   VulkanIntegratorStateExt state_ext;
   VulkanFilmConvert film_convert;
+  int pass_volume_scatter_denoised;
+  int pass_volume_transmit_denoised;
 };
 
 /* --------------------------------------------------------------------

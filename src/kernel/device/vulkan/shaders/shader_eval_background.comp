@@ -5,6 +5,7 @@
 #version 460
 
 #define SVM_NO_SURFACE_BSDF
+#define SVM_NO_BUMP_NORMALS
 #include "light.glsl"
 #include "svm.glsl"
 
