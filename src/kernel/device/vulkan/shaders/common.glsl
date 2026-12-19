@@ -778,6 +778,215 @@ vec2 map_to_sphere(vec3 dir)
   return vec2(u, v);
 }
 
+/* Anisotropic tangent frames, Euler transform, HSV/HSL, Fresnel & Blackbody helpers */
+void make_orthonormals_tangent(vec3 N, vec3 T, out vec3 X, out vec3 Y)
+{
+  Y = safe_normalize(cross(N, T));
+  if (is_zero_v3(Y)) {
+    make_orthonormals(N, X, Y);
+  }
+  else {
+    X = cross(Y, N);
+  }
+}
+
+void make_orthonormals_safe_tangent(vec3 N, vec3 I, out vec3 T, out vec3 B)
+{
+  vec3 proj = I - dot(I, N) * N;
+  float len2 = dot(proj, proj);
+  if (len2 > 1e-10) {
+    T = proj * inversesqrt(len2);
+    B = cross(N, T);
+  }
+  else {
+    make_orthonormals(N, T, B);
+  }
+}
+
+void euler_to_transform(vec3 euler, out vec4 rx, out vec4 ry, out vec4 rz)
+{
+  float cx = cos(euler.x), cy = cos(euler.y), cz = cos(euler.z);
+  float sx = sin(euler.x), sy = sin(euler.y), sz = sin(euler.z);
+  rx = vec4(cy * cz, sy * sx * cz - cx * sz, sy * cx * cz + sx * sz, 0.0);
+  ry = vec4(cy * sz, sy * sx * sz + cx * cz, sy * cx * sz - sx * cz, 0.0);
+  rz = vec4(-sy, cy * sx, cy * cx, 0.0);
+}
+
+float safe_fmod_f(float a, float b)
+{
+  return (b != 0.0) ? (a - b * trunc(a / b)) : 0.0;
+}
+
+float wrap_f(float value, float max_v, float min_v)
+{
+  float range = max_v - min_v;
+  return (range != 0.0) ? (value - range * floor((value - min_v) / range)) : min_v;
+}
+
+float pingpong_f(float a, float b)
+{
+  return (b != 0.0) ? abs(fract((a - b) / (b * 2.0)) * b * 2.0 - b) : 0.0;
+}
+
+float smootherstep_f(float edge0, float edge1, float x)
+{
+  float t = saturatef(safe_divide(x - edge0, edge1 - edge0));
+  return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+vec3 rgb_to_hsv(vec3 rgb)
+{
+  float cmax = max(rgb.x, max(rgb.y, rgb.z));
+  float cmin = min(rgb.x, min(rgb.y, rgb.z));
+  float cdelta = cmax - cmin;
+  float v = cmax;
+  float s = (cmax != 0.0) ? (cdelta / cmax) : 0.0;
+  float h = 0.0;
+  if (s != 0.0) {
+    vec3 c = (vec3(cmax) - rgb) / cdelta;
+    if (rgb.x == cmax) h = c.z - c.y;
+    else if (rgb.y == cmax) h = 2.0 + c.x - c.z;
+    else h = 4.0 + c.y - c.x;
+    h /= 6.0;
+    if (h < 0.0) h += 1.0;
+  }
+  return vec3(h, s, v);
+}
+
+vec3 hsv_to_rgb(vec3 hsv)
+{
+  float h = hsv.x;
+  float s = hsv.y;
+  float v = hsv.z;
+  if (s == 0.0) {
+    return vec3(v);
+  }
+  if (h == 1.0) h = 0.0;
+  float z = floor(h * 6.0);
+  int i = int(z);
+  float f = h * 6.0 - z;
+  float p = v * (1.0 - s);
+  float q = v * (1.0 - s * f);
+  float t = v * (1.0 - s * (1.0 - f));
+  if (i == 0) return vec3(v, t, p);
+  if (i == 1) return vec3(q, v, p);
+  if (i == 2) return vec3(p, v, t);
+  if (i == 3) return vec3(p, q, v);
+  if (i == 4) return vec3(t, p, v);
+  return vec3(v, p, q);
+}
+
+vec3 rgb_to_hsl(vec3 rgb)
+{
+  float cmax = max(rgb.x, max(rgb.y, rgb.z));
+  float cmin = min(rgb.x, min(rgb.y, rgb.z));
+  float l = 0.5 * (cmax + cmin);
+  float cdelta = cmax - cmin;
+  float h = 0.0;
+  float s = 0.0;
+  if (cdelta != 0.0) {
+    s = (l <= 0.5) ? (cdelta / (cmax + cmin)) : (cdelta / (2.0 - cmax - cmin));
+    if (rgb.x == cmax) h = (rgb.y - rgb.z) / cdelta;
+    else if (rgb.y == cmax) h = 2.0 + (rgb.z - rgb.x) / cdelta;
+    else h = 4.0 + (rgb.x - rgb.y) / cdelta;
+    h /= 6.0;
+    if (h < 0.0) h += 1.0;
+  }
+  return vec3(h, s, l);
+}
+
+float hsl_hue_to_rgb(float p, float q, float t)
+{
+  if (t < 0.0) t += 1.0;
+  if (t > 1.0) t -= 1.0;
+  if (t < 1.0 / 6.0) return p + (q - p) * 6.0 * t;
+  if (t < 0.5) return q;
+  if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+  return p;
+}
+
+vec3 hsl_to_rgb(vec3 hsl)
+{
+  float h = hsl.x, s = hsl.y, l = hsl.z;
+  if (s == 0.0) return vec3(l);
+  float q = (l < 0.5) ? (l * (1.0 + s)) : (l + s - l * s);
+  float p = 2.0 * l - q;
+  return vec3(hsl_hue_to_rgb(p, q, h + 1.0 / 3.0),
+              hsl_hue_to_rgb(p, q, h),
+              hsl_hue_to_rgb(p, q, h - 1.0 / 3.0));
+}
+
+float F0_from_ior(float ior)
+{
+  return sqr((ior - 1.0) / (ior + 1.0));
+}
+
+float ior_from_F0(float f0)
+{
+  float sf = sqrt(clamp(f0, 0.0, 0.99));
+  return (1.0 + sf) / (1.0 - sf);
+}
+
+float fresnel_dielectric_cos(float cosi, float eta)
+{
+  float c = abs(cosi);
+  float g2 = eta * eta - 1.0 + c * c;
+  if (g2 > 0.0) {
+    float g = sqrt(g2);
+    float A = (g - c) / (g + c);
+    float B = (c * (g + c) - 1.0) / (c * (g - c) + 1.0);
+    return 0.5 * A * A * (1.0 + B * B);
+  }
+  return 1.0;
+}
+
+float fresnel_dielectric_Fss(float eta)
+{
+  if (eta < 1.0) {
+    return 0.997118 + eta * (0.1014 - eta * (0.965241 + eta * 0.130607));
+  }
+  return (eta - 1.0) / (4.08567 + 1.00071 * eta);
+}
+
+vec3 fresnel_f82tint_B(vec3 F0, vec3 tint)
+{
+  const float f = 6.0 / 7.0;
+  const float f5 = f * f * f * f * f;
+  vec3 F_schlick = mix(F0, vec3(1.0), f5);
+  return F_schlick * (7.0 / (f5 * f)) * (vec3(1.0) - tint);
+}
+
+vec3 fresnel_f82_Fss(vec3 F0, vec3 B)
+{
+  return mix(F0, vec3(1.0), 1.0 / 21.0) - B * (1.0 / 126.0);
+}
+
+vec3 fresnel_f82(float cosi, vec3 F0, vec3 B)
+{
+  float s = saturatef(1.0 - cosi);
+  float s5 = s * s * s * s * s;
+  vec3 F_schlick = mix(F0, vec3(1.0), s5);
+  return clamp(F_schlick - B * (cosi * s5 * s), vec3(0.0), vec3(1.0));
+}
+
+/* Rec.709 Blackbody approximation (Tanner Helland / Cycles range) */
+vec3 svm_blackbody_rec709(float temperature)
+{
+  float t = clamp(temperature, 800.0, 12000.0) * 0.01;
+  vec3 rgb;
+  if (t <= 66.0) {
+    rgb.r = 1.0;
+    rgb.g = clamp(0.3900815787 * log(max(t, 1.0)) - 0.6318414438, 0.0, 1.0);
+    rgb.b = (t <= 19.0) ? 0.0 : clamp(0.5432067891 * log(max(t - 10.0, 1.0)) - 1.1962540891, 0.0, 1.0);
+  }
+  else {
+    rgb.r = clamp(1.2929361861 * pow(t - 60.0, -0.1332047592), 0.0, 1.0);
+    rgb.g = clamp(1.1298908609 * pow(t - 60.0, -0.0755148492), 0.0, 1.0);
+    rgb.b = 1.0;
+  }
+  return vec3(color_srgb_to_linear(rgb.r), color_srgb_to_linear(rgb.g), color_srgb_to_linear(rgb.b));
+}
+
 /* Octahedral normal decoding (matching src/util/types_normal.h) */
 vec3 decode_packed_normal(uint value)
 {

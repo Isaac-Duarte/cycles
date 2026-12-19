@@ -45,6 +45,7 @@ void main()
 
       VkShaderData sd;
       shader_setup_from_triangle_diff(obj, prim, u, v, t, ray_D, ray_dP, ray_dD, sd);
+      sd.ray_bounces = uvec4(shadow_get_bounce(sh), 0u, 0u, tb & 0xFFFFu);
 
       if ((sd.shader_flag & SD_HAS_ONLY_VOLUME) == 0) {
         svm_eval_surface(sd, PATH_RAY_VISIBILITY_SHADOW, 0u);
