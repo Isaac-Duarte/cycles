@@ -62,6 +62,53 @@ uint hash_uint3(uint kx, uint ky, uint kz)
   return c;
 }
 
+uint hash_uint4(uint kx, uint ky, uint kz, uint kw)
+{
+  uint a = 0xdeadbeefu + 16u + 13u;
+  uint b = a;
+  uint c = a;
+  a += kx;
+  b += ky;
+  c += kz;
+  /* Jenkins mix(a, b, c) */
+  a -= c; a ^= ((c << 4u) | (c >> 28u)); c += b;
+  b -= a; b ^= ((a << 6u) | (a >> 26u)); a += c;
+  c -= b; c ^= ((b << 8u) | (b >> 24u)); b += a;
+  a -= c; a ^= ((c << 16u) | (c >> 16u)); c += b;
+  b -= a; b ^= ((a << 19u) | (a >> 13u)); a += c;
+  c -= b; c ^= ((b << 4u) | (b >> 28u)); b += a;
+  /* final(a + kw, b, c) */
+  a += kw;
+  c ^= b; c -= ((b << 14u) | (b >> 18u));
+  a ^= c; a -= ((c << 11u) | (c >> 21u));
+  b ^= a; b -= ((a << 25u) | (a >> 7u));
+  c ^= b; c -= ((b << 16u) | (b >> 16u));
+  a ^= c; a -= ((c << 4u) | (c >> 28u));
+  b ^= a; b -= ((a << 14u) | (a >> 18u));
+  c ^= b; c -= ((b << 24u) | (b >> 8u));
+  return c;
+}
+
+float hash_uint_to_float(uint kx)
+{
+  return float(hash_uint(kx)) * (1.0 / 4294967295.0);
+}
+
+float hash_uint2_to_float(uint kx, uint ky)
+{
+  return float(hash_uint2(kx, ky)) * (1.0 / 4294967295.0);
+}
+
+float hash_float_to_float(float k)
+{
+  return hash_uint_to_float(floatBitsToUint(k));
+}
+
+float hash_float2_to_float(vec2 k)
+{
+  return hash_uint2_to_float(floatBitsToUint(k.x), floatBitsToUint(k.y));
+}
+
 uint hash_iqnt2d(uint x, uint y)
 {
   uint qx = 1103515245u * ((x >> 1u) ^ y);

@@ -6,6 +6,7 @@
 #define VULKAN_SHADERS_SVM_GLSL
 
 #include "bvh2.glsl"
+#include "rng.glsl"
 
 /* --------------------------------------------------------------------
  * SVM Constants (verified against src/kernel/svm/node_types_template.h
@@ -73,7 +74,14 @@ const uint NODE_MAPPING = 57u;
 const uint NODE_MAPPING_DERIVATIVE = 58u;
 const uint NODE_MIN_MAX = 59u;
 const uint NODE_TEX_SKY = 63u;
+const uint NODE_TEX_GRADIENT = 64u;
+const uint NODE_TEX_VORONOI = 65u;
+const uint NODE_TEX_GABOR = 66u;
+const uint NODE_TEX_WAVE = 67u;
+const uint NODE_TEX_MAGIC = 68u;
 const uint NODE_TEX_CHECKER = 69u;
+const uint NODE_TEX_BRICK = 70u;
+const uint NODE_TEX_WHITE_NOISE = 71u;
 const uint NODE_INVERT = 80u;
 const uint NODE_MIX = 81u;
 const uint NODE_SEPARATE_COLOR = 82u;
@@ -125,6 +133,7 @@ const uint CLOSURE_BSDF_PRINCIPLED_ID = 43u;
 const int ATTR_STD_NONE = 0;
 const int ATTR_STD_UV = 5;
 const int ATTR_STD_GENERATED = 11;
+const int ATTR_STD_POSITION_UNDISPLACED = 14;
 const uint ATTR_ELEMENT_NONE = 0u;
 const uint ATTR_ELEMENT_FACE = (1u << 2u);
 const uint ATTR_ELEMENT_VERTEX = (1u << 3u);
@@ -133,20 +142,48 @@ const uint NODE_ATTR_FLOAT = 0u;
 const uint NODE_ATTR_FLOAT2 = 1u;
 const uint NODE_ATTR_FLOAT3 = 2u;
 
-/* Simplified Vulkan BSDF Closure Types */
+const uint NODE_BUMP_OFFSET_CENTER = 0u;
+const uint NODE_BUMP_OFFSET_DX = 1u;
+const uint NODE_BUMP_OFFSET_DY = 2u;
+
+/* Noise & Wave enum constants (src/kernel/svm/types.h) */
+const uint NODE_NOISE_MULTIFRACTAL = 0u;
+const uint NODE_NOISE_FBM = 1u;
+const uint NODE_NOISE_HYBRID_MULTIFRACTAL = 2u;
+const uint NODE_NOISE_RIDGED_MULTIFRACTAL = 3u;
+const uint NODE_NOISE_HETERO_TERRAIN = 4u;
+
+const uint NODE_WAVE_BANDS = 0u;
+const uint NODE_WAVE_RINGS = 1u;
+const uint NODE_WAVE_BANDS_DIRECTION_X = 0u;
+const uint NODE_WAVE_BANDS_DIRECTION_Y = 1u;
+const uint NODE_WAVE_BANDS_DIRECTION_Z = 2u;
+const uint NODE_WAVE_RINGS_DIRECTION_X = 0u;
+const uint NODE_WAVE_RINGS_DIRECTION_Y = 1u;
+const uint NODE_WAVE_RINGS_DIRECTION_Z = 2u;
+const uint NODE_WAVE_PROFILE_SIN = 0u;
+const uint NODE_WAVE_PROFILE_SAW = 1u;
+
+/* Vulkan BSDF Closure Types */
 const uint VK_BSDF_NONE = 0u;
 const uint VK_BSDF_DIFFUSE = 1u;
-const uint VK_BSDF_GLOSSY = 2u;
-const uint VK_BSDF_GLASS = 3u;
-const uint VK_BSDF_TRANSPARENT = 4u;
+const uint VK_BSDF_OREN_NAYAR = 2u;
+const uint VK_BSDF_GLOSSY_GGX = 3u;
+const uint VK_BSDF_GLOSSY_BECKMANN = 4u;
+const uint VK_BSDF_GLASS_GGX = 5u;
+const uint VK_BSDF_GLASS_BECKMANN = 6u;
+const uint VK_BSDF_REFRACTION_GGX = 7u;
+const uint VK_BSDF_REFRACTION_BECKMANN = 8u;
+const uint VK_BSDF_TRANSPARENT = 9u;
 
 const int VK_MAX_CLOSURES = 4;
 
 struct VkClosure {
   uint type;
   vec3 weight;
+  vec3 color;
   vec3 N;
-  float roughness;
+  float roughness; /* raw roughness for Oren-Nayar; alpha = sqr(roughness) for Microfacet */
   float ior;
 };
 
@@ -158,6 +195,7 @@ struct VkShaderData {
   float u;
   float v;
   float ray_length;
+  float dP;
   int object;
   int prim;
   int shader;
@@ -192,17 +230,20 @@ bool shader_constant_emission(int shader_id, out vec3 L)
   return false;
 }
 
-void shader_setup_from_triangle(int object,
-                                int prim,
-                                float u,
-                                float v,
-                                float t,
-                                vec3 ray_D,
-                                out VkShaderData sd)
+void shader_setup_from_triangle_diff(int object,
+                                     int prim,
+                                     float u,
+                                     float v,
+                                     float t,
+                                     vec3 ray_D,
+                                     float ray_dP,
+                                     float ray_dD,
+                                     out VkShaderData sd)
 {
   sd.u = u;
   sd.v = v;
   sd.ray_length = t;
+  sd.dP = ray_dP + t * ray_dD;
   sd.object = object;
   sd.prim = prim;
   sd.wi = -ray_D;
@@ -263,6 +304,17 @@ void shader_setup_from_triangle(int object,
   sd.N = N;
 }
 
+void shader_setup_from_triangle(int object,
+                                int prim,
+                                float u,
+                                float v,
+                                float t,
+                                vec3 ray_D,
+                                out VkShaderData sd)
+{
+  shader_setup_from_triangle_diff(object, prim, u, v, t, ray_D, 0.0, 0.0, sd);
+}
+
 void shader_setup_from_background(vec3 ray_D, out VkShaderData sd)
 {
   sd.P = ray_D;
@@ -272,6 +324,7 @@ void shader_setup_from_background(vec3 ray_D, out VkShaderData sd)
   sd.u = 0.0;
   sd.v = 0.0;
   sd.ray_length = FLT_MAX;
+  sd.dP = 0.0;
   sd.object = OBJECT_NONE;
   sd.prim = PRIM_NONE;
   sd.shader = params.data.background.surface_shader;
@@ -289,6 +342,15 @@ vec3 object_inverse_pos(int obj, vec3 P)
   return transform_point(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], P);
 }
 
+vec3 object_inverse_dir(int obj, vec3 D)
+{
+  if (obj == OBJECT_NONE) {
+    return D;
+  }
+  KernelObject kobj = ObjectBuf(params.arrays.objects).v[obj];
+  return transform_direction(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], D);
+}
+
 vec3 object_inverse_norm(int obj, vec3 N)
 {
   if (obj == OBJECT_NONE) {
@@ -296,6 +358,35 @@ vec3 object_inverse_norm(int obj, vec3 N)
   }
   KernelObject kobj = ObjectBuf(params.arrays.objects).v[obj];
   return safe_normalize(transform_direction_transposed(kobj.tfm[0], kobj.tfm[1], kobj.tfm[2], N));
+}
+
+vec3 object_forward_norm(int obj, vec3 N)
+{
+  if (obj == OBJECT_NONE) {
+    return N;
+  }
+  KernelObject kobj = ObjectBuf(params.arrays.objects).v[obj];
+  return safe_normalize(
+      transform_direction_transposed(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], N));
+}
+
+void differential_from_compact(vec3 Ng, float dP, out vec3 dPdx, out vec3 dPdy)
+{
+  vec3 T, B;
+  make_orthonormals(Ng, T, B);
+  dPdx = dP * T;
+  dPdy = dP * B;
+}
+
+vec3 maybe_ensure_valid_specular_reflection(VkShaderData sd, vec3 N)
+{
+  if ((sd.shader_flag & SD_USE_BUMP_MAP_CORRECTION) == 0) {
+    return N;
+  }
+  if (N == sd.Ng) {
+    return N;
+  }
+  return ensure_valid_specular_reflection(sd.Ng, sd.wi, N);
 }
 
 bool find_triangle_attribute(int obj, int prim, float su, float sv, int attr_id, out vec3 val)
@@ -378,7 +469,7 @@ bool find_triangle_attribute(int obj, int prim, float su, float sv, int attr_id,
 }
 
 /* --------------------------------------------------------------------
- * Procedural Texture Helpers (Checker, Noise, Preetham/Hosek Sky)
+ * Procedural Texture Helpers (Exact Cycles Checker, Perlin 1D-4D, Wave, Sky)
  */
 
 float svm_checker(vec3 p)
@@ -390,52 +481,263 @@ float svm_checker(vec3 p)
   return (((xi & 1) == (yi & 1)) == ((zi & 1) != 0)) ? 1.0 : 0.0;
 }
 
-float hash_vec3_f(vec3 p)
+float perlin_fade(float t)
 {
-  uvec3 q = floatBitsToUint(p);
-  uint h = q.x * 1664525u + 1013904223u;
-  h ^= (q.y * 22695477u + 1u);
-  h ^= (q.z * 1103515245u + 12345u);
-  h ^= h >> 16u;
-  h *= 0x7feb352du;
-  h ^= h >> 15u;
-  h *= 0x846ca68bu;
-  h ^= h >> 16u;
-  return float(h >> 8u) * (1.0 / 16777216.0);
+  return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
 
-float value_noise_3d(vec3 p)
+float perlin_grad1(uint h, float x)
 {
-  vec3 i = floor(p);
-  vec3 f = fract(p);
-  vec3 u = f * f * (3.0 - 2.0 * f);
-  float res = 0.0;
-  for (int dz = 0; dz < 2; ++dz) {
-    float wz = (dz == 0) ? (1.0 - u.z) : u.z;
-    for (int dy = 0; dy < 2; ++dy) {
-      float wy = (dy == 0) ? (1.0 - u.y) : u.y;
-      float n0 = hash_vec3_f(i + vec3(0.0, float(dy), float(dz)));
-      float n1 = hash_vec3_f(i + vec3(1.0, float(dy), float(dz)));
-      res += mix(n0, n1, u.x) * wy * wz;
+  uint k = h & 15u;
+  float g = 1.0 + float(k & 7u);
+  return (((k & 8u) != 0u) ? -g : g) * x;
+}
+
+float perlin_grad2(uint h, float x, float y)
+{
+  uint k = h & 7u;
+  float u = (k < 4u) ? x : y;
+  float v = 2.0 * ((k < 4u) ? y : x);
+  return (((k & 1u) != 0u) ? -u : u) + (((k & 2u) != 0u) ? -v : v);
+}
+
+float perlin_grad3(uint h, float x, float y, float z)
+{
+  uint k = h & 15u;
+  float u = (k < 8u) ? x : y;
+  float vt = (k == 12u || k == 14u) ? x : z;
+  float v = (k < 4u) ? y : vt;
+  return (((k & 1u) != 0u) ? -u : u) + (((k & 2u) != 0u) ? -v : v);
+}
+
+float perlin_grad4(uint h, float x, float y, float z, float w)
+{
+  uint k = h & 31u;
+  float u = (k < 24u) ? x : y;
+  float v = (k < 16u) ? y : z;
+  float s = (k < 8u) ? z : w;
+  return (((k & 1u) != 0u) ? -u : u) + (((k & 2u) != 0u) ? -v : v) + (((k & 4u) != 0u) ? -s : s);
+}
+
+float perlin_dim(uint dims, vec4 p)
+{
+  vec4 pf = floor(p);
+  ivec4 I = ivec4(pf);
+  vec4 f = p - pf;
+  vec4 u = vec4(perlin_fade(f.x),
+                (dims >= 2u) ? perlin_fade(f.y) : 0.0,
+                (dims >= 3u) ? perlin_fade(f.z) : 0.0,
+                (dims >= 4u) ? perlin_fade(f.w) : 0.0);
+
+  int corners = 1 << int(dims);
+  float r = 0.0;
+  for (int c = 0; c < corners; ++c) {
+    int bx = c & 1;
+    int by = (c >> 1) & 1;
+    int bz = (c >> 2) & 1;
+    int bw = (c >> 3) & 1;
+
+    float fx = f.x - float(bx);
+    float fy = f.y - float(by);
+    float fz = f.z - float(bz);
+    float fw = f.w - float(bw);
+
+    float w = (bx == 0) ? (1.0 - u.x) : u.x;
+    float g;
+    if (dims == 1u) {
+      g = perlin_grad1(hash_uint(uint(I.x + bx)), fx);
     }
+    else if (dims == 2u) {
+      w *= (by == 0) ? (1.0 - u.y) : u.y;
+      g = perlin_grad2(hash_uint2(uint(I.x + bx), uint(I.y + by)), fx, fy);
+    }
+    else if (dims == 3u) {
+      w *= ((by == 0) ? (1.0 - u.y) : u.y) * ((bz == 0) ? (1.0 - u.z) : u.z);
+      g = perlin_grad3(hash_uint3(uint(I.x + bx), uint(I.y + by), uint(I.z + bz)), fx, fy, fz);
+    }
+    else {
+      w *= ((by == 0) ? (1.0 - u.y) : u.y) * ((bz == 0) ? (1.0 - u.z) : u.z) *
+           ((bw == 0) ? (1.0 - u.w) : u.w);
+      g = perlin_grad4(
+          hash_uint4(uint(I.x + bx), uint(I.y + by), uint(I.z + bz), uint(I.w + bw)),
+          fx, fy, fz, fw);
+    }
+    r += w * g;
   }
-  return res;
+  return r;
 }
 
-float fbm_noise_3d(vec3 p, float detail, float roughness, float lacunarity)
+float snoise_dim(uint dims, vec4 p)
 {
+  vec4 corr = 0.5 * vec4(abs(p.x) >= 1000000.0 ? 1.0 : 0.0,
+                         abs(p.y) >= 1000000.0 ? 1.0 : 0.0,
+                         abs(p.z) >= 1000000.0 ? 1.0 : 0.0,
+                         abs(p.w) >= 1000000.0 ? 1.0 : 0.0);
+  p = c_fmod4(p, 100000.0) + corr;
+  float scale = (dims == 1u) ? 0.2500 : ((dims == 2u) ? 0.6616 : ((dims == 4u) ? 0.8344 : 0.9820));
+  return scale * perlin_dim(dims, p);
+}
+
+float noise_select_dim(uint dims,
+                       vec4 p,
+                       float detail,
+                       float roughness,
+                       float lacunarity,
+                       float offset,
+                       float gain,
+                       uint ntype,
+                       bool do_norm)
+{
+  int octaves = int(detail);
+  float rmd = detail - floor(detail);
+  int total_iters = (rmd != 0.0 && ntype != NODE_NOISE_RIDGED_MULTIFRACTAL) ? (octaves + 2) :
+                                                                              (octaves + 1);
+
   float fscale = 1.0;
   float amp = 1.0;
-  float sum = 0.0;
   float maxamp = 0.0;
-  int octaves = clamp(int(detail) + 1, 1, 6);
-  for (int i = 0; i < octaves; ++i) {
-    sum += value_noise_3d(p * fscale) * amp;
-    maxamp += amp;
-    amp *= clamp(roughness, 0.0, 1.0);
+  float sum = 0.0;
+  float val = (ntype == NODE_NOISE_MULTIFRACTAL) ? 1.0 : 0.0;
+  float weight = 1.0;
+  float prev_sig = 0.0;
+
+  for (int i = 0; i < total_iters; ++i) {
+    bool is_rem = (i > octaves);
+    if (ntype == NODE_NOISE_HYBRID_MULTIFRACTAL && weight <= 0.001) {
+      break;
+    }
+    float t = snoise_dim(dims, p * fscale);
+
+    if (ntype == NODE_NOISE_FBM) {
+      if (is_rem) {
+        float sum2 = sum + t * amp;
+        return do_norm ? mix(0.5 * sum / maxamp + 0.5, 0.5 * sum2 / (maxamp + amp) + 0.5, rmd) :
+                         mix(sum, sum2, rmd);
+      }
+      sum += t * amp;
+      maxamp += amp;
+    }
+    else if (ntype == NODE_NOISE_MULTIFRACTAL) {
+      val *= (is_rem ? (rmd * amp * t + 1.0) : (amp * t + 1.0));
+    }
+    else if (ntype == NODE_NOISE_HETERO_TERRAIN) {
+      if (i == 0) {
+        val = offset + t;
+      }
+      else {
+        float inc = (t + offset) * amp * val;
+        val += is_rem ? (rmd * inc) : inc;
+      }
+    }
+    else if (ntype == NODE_NOISE_HYBRID_MULTIFRACTAL) {
+      weight = min(weight, 1.0);
+      float sig = (t + offset) * amp;
+      val += is_rem ? (rmd * weight * sig) : (weight * sig);
+      weight *= gain * sig;
+    }
+    else if (ntype == NODE_NOISE_RIDGED_MULTIFRACTAL) {
+      if (i == 0) {
+        float sig = offset - abs(t);
+        prev_sig = sig * sig;
+        val = prev_sig;
+      }
+      else {
+        float w = saturatef(prev_sig * gain);
+        float sig = offset - abs(t);
+        prev_sig = sig * sig * w;
+        val += prev_sig * amp;
+      }
+    }
+
+    amp *= roughness;
     fscale *= lacunarity;
   }
-  return (maxamp > 0.0) ? (sum / maxamp) : 0.5;
+
+  if (ntype == NODE_NOISE_FBM) {
+    return do_norm ? (0.5 * sum / maxamp + 0.5) : sum;
+  }
+  return val;
+}
+
+vec4 noise_random_offset(uint dims, float seed)
+{
+  if (dims == 1u) {
+    return vec4(100.0 + hash_float_to_float(seed) * 100.0, 0.0, 0.0, 0.0);
+  }
+  return vec4(100.0 + hash_float2_to_float(vec2(seed, 0.0)) * 100.0,
+              100.0 + hash_float2_to_float(vec2(seed, 1.0)) * 100.0,
+              100.0 + hash_float2_to_float(vec2(seed, 2.0)) * 100.0,
+              100.0 + hash_float2_to_float(vec2(seed, 3.0)) * 100.0);
+}
+
+float svm_wave_eval(uint wtype,
+                    uint bands_dir,
+                    uint rings_dir,
+                    uint profile,
+                    vec3 p,
+                    float distortion,
+                    float detail,
+                    float dscale,
+                    float droughness,
+                    float phase)
+{
+  p = (p + 0.000001) * 0.999999;
+  float n;
+  if (wtype == NODE_WAVE_BANDS) {
+    if (bands_dir == NODE_WAVE_BANDS_DIRECTION_X) n = p.x * 20.0;
+    else if (bands_dir == NODE_WAVE_BANDS_DIRECTION_Y) n = p.y * 20.0;
+    else if (bands_dir == NODE_WAVE_BANDS_DIRECTION_Z) n = p.z * 20.0;
+    else n = (p.x + p.y + p.z) * 10.0;
+  }
+  else {
+    vec3 rp = p;
+    if (rings_dir == NODE_WAVE_RINGS_DIRECTION_X) rp.x = 0.0;
+    else if (rings_dir == NODE_WAVE_RINGS_DIRECTION_Y) rp.y = 0.0;
+    else if (rings_dir == NODE_WAVE_RINGS_DIRECTION_Z) rp.z = 0.0;
+    n = length(rp) * 20.0;
+  }
+
+  n += phase;
+  if (distortion != 0.0) {
+    float det = clamp(detail, 0.0, 15.0);
+    float rgh = max(droughness, 0.0);
+    int oct = int(det);
+    float rmd = det - floor(det);
+    float fscale = 1.0;
+    float amp = 1.0;
+    float maxamp = 0.0;
+    float sum = 0.0;
+    vec3 wp = p * dscale;
+    int total = (rmd != 0.0) ? (oct + 2) : (oct + 1);
+    float fbm = 0.5;
+    for (int i = 0; i < total; ++i) {
+      vec3 sp = wp * fscale;
+      vec3 corr = 0.5 * vec3(abs(sp.x) >= 1000000.0 ? 1.0 : 0.0,
+                             abs(sp.y) >= 1000000.0 ? 1.0 : 0.0,
+                             abs(sp.z) >= 1000000.0 ? 1.0 : 0.0);
+      float t = 0.9820 * perlin_dim(3u, vec4(c_fmod3(sp, 100000.0) + corr, 0.0));
+      if (i > oct) {
+        fbm = mix(0.5 * sum / maxamp + 0.5, 0.5 * (sum + t * amp) / (maxamp + amp) + 0.5, rmd);
+        break;
+      }
+      sum += t * amp;
+      maxamp += amp;
+      amp *= rgh;
+      fscale *= 2.0;
+      fbm = 0.5 * sum / maxamp + 0.5;
+    }
+    n += distortion * (fbm * 2.0 - 1.0);
+  }
+
+  if (profile == NODE_WAVE_PROFILE_SIN) {
+    return 0.5 + 0.5 * sin(n - M_PI_2_F);
+  }
+  if (profile == NODE_WAVE_PROFILE_SAW) {
+    n /= M_2PI_F;
+    return n - floor(n);
+  }
+  n /= M_2PI_F;
+  return abs(n - floor(n + 0.5)) * 2.0;
 }
 
 float sky_angle_between(float thetav, float phiv, float theta, float phi)
@@ -532,7 +834,7 @@ vec3 svm_load_in_v3(U32Buf nodes, int off)
 }
 
 #ifndef SVM_NO_SURFACE_BSDF
-void svm_add_closure(uint type, vec3 weight, vec3 N, float roughness, float ior)
+void svm_add_closure(uint type, vec3 weight, vec3 color, vec3 N, float roughness, float ior)
 {
   if (reduce_max_v3(weight) <= 1e-5) {
     return;
@@ -541,6 +843,7 @@ void svm_add_closure(uint type, vec3 weight, vec3 N, float roughness, float ior)
     int idx = g_svm_num_closures++;
     g_svm_closures[idx].type = type;
     g_svm_closures[idx].weight = weight;
+    g_svm_closures[idx].color = color;
     g_svm_closures[idx].N = N;
     g_svm_closures[idx].roughness = roughness;
     g_svm_closures[idx].ior = ior;
@@ -600,7 +903,7 @@ int svm_bsdf_payload_uints(uint ctype)
  * Main SVM Bytecode Evaluator (writes results to g_svm_* globals)
  */
 
-void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag)
+void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_flag)
 {
   g_svm_emission = vec3(0.0);
   g_svm_background = vec3(0.0);
@@ -732,17 +1035,23 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag)
       offset += svm_bsdf_payload_uints(ctype);
 #else
       float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : svm_stack_get(mw_off);
+      bool reflective_caustics = (params.data.integrator.caustics_reflective != 0) ||
+                                 ((path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0u);
+      bool refractive_caustics = (params.data.integrator.caustics_refractive != 0) ||
+                                 ((path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0u);
 
       if (ctype == CLOSURE_BSDF_DIFFUSE_ID || ctype == CLOSURE_BSDF_OREN_NAYAR_ID ||
           ctype == CLOSURE_BSDF_BURLEY_ID)
       {
-        float rough = svm_load_in_f(nodes.v[offset + 3]);
+        vec3 col = clamp(svm_load_in_v3(nodes, offset + 0), vec3(0.0), vec3(1.0));
+        float rough = saturatef(svm_load_in_f(nodes.v[offset + 3]));
         uint n_off = nodes.v[offset + 4] & 0xFFu;
         offset += 5;
         if (mw > 0.0) {
           vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
           if (is_zero_v3(N)) N = sd.N;
-          svm_add_closure(VK_BSDF_DIFFUSE, max(closure_weight * mw, vec3(0.0)), N, rough, 1.0);
+          uint btype = (rough < 1e-5) ? VK_BSDF_DIFFUSE : VK_BSDF_OREN_NAYAR;
+          svm_add_closure(btype, max(closure_weight * mw, vec3(0.0)), col, N, rough, 1.0);
         }
       }
       else if (ctype == CLOSURE_BSDF_MICROFACET_GGX_ID ||
@@ -750,13 +1059,17 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag)
                ctype == CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID ||
                ctype == CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID)
       {
-        float rough = saturatef(svm_load_in_f(nodes.v[offset + 3]));
+        vec3 col = max(svm_load_in_v3(nodes, offset + 0), vec3(0.0));
+        float alpha = sqr(saturatef(svm_load_in_f(nodes.v[offset + 3])));
         uint n_off = nodes.v[offset + 6] & 0xFFu;
         offset += 7;
-        if (mw > 0.0) {
+        if (mw > 0.0 && reflective_caustics) {
           vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
           if (is_zero_v3(N)) N = sd.N;
-          svm_add_closure(VK_BSDF_GLOSSY, max(closure_weight * mw, vec3(0.0)), N, rough, 1.0);
+          N = maybe_ensure_valid_specular_reflection(sd, N);
+          uint btype = (ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_ID) ? VK_BSDF_GLOSSY_BECKMANN :
+                                                                        VK_BSDF_GLOSSY_GGX;
+          svm_add_closure(btype, max(closure_weight * mw, vec3(0.0)), col, N, alpha, 1.0);
         }
       }
       else if (ctype == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID ||
@@ -764,27 +1077,37 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag)
                ctype == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID)
       {
         vec3 col = max(svm_load_in_v3(nodes, offset + 0), vec3(0.0));
-        float rough = saturatef(svm_load_in_f(nodes.v[offset + 3]));
-        float ior = max(svm_load_in_f(nodes.v[offset + 6]), 1e-4);
+        float alpha = sqr(saturatef(svm_load_in_f(nodes.v[offset + 3])));
+        float ior_in = max(svm_load_in_f(nodes.v[offset + 6]), 1e-5);
         uint n_off = nodes.v[offset + 9] & 0xFFu;
         offset += 10;
-        if (mw > 0.0) {
+        if (mw > 0.0 && (reflective_caustics || refractive_caustics)) {
           vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
           if (is_zero_v3(N)) N = sd.N;
-          svm_add_closure(VK_BSDF_GLASS, col * mw, N, rough, ior);
+          N = maybe_ensure_valid_specular_reflection(sd, N);
+          float eta = sd.backfacing ? (1.0 / ior_in) : ior_in;
+          uint btype = (ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID) ?
+                           VK_BSDF_GLASS_BECKMANN :
+                           VK_BSDF_GLASS_GGX;
+          svm_add_closure(btype, col * mw, col, N, alpha, eta);
         }
       }
       else if (ctype == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID ||
                ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID)
       {
-        float rough = saturatef(svm_load_in_f(nodes.v[offset + 0]));
-        float ior = max(svm_load_in_f(nodes.v[offset + 1]), 1e-4);
+        float alpha = sqr(saturatef(svm_load_in_f(nodes.v[offset + 0])));
+        float ior_in = max(svm_load_in_f(nodes.v[offset + 1]), 1e-5);
         uint n_off = nodes.v[offset + 2] & 0xFFu;
         offset += 3;
-        if (mw > 0.0) {
+        if (mw > 0.0 && refractive_caustics) {
           vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
           if (is_zero_v3(N)) N = sd.N;
-          svm_add_closure(VK_BSDF_GLASS, max(closure_weight * mw, vec3(0.0)), N, rough, ior);
+          N = maybe_ensure_valid_specular_reflection(sd, N);
+          float eta = sd.backfacing ? (1.0 / ior_in) : ior_in;
+          uint btype = (ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID) ?
+                           VK_BSDF_REFRACTION_BECKMANN :
+                           VK_BSDF_REFRACTION_GGX;
+          svm_add_closure(btype, max(closure_weight * mw, vec3(0.0)), vec3(1.0), N, alpha, eta);
         }
       }
       else if (ctype == CLOSURE_BSDF_TRANSPARENT_ID) {
@@ -792,7 +1115,7 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag)
         if (mw > 0.0) {
           vec3 tw = max(closure_weight * mw, vec3(0.0));
           g_svm_transparent_weight += tw;
-          svm_add_closure(VK_BSDF_TRANSPARENT, tw, sd.N, 0.0, 1.0);
+          svm_add_closure(VK_BSDF_TRANSPARENT, tw, tw, sd.N, 0.0, 1.0);
         }
       }
       else if (ctype == CLOSURE_BSDF_TRANSLUCENT_ID || ctype == CLOSURE_BSDF_SHEEN_ID ||
@@ -803,16 +1126,17 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag)
         if (mw > 0.0) {
           vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
           if (is_zero_v3(N)) N = sd.N;
-          svm_add_closure(VK_BSDF_DIFFUSE, max(closure_weight * mw, vec3(0.0)), N, 0.0, 1.0);
+          svm_add_closure(VK_BSDF_DIFFUSE, max(closure_weight * mw, vec3(0.0)), vec3(1.0), N, 0.0, 1.0);
         }
       }
       else if (ctype == CLOSURE_BSDF_PRINCIPLED_ID) {
-        float ior = max(svm_load_in_f(nodes.v[offset + 1]), 1e-4);
-        float rough = saturatef(svm_load_in_f(nodes.v[offset + 2]));
+        float ior_in = max(svm_load_in_f(nodes.v[offset + 1]), 1e-5);
+        float alpha = sqr(saturatef(svm_load_in_f(nodes.v[offset + 2])));
+        float diff_rough = saturatef(svm_load_in_f(nodes.v[offset + 3]));
         float metallic = saturatef(svm_load_in_f(nodes.v[offset + 5]));
         float trans_w = saturatef(svm_load_in_f(nodes.v[offset + 6]));
         vec3 base_col = max(svm_load_in_v3(nodes, offset + 8), vec3(0.0));
-        float alpha = saturatef(svm_load_in_f(nodes.v[offset + 11]));
+        float opacity = saturatef(svm_load_in_f(nodes.v[offset + 11]));
         uint n_off = nodes.v[offset + 13] & 0xFFu;
         vec3 emit_col = svm_load_in_v3(nodes, offset + 22);
         float emit_str = svm_load_in_f(nodes.v[offset + 25]);
@@ -821,35 +1145,43 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag)
         if (mw > 0.0) {
           vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
           if (is_zero_v3(N)) N = sd.N;
+          vec3 N_spec = maybe_ensure_valid_specular_reflection(sd, N);
           float w = mw;
-          if (alpha < 1.0) {
-            vec3 tw = vec3(w * (1.0 - alpha));
+          if (opacity < 1.0) {
+            vec3 tw = vec3(w * (1.0 - opacity));
             g_svm_transparent_weight += tw;
-            svm_add_closure(VK_BSDF_TRANSPARENT, tw, N, 0.0, 1.0);
-            w *= alpha;
+            svm_add_closure(VK_BSDF_TRANSPARENT, tw, tw, N, 0.0, 1.0);
+            w *= opacity;
           }
           if (emit_str > 0.0) {
             g_svm_emission += emit_col * emit_str * w;
           }
           if (metallic > 1e-5) {
-            svm_add_closure(VK_BSDF_GLOSSY, base_col * (metallic * w), N, rough, 1.0);
+            if (reflective_caustics) {
+              svm_add_closure(VK_BSDF_GLOSSY_GGX, base_col * (metallic * w), base_col, N_spec, alpha, 1.0);
+            }
             w *= (1.0 - metallic);
           }
           if (trans_w > 1e-5) {
-            svm_add_closure(VK_BSDF_GLASS, base_col * (trans_w * w), N, rough, ior);
+            if (reflective_caustics || refractive_caustics) {
+              float eta = sd.backfacing ? (1.0 / ior_in) : ior_in;
+              svm_add_closure(VK_BSDF_GLASS_GGX, base_col * (trans_w * w), base_col, N_spec, alpha, eta);
+            }
             w *= (1.0 - trans_w);
           }
           if (w > 1e-5) {
-            svm_add_closure(VK_BSDF_DIFFUSE, base_col * w, N, 0.0, 1.0);
+            uint dbtype = (diff_rough < 1e-5) ? VK_BSDF_DIFFUSE : VK_BSDF_OREN_NAYAR;
+            svm_add_closure(dbtype, base_col * w, clamp(base_col, vec3(0.0), vec3(1.0)), N, diff_rough, 1.0);
           }
         }
       }
       else if (ctype == CLOSURE_BSDF_PHYSICAL_CONDUCTOR || ctype == CLOSURE_BSDF_F82_CONDUCTOR) {
         vec3 col = clamp(svm_load_in_v3(nodes, offset + 1), vec3(0.0), vec3(1.0));
-        float rough = saturatef(svm_load_in_f(nodes.v[offset + 7]));
+        float alpha = sqr(saturatef(svm_load_in_f(nodes.v[offset + 7])));
         offset += 13;
-        if (mw > 0.0) {
-          svm_add_closure(VK_BSDF_GLOSSY, col * mw, sd.N, rough, 1.0);
+        if (mw > 0.0 && reflective_caustics) {
+          vec3 N_spec = maybe_ensure_valid_specular_reflection(sd, sd.N);
+          svm_add_closure(VK_BSDF_GLOSSY_GGX, col * mw, col, N_spec, alpha, 1.0);
         }
       }
       else {
@@ -880,9 +1212,17 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag)
     case NODE_GEOMETRY_DERIVATIVE: {
       uint u0 = nodes.v[offset + 0];
       uint gtype = u0 & 0xFFu;
+      uint bump_off = (u0 >> 8u) & 0xFFu;
       uint out_off = (u0 >> 24u) & 0xFFu;
+      float bump_fw = uintBitsToFloat(nodes.v[offset + 1]);
       offset += 2;
-      vec3 data = sd.P;
+      vec3 P_eval = sd.P;
+      if (node_type == NODE_GEOMETRY_DERIVATIVE && bump_off != NODE_BUMP_OFFSET_CENTER) {
+        vec3 dPdx, dPdy;
+        differential_from_compact(sd.Ng, sd.dP, dPdx, dPdy);
+        P_eval += ((bump_off == NODE_BUMP_OFFSET_DX) ? dPdx : dPdy) * bump_fw;
+      }
+      vec3 data = P_eval;
       if (gtype == 1u) data = sd.N;
       else if (gtype == 2u) { vec3 T, B; make_orthonormals(sd.N, T, B); data = T; }
       else if (gtype == 3u) data = sd.wi;
@@ -895,14 +1235,22 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag)
     case NODE_TEX_COORD_DERIVATIVE: {
       uint u0 = nodes.v[offset + 0];
       uint ttype = u0 & 0xFFu;
+      uint bump_off = (u0 >> 8u) & 0xFFu;
       uint out_off = (u0 >> 24u) & 0xFFu;
+      float bump_fw = uintBitsToFloat(nodes.v[offset + 1]);
       offset += 2;
-      vec3 data = sd.P;
+      vec3 P_eval = sd.P;
+      if (node_type == NODE_TEX_COORD_DERIVATIVE && bump_off != NODE_BUMP_OFFSET_CENTER) {
+        vec3 dPdx, dPdy;
+        differential_from_compact(sd.Ng, sd.dP, dPdx, dPdy);
+        P_eval += ((bump_off == NODE_BUMP_OFFSET_DX) ? dPdx : dPdy) * bump_fw;
+      }
+      vec3 data = P_eval;
       if (ttype == 0u) {
         data = object_inverse_norm(sd.object, sd.N);
       }
       else if (ttype == 1u) {
-        data = object_inverse_pos(sd.object, sd.P);
+        data = object_inverse_pos(sd.object, P_eval);
       }
       else if (ttype == 2u) {
         vec4 r0 = vec4(uintBitsToFloat(nodes.v[offset + 0]), uintBitsToFloat(nodes.v[offset + 1]),
@@ -912,10 +1260,10 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag)
         vec4 r2 = vec4(uintBitsToFloat(nodes.v[offset + 8]), uintBitsToFloat(nodes.v[offset + 9]),
                        uintBitsToFloat(nodes.v[offset + 10]), uintBitsToFloat(nodes.v[offset + 11]));
         offset += 12;
-        data = transform_point(r0, r1, r2, sd.P);
+        data = transform_point(r0, r1, r2, P_eval);
       }
       else if (ttype == 3u) {
-        vec3 Pcam = sd.P;
+        vec3 Pcam = P_eval;
         if (sd.object == OBJECT_NONE) {
           Pcam += vec3(params.data.cam.cameratoworld[0].w,
                        params.data.cam.cameratoworld[1].w,
@@ -940,13 +1288,42 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag)
       uint u5 = nodes.v[offset + 5];
       uint out_off = u5 & 0xFFu;
       uint out_type = (u5 >> 8u) & 0xFFu;
+      uint bump_off = (u5 >> 16u) & 0xFFu;
+      float bump_fw = uintBitsToFloat(nodes.v[offset + 6]);
       offset += 7;
 
+      vec3 P_eval = sd.P;
+      float su = sd.u;
+      float sv = sd.v;
+      if (node_type == NODE_ATTR_DERIVATIVE && bump_off != NODE_BUMP_OFFSET_CENTER) {
+        vec3 dPdx, dPdy;
+        differential_from_compact(sd.Ng, sd.dP, dPdx, dPdy);
+        vec3 step_P = ((bump_off == NODE_BUMP_OFFSET_DX) ? dPdx : dPdy) * bump_fw;
+        P_eval += step_P;
+        if (sd.object != OBJECT_NONE && sd.prim != PRIM_NONE) {
+          vec3 v0, v1, v2;
+          triangle_world_vertices(sd.object, sd.prim, v0, v1, v2);
+          vec3 e0 = v1 - v0;
+          vec3 e1 = v2 - v0;
+          float d00 = dot(e0, e0);
+          float d01 = dot(e0, e1);
+          float d11 = dot(e1, e1);
+          float denom = d00 * d11 - d01 * d01;
+          if (abs(denom) > 1e-12) {
+            float inv_d = 1.0 / denom;
+            float s0 = dot(step_P, e0);
+            float s1 = dot(step_P, e1);
+            su += (d11 * s0 - d01 * s1) * inv_d;
+            sv += (d00 * s1 - d01 * s0) * inv_d;
+          }
+        }
+      }
+
       vec3 aval;
-      bool found = find_triangle_attribute(sd.object, sd.prim, sd.u, sd.v, attr_id, aval);
+      bool found = find_triangle_attribute(sd.object, sd.prim, su, sv, attr_id, aval);
       if (!found) {
         if (attr_id == ATTR_STD_GENERATED) {
-          aval = object_inverse_pos(sd.object, sd.P);
+          aval = object_inverse_pos(sd.object, P_eval);
         }
         else if (out_type == 2u) {
           aval = vec3(missing_a);
@@ -984,23 +1361,44 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag)
       break;
     }
     case NODE_TEX_NOISE: {
+      uint dims = nodes.v[offset + 0];
+      uint ntype = nodes.v[offset + 1];
+      bool do_norm = (nodes.v[offset + 2] != 0u);
+      float w_in = svm_load_in_f(nodes.v[offset + 3]);
       float scale = svm_load_in_f(nodes.v[offset + 4]);
-      float detail = svm_load_in_f(nodes.v[offset + 5]);
-      float rough = svm_load_in_f(nodes.v[offset + 6]);
+      float detail = clamp(svm_load_in_f(nodes.v[offset + 5]), 0.0, 15.0);
+      float rough = max(svm_load_in_f(nodes.v[offset + 6]), 0.0);
       float lac = svm_load_in_f(nodes.v[offset + 7]);
+      float n_off = svm_load_in_f(nodes.v[offset + 8]);
+      float gain = svm_load_in_f(nodes.v[offset + 9]);
+      float distort = svm_load_in_f(nodes.v[offset + 10]);
       uint u11 = nodes.v[offset + 11];
       uint vec_off = u11 & 0xFFu;
       uint val_off = (u11 >> 8u) & 0xFFu;
       uint col_off = (u11 >> 16u) & 0xFFu;
       offset += 12;
 
-      vec3 p = ((vec_off < SVM_STACK_SIZE) ? svm_stack_get3(vec_off) : sd.P) * scale;
+      vec3 v_in = (vec_off < SVM_STACK_SIZE) ? svm_stack_get3(vec_off) : sd.P;
+      vec4 p = (dims == 1u) ? vec4(w_in * scale, 0.0, 0.0, 0.0) :
+                              vec4(v_in * scale, w_in * scale);
+      if (distort != 0.0) {
+        vec4 d = vec4(0.0);
+        for (uint ax = 0u; ax < dims; ++ax) {
+          float dv = snoise_dim(dims, p + noise_random_offset(dims, float(ax))) * distort;
+          if (ax == 0u) d.x = dv;
+          else if (ax == 1u) d.y = dv;
+          else if (ax == 2u) d.z = dv;
+          else d.w = dv;
+        }
+        p += d;
+      }
+
       int nch = (col_off != SVM_STACK_INVALID) ? 3 : 1;
       vec3 nres = vec3(0.0);
+      float seed_base = float(dims);
       for (int ch = 0; ch < nch; ++ch) {
-        vec3 sp = (ch == 0) ? p : ((ch == 1) ? (p + vec3(13.7, -7.3, 5.1)) :
-                                               (p + vec3(-4.9, 19.3, -11.7)));
-        float nv = fbm_noise_3d(sp, detail, rough, lac);
+        vec4 sp = (ch == 0) ? p : (p + noise_random_offset(dims, seed_base + float(ch - 1)));
+        float nv = noise_select_dim(dims, sp, detail, rough, lac, n_off, gain, ntype, do_norm);
         if (ch == 0) nres.x = nv;
         else if (ch == 1) nres.y = nv;
         else nres.z = nv;
@@ -1010,6 +1408,34 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag)
       }
       if (col_off != SVM_STACK_INVALID) {
         svm_stack_set3(col_off, nres);
+      }
+      break;
+    }
+    case NODE_TEX_WAVE: {
+      uint wtype = nodes.v[offset + 0];
+      uint bands_dir = nodes.v[offset + 1];
+      uint rings_dir = nodes.v[offset + 2];
+      uint profile = nodes.v[offset + 3];
+      float scale = svm_load_in_f(nodes.v[offset + 4]);
+      float distort = svm_load_in_f(nodes.v[offset + 5]);
+      float detail = svm_load_in_f(nodes.v[offset + 6]);
+      float dscale = svm_load_in_f(nodes.v[offset + 7]);
+      float drough = svm_load_in_f(nodes.v[offset + 8]);
+      float phase = svm_load_in_f(nodes.v[offset + 9]);
+      uint u10 = nodes.v[offset + 10];
+      uint co_off = u10 & 0xFFu;
+      uint col_off = (u10 >> 8u) & 0xFFu;
+      uint fac_off = (u10 >> 16u) & 0xFFu;
+      offset += 11;
+
+      vec3 co = (co_off < SVM_STACK_SIZE) ? svm_stack_get3(co_off) : sd.P;
+      float f = svm_wave_eval(
+          wtype, bands_dir, rings_dir, profile, co * scale, distort, detail, dscale, drough, phase);
+      if (fac_off != SVM_STACK_INVALID) {
+        svm_stack_set(fac_off, f);
+      }
+      if (col_off != SVM_STACK_INVALID) {
+        svm_stack_set3(col_off, vec3(f));
       }
       break;
     }
@@ -1243,16 +1669,93 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag)
       }
       break;
     }
-    case NODE_CLOSURE_SET_NORMAL:
-    case NODE_ENTER_BUMP_EVAL:
-    case NODE_LEAVE_BUMP_EVAL:
+    case NODE_CLOSURE_SET_NORMAL: {
+      uint u0 = nodes.v[offset + 0];
+      uint dir_off = u0 & 0xFFu;
+      uint norm_off = (u0 >> 8u) & 0xFFu;
+      offset += 1;
+      vec3 N = safe_normalize(svm_stack_get3(dir_off));
+      if (!is_zero_v3(N)) {
+        sd.N = N;
+        svm_stack_set3(norm_off, N);
+      }
+      break;
+    }
+    case NODE_ENTER_BUMP_EVAL: {
+      uint st_off = nodes.v[offset + 0] & 0xFFu;
+      offset += 1;
+      svm_stack_set3(st_off + 0u, sd.P);
+      svm_stack_set(st_off + 3u, sd.dP);
+      break;
+    }
+    case NODE_LEAVE_BUMP_EVAL: {
+      uint st_off = nodes.v[offset + 0] & 0xFFu;
+      offset += 1;
+      sd.P = svm_stack_get3(st_off + 0u);
+      sd.dP = svm_stack_get(st_off + 3u);
+      break;
+    }
+    case NODE_SET_BUMP: {
+#ifdef SVM_NO_SURFACE_BSDF
+      offset += 5;
+#else
+      float scale = svm_load_in_f(nodes.v[offset + 0]);
+      float strength = max(svm_load_in_f(nodes.v[offset + 1]), 0.0);
+      float bump_fw = uintBitsToFloat(nodes.v[offset + 2]);
+      uint u3 = nodes.v[offset + 3];
+      uint norm_off = u3 & 0xFFu;
+      uint invert = (u3 >> 8u) & 0xFFu;
+      uint use_obj_space = (u3 >> 16u) & 0xFFu;
+      uint center_off = (u3 >> 24u) & 0xFFu;
+      uint u4 = nodes.v[offset + 4];
+      uint dx_off = u4 & 0xFFu;
+      uint dy_off = (u4 >> 8u) & 0xFFu;
+      uint out_off = (u4 >> 16u) & 0xFFu;
+      offset += 5;
+
+      vec3 normal_in = (norm_off == SVM_STACK_INVALID) ? sd.N : svm_stack_get3(norm_off);
+      vec3 dPdx, dPdy;
+      differential_from_compact(sd.Ng, sd.dP, dPdx, dPdy);
+      if (use_obj_space != 0u && sd.object != OBJECT_NONE) {
+        normal_in = object_inverse_norm(sd.object, normal_in);
+        dPdx = object_inverse_dir(sd.object, dPdx);
+        dPdy = object_inverse_dir(sd.object, dPdy);
+      }
+
+      vec3 Rx = cross(dPdy, normal_in);
+      vec3 Ry = cross(normal_in, dPdx);
+      float h_c = svm_stack_get(center_off);
+      float h_x = svm_stack_get(dx_off);
+      float h_y = svm_stack_get(dy_off);
+      float det = dot(dPdx, Rx);
+      vec3 surfgrad = (h_x - h_c) * Rx + (h_y - h_c) * Ry;
+      if (invert != 0u) {
+        scale = -scale;
+      }
+      float sgn_det = (det < 0.0) ? -1.0 : 1.0;
+      vec3 normal_out = safe_normalize(bump_fw * abs(det) * normal_in - scale * sgn_det * surfgrad);
+      if (is_zero_v3(normal_out)) {
+        normal_out = normal_in;
+      }
+      else {
+        normal_out = safe_normalize(strength * normal_out + (1.0 - strength) * normal_in);
+        if (is_zero_v3(normal_out)) {
+          normal_out = normal_in;
+        }
+      }
+      if (use_obj_space != 0u && sd.object != OBJECT_NONE) {
+        normal_out = object_forward_norm(sd.object, normal_out);
+      }
+      svm_stack_set3(out_off, normal_out);
+#endif
+      break;
+    }
     case NODE_SET_DISPLACEMENT:
       offset += 1;
       break;
     case NODE_LAYER_WEIGHT:
       offset += 3;
       break;
-    case NODE_SET_BUMP:
     case NODE_DISPLACEMENT:
       offset += 5;
       break;
@@ -1269,6 +1772,21 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag)
     case NODE_TEX_IMAGE_BOX_DERIVATIVE:
     case NODE_VECTOR_DISPLACEMENT:
       offset += 8;
+      break;
+    case NODE_TEX_GRADIENT:
+      offset += 2;
+      break;
+    case NODE_TEX_WHITE_NOISE:
+      offset += 3;
+      break;
+    case NODE_TEX_MAGIC:
+      offset += 4;
+      break;
+    case NODE_TEX_BRICK:
+      offset += 19;
+      break;
+    case NODE_TEX_VORONOI:
+      offset += 12;
       break;
     case NODE_VECTOR_MATH:
     case NODE_VECTOR_MATH_DERIVATIVE:

@@ -327,6 +327,182 @@ vec3 equirectangular_to_direction(float u, float v)
   return vec3(sin(theta) * cos(phi), sin(theta) * sin(phi), cos(theta));
 }
 
+vec2 direction_to_equirectangular(vec3 dir)
+{
+  if (is_zero_v3(dir)) {
+    return vec2(0.0);
+  }
+  float phi = (dir.x == 0.0 && dir.y == 0.0) ? 0.0 : atan(dir.y, dir.x);
+  float u = (phi - M_PI_F) / (-M_2PI_F);
+  float v = (safe_acosf(dir.z / length(dir)) - M_PI_F) / (-M_PI_F);
+  return vec2(u, v);
+}
+
+vec3 background_map_sample(vec2 rand, out float pdf)
+{
+  int res_x = params.data.background.map_res_x;
+  int res_y = params.data.background.map_res_y;
+  int cdf_width = res_x + 1;
+  Vec2Buf marg = Vec2Buf(params.arrays.light_background_marginal_cdf);
+  Vec2Buf cond = Vec2Buf(params.arrays.light_background_conditional_cdf);
+
+  int first = 0;
+  int count = res_y;
+  while (count > 0) {
+    int step = count >> 1;
+    int middle = first + step;
+    if (marg.v[middle].y < rand.y) {
+      first = middle + 1;
+      count -= step + 1;
+    }
+    else {
+      count = step;
+    }
+  }
+  int index_v = clamp(first - 1, 0, res_y - 1);
+  vec2 cdf_v = marg.v[index_v];
+  vec2 cdf_next_v = marg.v[index_v + 1];
+  vec2 cdf_last_v = marg.v[res_y];
+  float dv = inverse_lerp(cdf_v.y, cdf_next_v.y, rand.y);
+  float v = (float(index_v) + dv) / float(res_y);
+
+  int row_off = index_v * cdf_width;
+  first = 0;
+  count = res_x;
+  while (count > 0) {
+    int step = count >> 1;
+    int middle = first + step;
+    if (cond.v[row_off + middle].y < rand.x) {
+      first = middle + 1;
+      count -= step + 1;
+    }
+    else {
+      count = step;
+    }
+  }
+  int index_u = clamp(first - 1, 0, res_x - 1);
+  vec2 cdf_u = cond.v[row_off + index_u];
+  vec2 cdf_next_u = cond.v[row_off + index_u + 1];
+  vec2 cdf_last_u = cond.v[row_off + res_x];
+  float du = inverse_lerp(cdf_u.y, cdf_next_u.y, rand.x);
+  float u = (float(index_u) + du) / float(res_x);
+
+  float sin_theta = sin(M_PI_F * v);
+  float denom = (M_2PI_F * M_PI_F * sin_theta) * cdf_last_u.x * cdf_last_v.x;
+  pdf = (sin_theta == 0.0 || denom == 0.0) ? 0.0 : ((cdf_u.x * cdf_v.x) / denom);
+  return equirectangular_to_direction(u, v);
+}
+
+float background_map_pdf(vec3 direction)
+{
+  vec2 uv = direction_to_equirectangular(direction);
+  int res_x = params.data.background.map_res_x;
+  int res_y = params.data.background.map_res_y;
+  int cdf_width = res_x + 1;
+  float sin_theta = sin(uv.y * M_PI_F);
+  if (sin_theta == 0.0) {
+    return 0.0;
+  }
+  int index_u = clamp(int(uv.x * float(res_x)), 0, res_x - 1);
+  int index_v = clamp(int(uv.y * float(res_y)), 0, res_y - 1);
+
+  Vec2Buf marg = Vec2Buf(params.arrays.light_background_marginal_cdf);
+  Vec2Buf cond = Vec2Buf(params.arrays.light_background_conditional_cdf);
+  vec2 cdf_last_u = cond.v[index_v * cdf_width + res_x];
+  vec2 cdf_last_v = marg.v[res_y];
+  float denom = (M_2PI_F * M_PI_F * sin_theta) * cdf_last_u.x * cdf_last_v.x;
+  if (denom == 0.0) {
+    return 0.0;
+  }
+  vec2 cdf_u = cond.v[index_v * cdf_width + index_u];
+  vec2 cdf_v = marg.v[index_v];
+  return (cdf_u.x * cdf_v.x) / denom;
+}
+
+vec3 background_sun_sample(vec2 rand, out float pdf)
+{
+  vec3 N = params.data.background.sun.xyz;
+  float angle = params.data.background.sun.w;
+  float unused;
+  return sample_uniform_cone(N, one_minus_cos(angle), rand, unused, pdf);
+}
+
+float background_sun_pdf(vec3 D)
+{
+  return pdf_uniform_cone(params.data.background.sun.xyz, D, params.data.background.sun.w);
+}
+
+vec3 background_light_sample(vec2 rand, out float pdf)
+{
+  bool have_map = (params.data.background.map_res_x > 0 && params.data.background.map_res_y > 0 &&
+                   params.arrays.light_background_marginal_cdf != 0ul &&
+                   params.arrays.light_background_conditional_cdf != 0ul);
+  float sun_w = params.data.background.sun_weight;
+  float map_w = have_map ? params.data.background.map_weight : 0.0;
+  float total_w = sun_w + map_w;
+  if (total_w <= 0.0) {
+    pdf = 1.0 / M_4PI_F;
+    return sample_uniform_sphere(rand);
+  }
+  float inv_tot = 1.0 / total_w;
+  sun_w *= inv_tot;
+  map_w *= inv_tot;
+
+  vec3 D;
+  if (rand.x < sun_w) {
+    if (sun_w != 1.0) {
+      rand.x /= sun_w;
+    }
+    D = background_sun_sample(rand, pdf);
+    if (sun_w == 1.0) {
+      return D;
+    }
+    pdf *= sun_w;
+    if (map_w > 0.0) {
+      pdf += map_w * background_map_pdf(D);
+    }
+  }
+  else {
+    if (map_w != 1.0) {
+      rand.x = (rand.x - sun_w) / map_w;
+    }
+    D = background_map_sample(rand, pdf);
+    if (map_w == 1.0) {
+      return D;
+    }
+    pdf *= map_w;
+    if (sun_w > 0.0) {
+      pdf += sun_w * background_sun_pdf(D);
+    }
+  }
+  return D;
+}
+
+float background_light_pdf(vec3 direction)
+{
+  bool have_map = (params.data.background.map_res_x > 0 && params.data.background.map_res_y > 0 &&
+                   params.arrays.light_background_marginal_cdf != 0ul &&
+                   params.arrays.light_background_conditional_cdf != 0ul);
+  float sun_w = params.data.background.sun_weight;
+  float map_w = have_map ? params.data.background.map_weight : 0.0;
+  float total_w = sun_w + map_w;
+  if (total_w <= 0.0) {
+    return 1.0 / M_4PI_F;
+  }
+  float inv_tot = 1.0 / total_w;
+  sun_w *= inv_tot;
+  map_w *= inv_tot;
+
+  float pdf = 0.0;
+  if (sun_w > 0.0) {
+    pdf += background_sun_pdf(direction) * sun_w;
+  }
+  if (map_w > 0.0) {
+    pdf += background_map_pdf(direction) * map_w;
+  }
+  return pdf;
+}
+
 bool lamp_light_sample_pos(int lamp, vec2 rand, vec3 P, vec3 N, inout VkLightSample ls)
 {
   KernelLight kl = LightBuf(params.arrays.lights).v[lamp];
@@ -410,18 +586,22 @@ bool lamp_light_sample_pos(int lamp, vec2 rand, vec3 P, vec3 N, inout VkLightSam
     return ls.pdf > 0.0;
   }
   else if (kl.type == LIGHT_BACKGROUND) {
-    /* Uniform sphere fallback for background NEE */
-    float z = 1.0 - 2.0 * rand.x;
-    float r = safe_sqrtf(1.0 - z * z);
-    float phi = M_2PI_F * rand.y;
-    vec3 D = vec3(r * cos(phi), r * sin(phi), z);
+    float bg_pdf = 0.0;
+    vec3 D;
+    if (params.data.background.use_mis != 0) {
+      D = background_light_sample(rand, bg_pdf);
+    }
+    else {
+      D = sample_uniform_sphere(rand);
+      bg_pdf = 1.0 / M_4PI_F;
+    }
     ls.D = D;
     ls.P = -D;
     ls.Ng = -D;
     ls.t = FLT_MAX;
     ls.eval_fac = 1.0;
-    ls.pdf = 1.0 / (4.0 * M_PI_F);
-    return true;
+    ls.pdf = bg_pdf;
+    return bg_pdf > 0.0;
   }
 
   return false;
@@ -539,6 +719,28 @@ float light_mis_weight_forward_surface(VkShaderData sd,
   }
 
   return power_heuristic(mis_ray_pdf, light_pdf);
+}
+
+float light_mis_weight_forward_background(vec3 ray_D, uint path_flag, float mis_ray_pdf)
+{
+  if (params.data.integrator.use_direct_light == 0 || params.data.background.use_mis == 0 ||
+      (path_flag & PATH_RAY_MIS_SKIP) != 0u || mis_ray_pdf <= 0.0)
+  {
+    return 1.0;
+  }
+
+  float pdf = background_light_pdf(ray_D);
+  if (params.data.integrator.use_light_tree != 0) {
+    if (params.arrays.light_to_tree != 0ul && params.data.background.object_index >= 0) {
+      uint light_id = U32Buf(params.arrays.light_to_tree).v[params.data.background.object_index];
+      pdf *= light_tree_selection_pdf(0, light_id);
+    }
+  }
+  else {
+    pdf *= params.data.integrator.distribution_pdf_lights;
+  }
+
+  return power_heuristic(mis_ray_pdf, pdf);
 }
 
 /* --------------------------------------------------------------------

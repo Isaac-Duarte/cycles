@@ -30,7 +30,9 @@ void camera_sample_ray(uint x,
                        out vec3 ray_P,
                        out vec3 ray_D,
                        out float ray_tmin,
-                       out float ray_tmax)
+                       out float ray_tmax,
+                       out float ray_dP,
+                       out float ray_dD)
 {
   vec2 raster = vec2(float(x), float(y));
   if (params.data.integrator.pixel_jitter_x >= FLT_MAX * 0.5) {
@@ -81,6 +83,9 @@ void camera_sample_ray(uint x,
                                           D));
     ray_tmin = 0.0;
     ray_tmax = cliplength;
+    ray_dP = 0.5 * (length(params.data.cam.dx.xyz) + length(params.data.cam.dy.xyz)) *
+             params.data.cam.differential_scale;
+    ray_dD = 0.0;
   }
   else {
     /* Perspective camera (default) */
@@ -102,6 +107,16 @@ void camera_sample_ray(uint x,
                                           params.data.cam.cameratoworld[1],
                                           params.data.cam.cameratoworld[2],
                                           D));
+
+    vec3 Dcenter = transform_direction(params.data.cam.cameratoworld[0],
+                                       params.data.cam.cameratoworld[1],
+                                       params.data.cam.cameratoworld[2],
+                                       Pcamera);
+    vec3 Dcenter_n = normalize(Dcenter);
+    vec3 dDx = normalize(Dcenter + params.data.cam.dx.xyz) - Dcenter_n;
+    vec3 dDy = normalize(Dcenter + params.data.cam.dy.xyz) - Dcenter_n;
+    ray_dP = 0.0;
+    ray_dD = 0.5 * (length(dDx) + length(dDy)) * params.data.cam.differential_scale;
 
     float z_inv = 1.0 / normalize(Pcamera).z;
     ray_P += (nearclip * z_inv) * ray_D;
@@ -195,16 +210,17 @@ void main()
                        vec2(0.0);
 
   vec3 ray_P, ray_D;
-  float ray_tmin, ray_tmax;
-  camera_sample_ray(x, y, rand_filter, rand_lens, ray_P, ray_D, ray_tmin, ray_tmax);
+  float ray_tmin, ray_tmax, ray_dP, ray_dD;
+  camera_sample_ray(
+      x, y, rand_filter, rand_lens, ray_P, ray_D, ray_tmin, ray_tmax, ray_dP, ray_dD);
 
   /* Write ray */
   state_set_ray_P(state, ray_P);
   state_set_ray_D(state, ray_D);
   state_set_ray_tmin(state, ray_tmin);
   state_set_ray_tmax(state, ray_tmax);
-  state_set_ray_dP(state, 0.0);
-  state_set_ray_dD(state, 0.0);
+  state_set_ray_dP(state, ray_dP);
+  state_set_ray_dD(state, ray_dD);
   state_set_ray_time(state, 0.5);
 
   /* Initialize integrator path state */

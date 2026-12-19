@@ -70,6 +70,7 @@ void main()
         sd.u = 0.0;
         sd.v = 0.0;
         sd.ray_length = isect_t;
+        sd.dP = 0.0;
         sd.object = kl.object_id;
         sd.prim = lamp;
         sd.shader = kl.shader_id;

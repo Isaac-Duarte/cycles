@@ -22,8 +22,10 @@
 
 const float M_PI_F = 3.14159265358979323846;
 const float M_2PI_F = 6.28318530717958647692;
+const float M_4PI_F = 12.56637061435917295385;
 const float M_PI_2_F = 1.57079632679489661923;
 const float M_1_PI_F = 0.31830988618379067154;
+const float M_1_2PI_F = 0.15915494309189533577;
 const float FLT_MAX = 3.402823466e+38;
 const float FLT_MIN = 1.175494351e-38;
 const float FLT_EPSILON = 1.192092896e-07;
@@ -127,6 +129,7 @@ const uint SHADER_EXCLUDE_ANY = (SHADER_EXCLUDE_DIFFUSE | SHADER_EXCLUDE_GLOSSY 
 const uint SHADER_MASK = ~(SHADER_SMOOTH_NORMAL | SHADER_CAST_SHADOW | SHADER_USE_MIS |
                            SHADER_EXCLUDE_ANY);
 
+const int SD_USE_BUMP_MAP_CORRECTION = (1 << 15);
 const int SD_MIS_FRONT = (1 << 16);
 const int SD_HAS_TRANSPARENT_SHADOW = (1 << 17);
 const int SD_HAS_CONSTANT_EMISSION = (1 << 27);
@@ -218,9 +221,108 @@ float safe_acosf(float x)
   return acos(clamp(x, -1.0, 1.0));
 }
 
+float sin_from_cos(float c)
+{
+  return safe_sqrtf(1.0 - c * c);
+}
+
+float safe_divide(float a, float b)
+{
+  return (b != 0.0) ? (a / b) : 0.0;
+}
+
+float inverse_lerp(float a, float b, float x)
+{
+  float d = b - a;
+  return (d != 0.0) ? ((x - a) / d) : 0.0;
+}
+
 float copysignf(float mag, float sgn)
 {
   return (sgn < 0.0) ? -abs(mag) : abs(mag);
+}
+
+float c_fmod(float x, float y)
+{
+  return x - y * trunc(x / y);
+}
+
+vec2 c_fmod2(vec2 x, float y)
+{
+  return x - y * trunc(x / y);
+}
+
+vec3 c_fmod3(vec3 x, float y)
+{
+  return x - y * trunc(x / y);
+}
+
+vec4 c_fmod4(vec4 x, float y)
+{
+  return x - y * trunc(x / y);
+}
+
+float fast_erff(float x)
+{
+  const float a1 = 0.0705230784;
+  const float a2 = 0.0422820123;
+  const float a3 = 0.0092705272;
+  const float a4 = 0.0001520143;
+  const float a5 = 0.0002765672;
+  const float a6 = 0.0000430638;
+  float a = abs(x);
+  if (a >= 12.3) {
+    return copysignf(1.0, x);
+  }
+  float b = 1.0 - (1.0 - a);
+  float r = (((((a6 * b + a5) * b + a4) * b + a3) * b + a2) * b + a1) * b + 1.0;
+  float s = r * r;
+  float t = s * s;
+  float u = t * t;
+  float v = u * u;
+  return copysignf(1.0 - 1.0 / v, x);
+}
+
+float fast_ierff(float x)
+{
+  float a = min(abs(x), 0.99999994);
+  float w = -log((1.0 - a) * (1.0 + a));
+  float p;
+  if (w < 5.0) {
+    w = w - 2.5;
+    p = 2.81022636e-08;
+    p = p * w + 3.43273939e-07;
+    p = p * w - 3.5233877e-06;
+    p = p * w - 4.39150654e-06;
+    p = p * w + 0.00021858087;
+    p = p * w - 0.00125372503;
+    p = p * w - 0.00417768164;
+    p = p * w + 0.246640727;
+    p = p * w + 1.50140941;
+  }
+  else {
+    w = sqrt(w) - 3.0;
+    p = -0.000200214257;
+    p = p * w + 0.000100950558;
+    p = p * w + 0.00134934322;
+    p = p * w - 0.00367342844;
+    p = p * w + 0.00573950773;
+    p = p * w - 0.0076224613;
+    p = p * w + 0.00943887047;
+    p = p * w + 1.00167406;
+    p = p * w + 2.83297682;
+  }
+  return p * x;
+}
+
+float one_minus_cos(float angle)
+{
+  return (angle > 0.2) ? (1.0 - cos(angle)) : (2.0 * sqr(sin(0.5 * angle)));
+}
+
+float sin_sqr_to_one_minus_cos(float s_sq)
+{
+  return (s_sq < 0.00068523) ? (0.5 * s_sq) : (1.0 - safe_sqrtf(1.0 - s_sq));
 }
 
 vec3 safe_normalize(vec3 v)
@@ -349,6 +451,64 @@ void sample_cos_hemisphere(vec3 N, vec2 rand, out vec3 wo, out float pdf)
   make_orthonormals(N, T, B);
   wo = normalize(disk.x * T + disk.y * B + z * N);
   pdf = z * M_1_PI_F;
+}
+
+vec3 sample_uniform_sphere(vec2 rand)
+{
+  float z = 1.0 - 2.0 * rand.x;
+  float r = safe_sqrtf(1.0 - z * z);
+  float phi = M_2PI_F * rand.y;
+  return vec3(r * cos(phi), r * sin(phi), z);
+}
+
+vec3 sample_uniform_cone(vec3 N, float one_minus_cos_angle, vec2 rand, out float cos_theta, out float pdf)
+{
+  if (one_minus_cos_angle > 0.0) {
+    cos_theta = 1.0 - rand.x * one_minus_cos_angle;
+    float sin_theta = sin_from_cos(cos_theta);
+    float phi = M_2PI_F * rand.y;
+    vec3 T, B;
+    make_orthonormals(N, T, B);
+    pdf = M_1_2PI_F / one_minus_cos_angle;
+    return normalize(T * (sin_theta * cos(phi)) + B * (sin_theta * sin(phi)) + N * cos_theta);
+  }
+  cos_theta = 1.0;
+  pdf = 1.0;
+  return N;
+}
+
+float pdf_uniform_cone(vec3 N, vec3 D, float angle)
+{
+  float z = one_minus_cos(angle);
+  if (z <= 0.0) {
+    return 0.0;
+  }
+  return (dot(N, D) >= 1.0 - z) ? (M_1_2PI_F / z) : 0.0;
+}
+
+vec3 ensure_valid_specular_reflection(vec3 Ng, vec3 I, vec3 N)
+{
+  vec3 R = 2.0 * dot(N, I) * N - I;
+  float Iz = dot(I, Ng);
+  float threshold = min(0.9 * Iz, 0.01);
+  if (dot(Ng, R) >= threshold) {
+    return N;
+  }
+  vec3 X = N - dot(N, Ng) * Ng;
+  float x_len2 = dot(X, X);
+  X = (x_len2 > 0.0) ? (X * inversesqrt(x_len2)) : N;
+  float Ix = dot(I, X);
+  float a = Ix * Ix + Iz * Iz;
+  if (a <= 0.0) {
+    return Ng;
+  }
+  float b = 2.0 * (a + Iz * threshold);
+  float c = sqr(threshold + Iz);
+  float disc = safe_sqrtf(b * b - 4.0 * a * c);
+  float Nz2 = (Ix < 0.0) ? (0.25 * (b + disc) / a) : (0.25 * (b - disc) / a);
+  float Nx = safe_sqrtf(1.0 - Nz2);
+  float Nz = safe_sqrtf(Nz2);
+  return normalize(Nx * X + Nz * Ng);
 }
 
 /* Ray origin offset (Ray Tracing Gems Ch. 6, matching src/kernel/bvh/util.h) */

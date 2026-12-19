@@ -5,6 +5,7 @@
 #version 460
 
 #define SVM_NO_SURFACE_BSDF
+#include "light.glsl"
 #include "state.glsl"
 #include "svm.glsl"
 
@@ -66,12 +67,16 @@ void main()
   if (!is_transparent_bg) {
     int bg_shader = params.data.background.surface_shader;
     if (bg_shader != SHADER_NONE && is_light_visible_to_path(uint(bg_shader), path_visibility)) {
+      vec3 ray_D = state_get_ray_D(state);
       if (!shader_constant_emission(bg_shader, L)) {
         VkShaderData sd;
-        shader_setup_from_background(state_get_ray_D(state), sd);
+        shader_setup_from_background(ray_D, sd);
         svm_eval_surface(sd, path_visibility, path_flag | PATH_RAY_EMISSION);
         L = g_svm_background;
       }
+      float mis_w = light_mis_weight_forward_background(
+          ray_D, path_flag, state_get_mis_ray_pdf(state));
+      L *= mis_w;
     }
   }
 

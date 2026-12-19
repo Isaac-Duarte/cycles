@@ -60,6 +60,7 @@ void main()
       sd.u = 0.0;
       sd.v = 0.0;
       sd.ray_length = ray_tmax;
+      sd.dP = 0.0;
       sd.object = light_obj;
       sd.prim = light_prim;
       sd.shader = kl.shader_id;
