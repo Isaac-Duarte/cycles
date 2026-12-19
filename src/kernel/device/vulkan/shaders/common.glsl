@@ -732,7 +732,7 @@ vec4 color_srgb_to_linear_v4(vec4 c)
 vec2 direction_to_spherical(vec3 dir)
 {
   float theta = safe_acosf(dir.z);
-  float phi = atan(dir.x, dir.y);
+  float phi = atan(dir.y, dir.x);
   return vec2(theta, phi);
 }
 

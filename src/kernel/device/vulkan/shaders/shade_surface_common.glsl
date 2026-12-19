@@ -7,6 +7,7 @@
 #endif
 
 #include "light.glsl"
+#include "params_ext.glsl"
 #include "state.glsl"
 #include "svm.glsl"
 
@@ -712,6 +713,11 @@ void integrate_direct_light(int state,
   if (params.state.shadow_path_bsdf_eval_average != 0ul) {
     F32Buf(params.state.shadow_path_bsdf_eval_average).v[sh] = average_v3(contrib);
   }
+
+  if ((params.data.kernel_features & VKEXT_KERNEL_FEATURE_VOLUME) != 0ul) {
+    shadow_set_volume_bounds_bounce(sh, state_get_volume_bounds_bounce(state));
+    volume_stack_copy_to_shadow(sh, state);
+  }
 }
 
 void main()
@@ -1264,6 +1270,15 @@ void main()
     state_set_mis_origin_n(state, sd.N);
     state_set_min_ray_pdf(state, min(bsdf_pdf, state_get_min_ray_pdf(state)));
     state_set_rng_offset(state, rng_offset + uint(PRNG_BOUNCE_NUM));
+  }
+
+  if (is_transparent || is_transmit) {
+    vk_volume_surface_enter_exit(state,
+                                 sd.object,
+                                 int(U32Buf(params.arrays.tri_shader).v[sd.prim]),
+                                 sd.shader_flag,
+                                 ray_D,
+                                 sd.backfacing ? -sd.Ng : sd.Ng);
   }
 
   integrator_path_next(state,

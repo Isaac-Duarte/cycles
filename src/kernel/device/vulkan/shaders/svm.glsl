@@ -260,7 +260,7 @@ VkClosure g_svm_closures[VK_MAX_CLOSURES];
  * Shader Data & Attribute Setup
  */
 
-bool shader_constant_emission(int shader_id, out vec3 L)
+bool shader_constant_emission(int shader_id, inout vec3 L)
 {
   int idx = shader_id & int(SHADER_MASK);
   KernelShader ks = ShaderBuf(params.arrays.shaders).v[idx];
@@ -268,7 +268,6 @@ bool shader_constant_emission(int shader_id, out vec3 L)
     L = ks.constant_emission;
     return true;
   }
-  L = vec3(0.0);
   return false;
 }
 
@@ -1236,6 +1235,72 @@ vec4 vk_hash_dim_to_v4(uint dims, vec4 k)
   return out_v;
 }
 
+/* Exact Cycles 5.0 PCG integer hashes for 2D/3D/4D Voronoi (src/util/hash.h:40-85) */
+ivec2 vk_hash_pcg2d_i(ivec2 v)
+{
+  v = v * 1664525 + 1013904223;
+  v.x += v.y * 1664525;
+  v.y += v.x * 1664525;
+  v = v ^ (v >> 16);
+  v.x += v.y * 1664525;
+  v.y += v.x * 1664525;
+  return v & ivec2(0x7FFFFFFF);
+}
+
+ivec3 vk_hash_pcg3d_i(ivec3 v)
+{
+  v = v * 1664525 + 1013904223;
+  v.x += v.y * v.z;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  v = v ^ (v >> 16);
+  v.x += v.y * v.z;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  return v & ivec3(0x7FFFFFFF);
+}
+
+ivec4 vk_hash_pcg4d_i(ivec4 v)
+{
+  v = v * 1664525 + 1013904223;
+  v.x += v.y * v.w;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  v.w += v.y * v.z;
+  v = v ^ (v >> 16);
+  v.x += v.y * v.w;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  v.w += v.y * v.z;
+  return v & ivec4(0x7FFFFFFF);
+}
+
+void vk_voronoi_hash(uint dims, vec4 cell, out vec4 pos_h, out vec3 col_h)
+{
+  const float inv_pcg = 1.0 / 2147483647.0;
+  pos_h = vec4(0.0);
+  if (dims == 1u) {
+    vec4 h = vk_hash_dim_to_v4(1u, cell);
+    pos_h.x = h.x;
+    col_h = h.xyz;
+  }
+  else if (dims == 2u) {
+    ivec2 p = ivec2(cell.xy);
+    pos_h.xy = vec2(vk_hash_pcg2d_i(p)) * inv_pcg;
+    col_h = vec3(vk_hash_pcg3d_i(ivec3(p, 0))) * inv_pcg;
+  }
+  else if (dims == 3u) {
+    ivec3 p = ivec3(cell.xyz);
+    col_h = vec3(vk_hash_pcg3d_i(p)) * inv_pcg;
+    pos_h.xyz = col_h;
+  }
+  else {
+    ivec4 p = ivec4(cell);
+    pos_h = vec4(vk_hash_pcg4d_i(p)) * inv_pcg;
+    col_h = pos_h.xyz;
+  }
+}
+
 float vk_voronoi_dist(vec4 a, vec4 b, uint dims, uint metric, float exponent)
 {
   vec4 d = abs(a - b);
@@ -1296,13 +1361,15 @@ void vk_voronoi_single(uint dims,
         co += off1;
         if (co == off1) continue;
       }
-      vec4 hp = vk_hash_dim_to_v4(dims, cell + co);
+      vec4 hp;
+      vec3 hc;
+      vk_voronoi_hash(dims, cell + co, hp, hc);
       vec4 pp = co + hp * randomness;
 
       if (pass == 0) {
         float d = vk_voronoi_dist(pp, local, dims, eff_metric, exponent);
         if (feature == 2u) {
-          vec3 pc = hp.xyz;
+          vec3 pc = hc;
           if (!sm_init) {
             sm_d = d; sm_c = pc; sm_p = pp; sm_init = true;
           }
@@ -1356,7 +1423,8 @@ void vk_voronoi_single(uint dims,
   vec4 best_off = (feature == 1u) ? off2 : off1;
   vec4 best_pos = (feature == 1u) ? pos2 : pos1;
   out_dist = (feature == 4u) ? (0.5 * pass2_min) : ((feature == 1u) ? d2 : d1);
-  out_col = vk_hash_dim_to_v4(dims, cell + best_off).xyz;
+  vec4 unused_hp;
+  vk_voronoi_hash(dims, cell + best_off, unused_hp, out_col);
   out_pos = cell + best_pos;
 }
 
@@ -2328,7 +2396,24 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       }
       vec3 data = P_eval;
       if (gtype == 1u) data = sd.N;
-      else if (gtype == 2u) { vec3 T, B; make_orthonormals(sd.N, T, B); data = T; }
+      else if (gtype == 2u) {
+        /* Exact primitive_tangent (src/kernel/geom/primitive.h:163-177) */
+        vec3 gen = vec3(0.0);
+        if (!find_triangle_attribute(sd.object, sd.prim, sd.u, sd.v, ATTR_STD_GENERATED, gen)) {
+          gen = object_inverse_pos(sd.object, sd.P);
+        }
+        vec3 tang = vec3(-(gen.y - 0.5), gen.x - 0.5, 0.0);
+        tang = object_forward_norm(sd.object, tang);
+        vec3 c = cross(tang, sd.N);
+        if (dot(c, c) > 1e-12) {
+          data = cross(sd.N, normalize(c));
+        }
+        else {
+          vec3 T, B;
+          make_orthonormals(sd.N, T, B);
+          data = T;
+        }
+      }
       else if (gtype == 3u) data = sd.wi;
       else if (gtype == 4u) data = sd.Ng;
       else if (gtype == 5u) data = vec3(sd.u, sd.v, 0.0);
@@ -2675,9 +2760,10 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
         float rad_y = uintBitsToFloat(nodes.v[offset + 3]);
         float rad_z = uintBitsToFloat(nodes.v[offset + 4]);
         vec2 sph = direction_to_spherical(dir);
-        float theta = min(sph.x, M_PI_2_F - 0.001);
+        float theta = sph.x;
         float phi = -sph.y + M_PI_2_F;
         float gamma = sky_angle_between(theta, phi, suntheta, sunphi);
+        theta = min(theta, M_PI_2_F - 0.001);
         vec3 rgb;
         if (sky_type == 0u) {
           /* Preetham (xyY -> XYZ -> RGB) */
@@ -3175,7 +3261,7 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       else if (gtype == 1u) { float r = max(p.x, 0.0); f = r * r; }
       else if (gtype == 2u) { float r = saturatef(p.x); f = r * r * (3.0 - 2.0 * r); }
       else if (gtype == 3u) f = (p.x + p.y) * 0.5;
-      else if (gtype == 6u) f = atan(p.y, p.x) * M_1_2PI_F + 0.5;
+      else if (gtype == 4u) f = atan(p.y, p.x) * M_1_2PI_F + 0.5;
       else {
         float r = max(0.999999 - length(p), 0.0);
         f = (gtype == 5u) ? (r * r) : r;

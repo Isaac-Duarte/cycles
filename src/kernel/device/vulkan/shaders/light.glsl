@@ -547,6 +547,7 @@ bool light_tree_traverse(bool sample_mode,
             sel_max = fallback_max;
             sel_min = 1.0;
             tot_min = float(num_pos);
+            u = fallback_u;
           }
         }
         out_pdf *= 0.5 * (sel_max / tot_max + sel_min / tot_min);
