@@ -7,8 +7,18 @@
 #define SVM_NO_SURFACE_BSDF
 #include "state.glsl"
 #include "svm.glsl"
+#include "volume.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void shadow_path_finish(int sh)
+{
+  if ((params.data.kernel_features & VKEXT_KERNEL_FEATURE_VOLUME) != 0ul) {
+    shadow_volume_stack_write(sh, 0, OBJECT_NONE, SHADER_NONE);
+    shadow_set_volume_bounds_bounce(sh, 0u);
+  }
+  integrator_shadow_path_terminate(sh, DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
+}
 
 void main()
 {
@@ -25,45 +35,81 @@ void main()
 
   uint packed_num_hits = shadow_get_packed_num_hits(sh);
   uint num_hits = packed_num_hits & 0xFFFu;
+  uint num_recorded = min(num_hits, 4u);
+  bool has_remaining = (num_hits >= 4u);
+  bool has_volumes = ((params.data.kernel_features & VKEXT_KERNEL_FEATURE_VOLUME) != 0ul);
   vec3 throughput = shadow_get_throughput(sh);
 
-  if (num_hits > 0u) {
-    uint num_recorded = min(num_hits, 4u);
+  if (num_hits > 0u || (has_volumes && !shadow_volume_stack_is_empty(sh))) {
+    vec3 ray_P = shadow_get_ray_P(sh);
     vec3 ray_D = shadow_get_ray_D(sh);
+    float ray_tmin = shadow_get_ray_tmin(sh);
+    float ray_tmax = shadow_get_ray_tmax(sh);
     float ray_dP = shadow_get_ray_dP(sh);
     float ray_dD = shadow_get_ray_dD(sh);
     uint tb = shadow_get_transparent_bounce(sh);
+    uint vbb = shadow_get_volume_bounds_bounce(sh);
     uint rng_off = shadow_get_rng_offset(sh);
 
-    for (uint hit = 0u; hit < num_recorded; ++hit) {
-      int h = int(hit);
-      int obj = shadow_get_isect_object(sh, h);
-      int prim = shadow_get_isect_prim(sh, h);
-      float u = shadow_get_isect_u(sh, h);
-      float v = shadow_get_isect_v(sh, h);
-      float t = shadow_get_isect_t(sh, h);
-
-      VkShaderData sd;
-      shader_setup_from_triangle_diff(obj, prim, u, v, t, ray_D, ray_dP, ray_dD, sd);
-      sd.ray_bounces = uvec4(shadow_get_bounce(sh), 0u, 0u, tb & 0xFFFFu);
-
-      if ((sd.shader_flag & SD_HAS_ONLY_VOLUME) == 0) {
-        svm_eval_surface(sd, PATH_RAY_VISIBILITY_SHADOW, 0u);
-        throughput *= g_svm_transparent_weight;
-        if (reduce_max_v3(throughput) <= 0.0) {
-          integrator_shadow_path_terminate(sh, DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
-          return;
+    /* Plus one iteration to account for the final volume segment after the last hit. */
+    for (uint hit = 0u; hit < num_recorded + 1u; ++hit) {
+      if (has_volumes && (hit < num_recorded || !has_remaining)) {
+        if (!shadow_volume_stack_is_empty(sh)) {
+          float seg_tmin = (hit == 0u) ? ray_tmin : shadow_get_isect_t(sh, int(hit - 1u));
+          float seg_tmax = (hit < num_recorded) ? shadow_get_isect_t(sh, int(hit)) : ray_tmax;
+          if (seg_tmax > seg_tmin) {
+            volume_shadow_attenuate(sh, ray_P, ray_D, seg_tmin, seg_tmax, throughput);
+            if (reduce_max_v3(throughput) <= 0.0) {
+              shadow_path_finish(sh);
+              return;
+            }
+          }
         }
-        tb += 1u;
-        rng_off += uint(PRNG_BOUNCE_NUM);
+      }
+
+      if (hit < num_recorded) {
+        int h = int(hit);
+        int obj = shadow_get_isect_object(sh, h);
+        int prim = shadow_get_isect_prim(sh, h);
+        float u = shadow_get_isect_u(sh, h);
+        float v = shadow_get_isect_v(sh, h);
+        float t = shadow_get_isect_t(sh, h);
+
+        VkShaderData sd;
+        shader_setup_from_triangle_diff(obj, prim, u, v, t, ray_D, ray_dP, ray_dD, sd);
+        sd.ray_bounces = uvec4(shadow_get_bounce(sh), 0u, 0u, tb & 0xFFFFu);
+
+        if ((sd.shader_flag & SD_HAS_ONLY_VOLUME) == 0) {
+          svm_eval_surface(sd, PATH_RAY_VISIBILITY_SHADOW, 0u);
+          throughput *= g_svm_transparent_weight;
+          if (reduce_max_v3(throughput) <= 0.0) {
+            shadow_path_finish(sh);
+            return;
+          }
+          tb += 1u;
+          rng_off += uint(PRNG_BOUNCE_NUM);
+        }
+        else {
+          vbb += 1u;
+          if (int(vbb) > VKEXT_VOLUME_BOUNDS_MAX) {
+            shadow_path_finish(sh);
+            return;
+          }
+        }
+
+        if (has_volumes && (sd.shader_flag & VKEXT_SD_HAS_VOLUME) != 0) {
+          int raw_shader = int(U32Buf(params.arrays.tri_shader).v[prim]);
+          shadow_volume_stack_enter_exit(sh, obj, raw_shader, sd.shader_flag, sd.backfacing);
+        }
       }
     }
 
     shadow_set_throughput(sh, throughput);
     shadow_set_transparent_bounce(sh, tb);
+    shadow_set_volume_bounds_bounce(sh, vbb);
     shadow_set_rng_offset(sh, rng_off);
 
-    if (num_hits >= 4u) {
+    if (has_remaining) {
       float last_hit_t = shadow_get_isect_t(sh, int(num_recorded - 1u));
       shadow_set_ray_tmin(sh, intersection_t_offset(last_hit_t));
       integrator_shadow_path_next(
@@ -79,5 +125,5 @@ void main()
   vec3 contribution = film_clamp_light(throughput, bounce);
   film_write_combined(render_buffer, pixel_index, sample_idx, contribution);
 
-  integrator_shadow_path_terminate(sh, DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
+  shadow_path_finish(sh);
 }

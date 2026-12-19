@@ -4,6 +4,7 @@
 
 #version 460
 
+#include "params_ext.glsl"
 #include "state.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -283,12 +284,21 @@ void main()
   state_set_isect_u(state, 0.0);
   state_set_isect_v(state, 0.0);
 
+  bool has_volumes = ((params.data.kernel_features & VKEXT_KERNEL_FEATURE_VOLUME) != 0ul);
+  if (has_volumes) {
+    volume_stack_write(
+        state, 0, params.data.background.object_index, params.data.background.volume_shader);
+    volume_stack_write(state, 1, OBJECT_NONE, SHADER_NONE);
+  }
+
+  uint next_kernel = (has_volumes && params.data.cam.is_inside_volume != 0) ?
+                         DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK :
+                         DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST;
+
   if (from_tile) {
-    integrator_path_init(state, DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+    integrator_path_init(state, next_kernel);
   }
   else {
-    integrator_path_next(state,
-                         DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA,
-                         DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+    integrator_path_next(state, DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA, next_kernel);
   }
 }

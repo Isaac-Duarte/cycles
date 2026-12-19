@@ -4,6 +4,7 @@
 
 #version 460
 
+#include "params_ext.glsl"
 #include "state.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -25,4 +26,8 @@ void main()
   int to_state = states.v[terminated_offset + global_index];
 
   integrator_shadow_state_move(to_state, from_state);
+  if ((params.data.kernel_features & VKEXT_KERNEL_FEATURE_VOLUME) != 0ul) {
+    shadow_volume_stack_write(from_state, 0, OBJECT_NONE, SHADER_NONE);
+    shadow_set_volume_bounds_bounce(from_state, 0u);
+  }
 }

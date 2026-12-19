@@ -7,6 +7,7 @@
 
 #include "bvh2.glsl"
 #include "light.glsl"
+#include "params_ext.glsl"
 #include "state.glsl"
 
 layout(set = 0, binding = 1) uniform accelerationStructureEXT vk_tlas;
@@ -143,6 +144,43 @@ void main()
   state_set_isect_object(state, isect.object);
   state_set_isect_type(state, isect.type);
 
+  /* Continue with volume kernel if inside a volume, regardless of whether we hit anything. */
+  bool has_volumes = ((params.data.kernel_features & VKEXT_KERNEL_FEATURE_VOLUME) != 0ul);
+  if (has_volumes && !volume_stack_is_empty(state)) {
+    bool hit_surface = hit && ((isect.type & PRIMITIVE_LAMP) == 0);
+    int shader_flags = 0;
+    if (hit_surface) {
+      int raw_shader = int(U32Buf(params.arrays.tri_shader).v[isect.prim]);
+      shader_flags = ShaderBuf(params.arrays.shaders).v[raw_shader & int(SHADER_MASK)].flags;
+    }
+
+    uint path_flag = state_get_flag(state);
+    float cont_prob = path_continuation_prob(state, path_flag);
+    state_set_continuation_prob(state, cont_prob);
+
+    if (cont_prob < 1.0) {
+      uint rng_pixel = state_get_rng_pixel(state);
+      uint sample_idx = state_get_sample(state);
+      uint rng_offset = state_get_rng_offset(state);
+      float r = path_rng_1D(rng_pixel, sample_idx, rng_offset + uint(PRNG_TERMINATE));
+      if (cont_prob <= 0.0 || r >= cont_prob) {
+        if ((shader_flags & SD_HAS_EMISSION) != 0) {
+          path_flag |= PATH_RAY_TERMINATE_ON_NEXT_SURFACE;
+        }
+        else {
+          path_flag |= PATH_RAY_TERMINATE_IN_NEXT_VOLUME;
+        }
+        state_set_flag(state, path_flag);
+      }
+    }
+
+    uint vol_kernel = (params.data_ext.integrator.volume_ray_marching != 0) ?
+                          DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME_RAY_MARCHING :
+                          DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME;
+    integrator_path_next(state, DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST, vol_kernel);
+    return;
+  }
+
   if (hit) {
     if ((isect.type & PRIMITIVE_LAMP) != 0) {
       integrator_path_next(state,
@@ -187,6 +225,38 @@ void main()
           return;
         }
       }
+    }
+
+    /* Volume-only boundary mesh pass-through (enter/exit volume stack without surface closures) */
+    if ((shader_flags & VKEXT_SD_HAS_ONLY_VOLUME) != 0) {
+      if ((path_flag & PATH_RAY_TERMINATE_ON_NEXT_SURFACE) != 0u || cont_prob <= 0.0) {
+        integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+        return;
+      }
+      if (cont_prob < 1.0) {
+        state_set_throughput(state, state_get_throughput(state) / cont_prob);
+      }
+      uint vbb = state_get_volume_bounds_bounce(state) + 1u;
+      state_set_volume_bounds_bounce(state, vbb);
+      if (int(vbb) > VKEXT_VOLUME_BOUNDS_MAX) {
+        integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+        return;
+      }
+      if (has_volumes) {
+        vec3 v0, v1, v2;
+        triangle_world_vertices(isect.object, isect.prim, v0, v1, v2);
+        vec3 Ng = cross(v1 - v0, v2 - v0);
+        if ((U32Buf(params.arrays.object_flag).v[isect.object] & SD_OBJECT_NEGATIVE_SCALE) != 0u) {
+          Ng = -Ng;
+        }
+        vk_volume_surface_enter_exit(state, isect.object, raw_shader, shader_flags, ray_D, Ng);
+      }
+      state_set_ray_tmin(state, intersection_t_offset(isect.t));
+      state_set_rng_offset(state, state_get_rng_offset(state) + uint(PRNG_BOUNCE_NUM));
+      integrator_path_next(state,
+                           DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST,
+                           DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+      return;
     }
 
     uint obj_flag = U32Buf(params.arrays.object_flag).v[isect.object];

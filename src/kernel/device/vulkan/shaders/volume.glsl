@@ -20,7 +20,12 @@ const uint VOL_SVM_STACK_SIZE = 48u;
 const uint VOL_SVM_STACK_INVALID = 255u;
 const uint VOL_SVM_INPUT_STACK_OFFSET_MASK = 0x7FC00000u;
 
+#ifdef VULKAN_SHADERS_SVM_GLSL
+#  define VOL_SHARED_STACK s_svm_stack
+#else
 shared float s_vol_stack[64][VOL_SVM_STACK_SIZE];
+#  define VOL_SHARED_STACK s_vol_stack
+#endif
 
 /* Volume SVM NodeType constants (src/kernel/svm/node_types_template.h) */
 const uint VNODE_END = 0u;
@@ -137,13 +142,13 @@ float g_vol_phase_g[VOL_MAX_PHASES];
 
 float vol_stack_get(uint off)
 {
-  return (off < VOL_SVM_STACK_SIZE) ? s_vol_stack[gl_LocalInvocationIndex][off] : 0.0;
+  return (off < VOL_SVM_STACK_SIZE) ? VOL_SHARED_STACK[gl_LocalInvocationIndex][off] : 0.0;
 }
 
 void vol_stack_set(uint off, float val)
 {
   if (off < VOL_SVM_STACK_SIZE) {
-    s_vol_stack[gl_LocalInvocationIndex][off] = val;
+    VOL_SHARED_STACK[gl_LocalInvocationIndex][off] = val;
   }
 }
 
@@ -151,9 +156,9 @@ vec3 vol_stack_get3(uint off)
 {
   if (off + 2u < VOL_SVM_STACK_SIZE) {
     uint lid = gl_LocalInvocationIndex;
-    return vec3(s_vol_stack[lid][off + 0u],
-                s_vol_stack[lid][off + 1u],
-                s_vol_stack[lid][off + 2u]);
+    return vec3(VOL_SHARED_STACK[lid][off + 0u],
+                VOL_SHARED_STACK[lid][off + 1u],
+                VOL_SHARED_STACK[lid][off + 2u]);
   }
   return vec3(0.0);
 }
@@ -162,9 +167,9 @@ void vol_stack_set3(uint off, vec3 v)
 {
   if (off + 2u < VOL_SVM_STACK_SIZE) {
     uint lid = gl_LocalInvocationIndex;
-    s_vol_stack[lid][off + 0u] = v.x;
-    s_vol_stack[lid][off + 1u] = v.y;
-    s_vol_stack[lid][off + 2u] = v.z;
+    VOL_SHARED_STACK[lid][off + 0u] = v.x;
+    VOL_SHARED_STACK[lid][off + 1u] = v.y;
+    VOL_SHARED_STACK[lid][off + 2u] = v.z;
   }
 }
 
@@ -188,129 +193,8 @@ vec3 vol_load_in_v3(U32Buf nodes, int off)
 }
 
 /* --------------------------------------------------------------------
- * Volume Stack Helpers (matches src/kernel/integrator/volume_stack.h)
+ * Volume Stack Property Queries (stack read/write/enter_exit live in params_ext.glsl)
  */
-
-struct VkVolumeStackEntry {
-  int object;
-  int shader;
-};
-
-VkVolumeStackEntry volume_stack_read(int state, int i)
-{
-  VkVolumeStackEntry e;
-  uint64_t ob_bda = params_state_ext.volume_stack_object[i];
-  uint64_t sh_bda = params_state_ext.volume_stack_shader[i];
-  e.object = (ob_bda != 0ul) ? I32Buf(ob_bda).v[state] : OBJECT_NONE;
-  e.shader = (sh_bda != 0ul) ? I32Buf(sh_bda).v[state] : SHADER_NONE;
-  return e;
-}
-
-void volume_stack_write(int state, int i, int obj, int sh)
-{
-  uint64_t ob_bda = params_state_ext.volume_stack_object[i];
-  uint64_t sh_bda = params_state_ext.volume_stack_shader[i];
-  if (ob_bda != 0ul) {
-    I32Buf(ob_bda).v[state] = obj;
-  }
-  if (sh_bda != 0ul) {
-    I32Buf(sh_bda).v[state] = sh;
-  }
-}
-
-void shadow_volume_stack_write(int sh_state, int i, int obj, int sh)
-{
-  uint64_t ob_bda = params_state_ext.shadow_volume_stack_object[i];
-  uint64_t sh_bda = params_state_ext.shadow_volume_stack_shader[i];
-  if (ob_bda != 0ul) {
-    I32Buf(ob_bda).v[sh_state] = obj;
-  }
-  if (sh_bda != 0ul) {
-    I32Buf(sh_bda).v[sh_state] = sh;
-  }
-}
-
-void volume_stack_copy_to_shadow(int sh_state, int state)
-{
-  if ((params.data.kernel_features & VKEXT_KERNEL_FEATURE_VOLUME) == 0ul) {
-    return;
-  }
-  int max_sz = int(min(params_data_ext.integrator.volume_stack_size, VKEXT_MAX_VOLUME_STACK_SIZE));
-  for (int i = 0; i < max_sz; ++i) {
-    VkVolumeStackEntry e = volume_stack_read(state, i);
-    shadow_volume_stack_write(sh_state, i, e.object, e.shader);
-    if (e.shader == SHADER_NONE) {
-      break;
-    }
-  }
-}
-
-bool volume_stack_is_empty(int state)
-{
-  if ((params.data.kernel_features & VKEXT_KERNEL_FEATURE_VOLUME) == 0ul) {
-    return true;
-  }
-  return volume_stack_read(state, 0).shader == SHADER_NONE;
-}
-
-void volume_stack_clean(int state)
-{
-  if (params.data.background.volume_shader != SHADER_NONE) {
-    volume_stack_write(state, 1, OBJECT_NONE, SHADER_NONE);
-  }
-  else {
-    volume_stack_write(state, 0, OBJECT_NONE, SHADER_NONE);
-  }
-}
-
-void volume_stack_enter_exit(int state, int obj, int sh, int sh_flag, bool backfacing)
-{
-  if ((sh_flag & VKEXT_SD_HAS_VOLUME) == 0) {
-    return;
-  }
-  int max_sz = int(min(params_data_ext.integrator.volume_stack_size, VKEXT_MAX_VOLUME_STACK_SIZE));
-  if (max_sz <= 1) {
-    return;
-  }
-
-  if (backfacing) {
-    for (int i = 0; i < max_sz - 1; ++i) {
-      VkVolumeStackEntry e = volume_stack_read(state, i);
-      if (e.shader == SHADER_NONE) {
-        break;
-      }
-      if (e.object == obj && e.shader == sh) {
-        int last = i;
-        while (last + 1 < max_sz - 1 && volume_stack_read(state, last + 1).shader != SHADER_NONE) {
-          ++last;
-        }
-        if (last != i) {
-          VkVolumeStackEntry last_e = volume_stack_read(state, last);
-          volume_stack_write(state, i, last_e.object, last_e.shader);
-        }
-        volume_stack_write(state, last, OBJECT_NONE, SHADER_NONE);
-        return;
-      }
-    }
-  }
-  else {
-    int i = 0;
-    for (; i < max_sz - 1; ++i) {
-      VkVolumeStackEntry e = volume_stack_read(state, i);
-      if (e.shader == SHADER_NONE) {
-        break;
-      }
-      if (e.object == obj && e.shader == sh) {
-        return;
-      }
-    }
-    if (i >= max_sz - 1) {
-      return;
-    }
-    volume_stack_write(state, i, obj, sh);
-    volume_stack_write(state, i + 1, OBJECT_NONE, SHADER_NONE);
-  }
-}
 
 float volume_object_density(int object)
 {
@@ -342,11 +226,11 @@ bool volume_entry_is_homogeneous(int object, int shader)
   return true;
 }
 
-bool volume_stack_is_homogeneous(int state)
+bool volume_stack_is_homogeneous_any(int state, bool is_shadow)
 {
   int max_sz = int(min(params_data_ext.integrator.volume_stack_size, VKEXT_MAX_VOLUME_STACK_SIZE));
   for (int i = 0; i < max_sz; ++i) {
-    VkVolumeStackEntry e = volume_stack_read(state, i);
+    VkVolumeStackEntry e = volume_stack_read_any(state, i, is_shadow);
     if (e.shader == SHADER_NONE) {
       return true;
     }
@@ -357,7 +241,12 @@ bool volume_stack_is_homogeneous(int state)
   return true;
 }
 
-float volume_stack_step_size(int state)
+bool volume_stack_is_homogeneous(int state)
+{
+  return volume_stack_is_homogeneous_any(state, false);
+}
+
+float volume_stack_step_size_any(int state, bool is_shadow)
 {
   float step_size = FLT_MAX;
   if (params.arrays.volume_step_size == 0ul) {
@@ -366,7 +255,7 @@ float volume_stack_step_size(int state)
   F32Buf step_buf = F32Buf(params.arrays.volume_step_size);
   int max_sz = int(min(params_data_ext.integrator.volume_stack_size, VKEXT_MAX_VOLUME_STACK_SIZE));
   for (int i = 0; i < max_sz; ++i) {
-    VkVolumeStackEntry e = volume_stack_read(state, i);
+    VkVolumeStackEntry e = volume_stack_read_any(state, i, is_shadow);
     if (e.shader == SHADER_NONE) {
       break;
     }
@@ -375,6 +264,11 @@ float volume_stack_step_size(int state)
     }
   }
   return step_size;
+}
+
+float volume_stack_step_size(int state)
+{
+  return volume_stack_step_size_any(state, false);
 }
 
 int volume_stack_sample_method(int state)
@@ -1340,14 +1234,15 @@ void svm_eval_volume_entry(vec3 P,
   }
 }
 
-/* Evaluate full active volume stack at point P */
-bool volume_shader_sample_stack(int state,
-                                vec3 P,
-                                vec3 wi,
-                                float ray_length,
-                                uint path_visibility,
-                                uint path_flag,
-                                bool alloc_phases)
+/* Evaluate full active volume stack (main or shadow) at point P */
+bool volume_shader_sample_stack_any(int state,
+                                    bool is_shadow,
+                                    vec3 P,
+                                    vec3 wi,
+                                    float ray_length,
+                                    uint path_visibility,
+                                    uint path_flag,
+                                    bool alloc_phases)
 {
   g_vol_sigma_t = vec3(0.0);
   g_vol_sigma_s = vec3(0.0);
@@ -1356,7 +1251,7 @@ bool volume_shader_sample_stack(int state,
 
   int max_sz = int(min(params_data_ext.integrator.volume_stack_size, VKEXT_MAX_VOLUME_STACK_SIZE));
   for (int i = 0; i < max_sz; ++i) {
-    VkVolumeStackEntry e = volume_stack_read(state, i);
+    VkVolumeStackEntry e = volume_stack_read_any(state, i, is_shadow);
     if (e.shader == SHADER_NONE) {
       break;
     }
@@ -1365,6 +1260,18 @@ bool volume_shader_sample_stack(int state,
   }
   return (reduce_max_v3(g_vol_sigma_t) > 0.0 || reduce_max_v3(g_vol_sigma_s) > 0.0 ||
           reduce_max_v3(g_vol_emission) > 0.0);
+}
+
+bool volume_shader_sample_stack(int state,
+                                vec3 P,
+                                vec3 wi,
+                                float ray_length,
+                                uint path_visibility,
+                                uint path_flag,
+                                bool alloc_phases)
+{
+  return volume_shader_sample_stack_any(
+      state, false, P, wi, ray_length, path_visibility, path_flag, alloc_phases);
 }
 
 /* --------------------------------------------------------------------
@@ -2077,6 +1984,7 @@ void vol_integrate_direct_light(int state,
   if (params.state.shadow_path_bsdf_eval_average != 0ul) {
     F32Buf(params.state.shadow_path_bsdf_eval_average).v[sh] = average_v3(contrib);
   }
+  shadow_set_volume_bounds_bounce(sh, state_get_volume_bounds_bounce(state));
   volume_stack_copy_to_shadow(sh, state);
 }
 
@@ -2189,6 +2097,79 @@ bool vol_integrate_indirect_scatter(int state,
 }
 
 /* --------------------------------------------------------------------
+ * Volume Shadow Attenuation (for integrator_shade_shadow)
+ */
+
+void volume_shadow_attenuate(int sh,
+                             vec3 ray_P,
+                             vec3 ray_D,
+                             float seg_tmin,
+                             float seg_tmax,
+                             inout vec3 throughput)
+{
+  if (seg_tmax <= seg_tmin || shadow_volume_stack_is_empty(sh)) {
+    return;
+  }
+
+  uint sh_flag = shadow_get_flag(sh) | VKEXT_PATH_RAY_EXTINCTION;
+  bool is_homog = volume_stack_is_homogeneous_any(sh, true);
+  float seg_len = seg_tmax - seg_tmin;
+  int max_steps = 1;
+  float step_size = seg_len;
+  float jitter = 0.0;
+
+  if (!is_homog) {
+    step_size = volume_stack_step_size_any(sh, true);
+    if (step_size <= 0.0 || step_size >= FLT_MAX * 0.5) {
+      step_size = max(seg_len * 0.0625, 1e-3);
+    }
+    max_steps = clamp(params_data_ext.integrator.volume_max_steps, 64, 1024);
+    if (seg_len < FLT_MAX * 0.5) {
+      step_size = max(step_size, seg_len / float(max_steps));
+    }
+    jitter = path_rng_1D(shadow_get_rng_pixel(sh),
+                         shadow_get_sample(sh),
+                         shadow_get_rng_offset(sh) + uint(VKEXT_PRNG_VOLUME_OFFSET));
+  }
+
+  float t0 = seg_tmin;
+  vec3 tau = vec3(0.0);
+  for (int step = 0; step < max_steps && t0 < seg_tmax; ++step) {
+    float t1 = is_homog ? seg_tmax : min(t0 + step_size, seg_tmax);
+    float seg_dt = t1 - t0;
+    if (seg_dt <= 0.0) {
+      break;
+    }
+    float t_sample = is_homog ? seg_tmin : (t0 + seg_dt * ((step == 0) ? jitter : 0.5));
+    if (volume_shader_sample_stack_any(sh,
+                                       true,
+                                       ray_P + ray_D * t_sample,
+                                       -ray_D,
+                                       seg_dt,
+                                       PATH_RAY_VISIBILITY_SHADOW,
+                                       sh_flag,
+                                       false))
+    {
+      if (is_homog && seg_dt >= FLT_MAX * 0.5) {
+        if (reduce_max_v3(g_vol_sigma_t) > 0.0) {
+          throughput = vec3(0.0);
+          return;
+        }
+      }
+      else {
+        tau += max(g_vol_sigma_t, vec3(0.0)) * seg_dt;
+        if (min(tau.x, min(tau.y, tau.z)) > 20.0) {
+          throughput = vec3(0.0);
+          return;
+        }
+      }
+    }
+    t0 = t1;
+  }
+  throughput *= exp(-tau);
+}
+
+/* --------------------------------------------------------------------
  * Next Kernel Transition After Shade Volume
  */
 
@@ -2201,10 +2182,64 @@ void volume_next_kernel_after_attenuated(int state, uint current_kernel)
       integrator_path_next(state, current_kernel, DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_FORWARD);
       return;
     }
+
     int raw_shader = int(U32Buf(params.arrays.tri_shader).v[isect_prim]);
     int shader_id = raw_shader & int(SHADER_MASK);
-    integrator_path_next_sorted(
-        state, current_kernel, DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE, uint(shader_id));
+    int shader_flags = ShaderBuf(params.arrays.shaders).v[shader_id].flags;
+    int isect_obj = state_get_isect_object(state);
+
+    /* Volume-only boundary surface pass-through (exact match to integrate_surface_volume_only_bounce) */
+    if ((shader_flags & VKEXT_SD_HAS_ONLY_VOLUME) != 0) {
+      uint path_flag = state_get_flag(state);
+      float cont_prob = ((path_flag & PATH_RAY_TERMINATE_ON_NEXT_SURFACE) != 0u) ?
+                            0.0 :
+                            state_get_continuation_prob(state);
+      if (cont_prob <= 0.0) {
+        integrator_path_terminate(state, current_kernel);
+        return;
+      }
+      if (cont_prob < 1.0) {
+        state_set_throughput(state, state_get_throughput(state) / cont_prob);
+      }
+
+      uint vbb = state_get_volume_bounds_bounce(state) + 1u;
+      state_set_volume_bounds_bounce(state, vbb);
+      if (int(vbb) > VKEXT_VOLUME_BOUNDS_MAX) {
+        integrator_path_terminate(state, current_kernel);
+        return;
+      }
+
+      vec3 v0, v1, v2;
+      triangle_world_vertices(isect_obj, isect_prim, v0, v1, v2);
+      vec3 Ng = cross(v1 - v0, v2 - v0);
+      if ((U32Buf(params.arrays.object_flag).v[isect_obj] & SD_OBJECT_NEGATIVE_SCALE) != 0u) {
+        Ng = -Ng;
+      }
+      vk_volume_surface_enter_exit(
+          state, isect_obj, raw_shader, shader_flags, state_get_ray_D(state), Ng);
+
+      state_set_ray_tmin(state, intersection_t_offset(state_get_isect_t(state)));
+      state_set_rng_offset(state, state_get_rng_offset(state) + uint(PRNG_BOUNCE_NUM));
+      integrator_path_next(state, current_kernel, DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+      return;
+    }
+
+    uint obj_flag = U32Buf(params.arrays.object_flag).v[isect_obj];
+    bool use_caustics = (params_data_ext.integrator.use_caustics != 0) &&
+                        ((obj_flag & VKEXT_SD_OBJECT_CAUSTICS_RECEIVER) != 0u);
+    bool use_raytrace = (shader_flags & SD_HAS_RAYTRACE) != 0;
+
+    if (use_caustics && !use_raytrace) {
+      integrator_path_next(state, current_kernel, DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE);
+    }
+    else if (use_raytrace) {
+      integrator_path_next_sorted(
+          state, current_kernel, DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE, uint(shader_id));
+    }
+    else {
+      integrator_path_next_sorted(
+          state, current_kernel, DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE, uint(shader_id));
+    }
     return;
   }
 

@@ -3,8 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #version 460
+#extension GL_EXT_ray_query : require
 
-#include "volume.glsl"
+#include "bvh2.glsl"
+#include "params_ext.glsl"
+#include "state.glsl"
+
+layout(set = 0, binding = 1) uniform accelerationStructureEXT vk_tlas;
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -64,18 +69,71 @@ void main()
   for (int step = 0; step < max_steps && stack_index < max_stack - 1 && enclosed_index < 31; ++step)
   {
     BvhIntersection isect;
-    if (!bvh2_intersect(ray_P,
-                        ray_D,
-                        ray_tmin,
-                        ray_tmax,
-                        PATH_RAY_VISIBILITY_CAMERA,
-                        self_obj,
-                        self_prim,
-                        OBJECT_NONE,
-                        PRIM_NONE,
-                        false,
-                        isect))
-    {
+    isect.t = ray_tmax;
+    isect.u = 0.0;
+    isect.v = 0.0;
+    isect.prim = PRIM_NONE;
+    isect.object = OBJECT_NONE;
+    isect.type = PRIMITIVE_NONE;
+
+    bool hit = false;
+    if (params.data_ext.integrator.bvh_use_hwrt != 0u) {
+      if (ray_tmin < ray_tmax) {
+        U32Buf prim_off_buf = U32Buf(params.arrays.object_prim_offset);
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq,
+                              vk_tlas,
+                              0u,
+                              PATH_RAY_VISIBILITY_CAMERA & 0xFFu,
+                              ray_P,
+                              ray_tmin,
+                              ray_D,
+                              ray_tmax);
+        while (rayQueryProceedEXT(rq)) {
+          if (rayQueryGetIntersectionTypeEXT(rq, false) ==
+              gl_RayQueryCandidateIntersectionTriangleEXT)
+          {
+            int cand_obj = rayQueryGetIntersectionInstanceIdEXT(rq, false);
+            int cand_prim = int(prim_off_buf.v[cand_obj]) +
+                            rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            if (cand_obj == self_obj && cand_prim == self_prim) {
+              continue;
+            }
+            rayQueryConfirmIntersectionEXT(rq);
+          }
+        }
+        if (rayQueryGetIntersectionTypeEXT(rq, true) ==
+            gl_RayQueryCommittedIntersectionTriangleEXT)
+        {
+          int hit_obj = rayQueryGetIntersectionInstanceIdEXT(rq, true);
+          int hit_prim = int(prim_off_buf.v[hit_obj]) +
+                         rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+          vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+          isect.t = rayQueryGetIntersectionTEXT(rq, true);
+          isect.u = bary.x;
+          isect.v = bary.y;
+          isect.object = hit_obj;
+          isect.prim = hit_prim;
+          isect.type = PRIMITIVE_TRIANGLE;
+          hit = true;
+        }
+      }
+    }
+    else {
+      hit = bvh2_intersect(ray_P,
+                           ray_D,
+                           ray_tmin,
+                           ray_tmax,
+                           PATH_RAY_VISIBILITY_CAMERA,
+                           self_obj,
+                           self_prim,
+                           OBJECT_NONE,
+                           PRIM_NONE,
+                           false,
+                           isect);
+    }
+
+    if (!hit) {
       break;
     }
 
