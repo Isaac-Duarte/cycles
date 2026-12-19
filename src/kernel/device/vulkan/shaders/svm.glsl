@@ -8,6 +8,10 @@
 #include "bvh2.glsl"
 #include "rng.glsl"
 
+/* Bindless 2D/3D image descriptors (set=0, binding=2/3; matches VulkanDevice) */
+layout(set = 0, binding = 2) uniform sampler2D vk_tex2d[];
+layout(set = 0, binding = 3) uniform sampler3D vk_tex3d[];
+
 /* --------------------------------------------------------------------
  * SVM Constants (verified against src/kernel/svm/node_types_template.h
  * and src/kernel/svm/types.h)
@@ -73,6 +77,8 @@ const uint NODE_TEXTURE_MAPPING_DERIVATIVE = 56u;
 const uint NODE_MAPPING = 57u;
 const uint NODE_MAPPING_DERIVATIVE = 58u;
 const uint NODE_MIN_MAX = 59u;
+const uint NODE_TEX_ENVIRONMENT = 61u;
+const uint NODE_TEX_ENVIRONMENT_DERIVATIVE = 62u;
 const uint NODE_TEX_SKY = 63u;
 const uint NODE_TEX_GRADIENT = 64u;
 const uint NODE_TEX_VORONOI = 65u;
@@ -164,6 +170,13 @@ const uint NODE_WAVE_RINGS_DIRECTION_Z = 2u;
 const uint NODE_WAVE_PROFILE_SIN = 0u;
 const uint NODE_WAVE_PROFILE_SAW = 1u;
 
+const uint NODE_IMAGE_PROJ_FLAT = 0u;
+const uint NODE_IMAGE_PROJ_BOX = 1u;
+const uint NODE_IMAGE_PROJ_SPHERE = 2u;
+const uint NODE_IMAGE_PROJ_TUBE = 3u;
+const uint NODE_IMAGE_COMPRESS_AS_SRGB = 1u;
+const uint NODE_IMAGE_ALPHA_UNASSOCIATE = 2u;
+
 /* Vulkan BSDF Closure Types */
 const uint VK_BSDF_NONE = 0u;
 const uint VK_BSDF_DIFFUSE = 1u;
@@ -175,6 +188,7 @@ const uint VK_BSDF_GLASS_BECKMANN = 6u;
 const uint VK_BSDF_REFRACTION_GGX = 7u;
 const uint VK_BSDF_REFRACTION_BECKMANN = 8u;
 const uint VK_BSDF_TRANSPARENT = 9u;
+const uint VK_BSDF_TRANSLUCENT = 10u;
 
 const int VK_MAX_CLOSURES = 4;
 
@@ -769,6 +783,124 @@ float sky_hosek_channel(U32Buf nodes, int cfg_off, float theta, float gamma)
          (c2 + c3 * expM + c5 * rayM + c6 * mieM + c7 * zenith);
 }
 
+float sky_perez_channel(U32Buf nodes, int off, float theta, float gamma)
+{
+  float c0 = uintBitsToFloat(nodes.v[off + 0]);
+  float c1 = uintBitsToFloat(nodes.v[off + 1]);
+  float c2 = uintBitsToFloat(nodes.v[off + 2]);
+  float c3 = uintBitsToFloat(nodes.v[off + 3]);
+  float c4 = uintBitsToFloat(nodes.v[off + 4]);
+  float ctheta = cos(theta);
+  float cgamma = cos(gamma);
+  return (1.0 + c0 * exp(c1 / ctheta)) * (1.0 + c2 * exp(c3 * gamma) + c4 * cgamma * cgamma);
+}
+
+/* --------------------------------------------------------------------
+ * Bindless 2D Image Texture Sampling (matches src/kernel/device/gpu/image.h)
+ */
+
+float vk_cubic_w0(float a) { return (1.0 / 6.0) * (a * (a * (-a + 3.0) - 3.0) + 1.0); }
+float vk_cubic_w1(float a) { return (1.0 / 6.0) * (a * a * (3.0 * a - 6.0) + 4.0); }
+float vk_cubic_w2(float a) { return (1.0 / 6.0) * (a * (a * (-3.0 * a + 3.0) + 3.0) + 1.0); }
+float vk_cubic_w3(float a) { return (1.0 / 6.0) * (a * a * a); }
+
+int vk_image_udim_map(int id, inout vec2 uv)
+{
+  if (id >= 0) {
+    return id;
+  }
+  if (params.arrays.image_texture_udims == 0ul) {
+    return int(KERNEL_IMAGE_NONE);
+  }
+  int tx = int(floor(uv.x));
+  int ty = int(floor(uv.y));
+  if (tx < 0 || ty < 0 || tx >= 10) {
+    return int(KERNEL_IMAGE_NONE);
+  }
+  ImageUdimBuf udims = ImageUdimBuf(params.arrays.image_texture_udims);
+  int udim_id = -id - 1;
+  int num_udims = udims.v[udim_id++].tile;
+  int tile = 1001 + 10 * ty + tx;
+  for (int i = 0; i < num_udims; ++i) {
+    KernelImageUDIM udim = udims.v[udim_id++];
+    if (udim.tile == tile) {
+      uv.x -= float(tx);
+      uv.y -= float(ty);
+      return udim.image_texture_id;
+    }
+  }
+  return int(KERNEL_IMAGE_NONE);
+}
+
+vec4 vk_image_interp_2d(int image_texture_id, vec2 uv, vec4 missing_rgba)
+{
+  if (image_texture_id < 0 || uint(image_texture_id) == KERNEL_IMAGE_NONE ||
+      params.arrays.image_textures == 0ul || params.arrays.image_info == 0ul)
+  {
+    return missing_rgba;
+  }
+
+  KernelImageTexture tex = ImageTexBuf(params.arrays.image_textures).v[image_texture_id];
+  if (tex.image_info_id == KERNEL_IMAGE_NONE) {
+    return missing_rgba;
+  }
+
+  KernelImageInfo info = ImageInfoBuf(params.arrays.image_info).v[tex.image_info_id];
+  uint slot = uint(info.data);
+  if (slot >= 4096u || info.width == 0u || info.height == 0u) {
+    return missing_rgba;
+  }
+
+  vec4 r;
+  if (info.interpolation == INTERPOLATION_CUBIC || info.interpolation == INTERPOLATION_SMART) {
+    float x = uv.x * float(info.width) - 0.5;
+    float y = uv.y * float(info.height) - 0.5;
+    float px = floor(x);
+    float py = floor(y);
+    float fx = x - px;
+    float fy = y - py;
+    float g0x = vk_cubic_w0(fx) + vk_cubic_w1(fx);
+    float g1x = vk_cubic_w2(fx) + vk_cubic_w3(fx);
+    float g0y = vk_cubic_w0(fy) + vk_cubic_w1(fy);
+    float g1y = vk_cubic_w2(fy) + vk_cubic_w3(fy);
+    float x0 = (px + (vk_cubic_w1(fx) / g0x) - 0.5) * info.inv_width;
+    float x1 = (px + (vk_cubic_w3(fx) / g1x) + 1.5) * info.inv_width;
+    float y0 = (py + (vk_cubic_w1(fy) / g0y) - 0.5) * info.inv_height;
+    float y1 = (py + (vk_cubic_w3(fy) / g1y) + 1.5) * info.inv_height;
+
+    vec4 c00 = textureLod(vk_tex2d[nonuniformEXT(slot)], vec2(x0, y0), 0.0);
+    vec4 c10 = textureLod(vk_tex2d[nonuniformEXT(slot)], vec2(x1, y0), 0.0);
+    vec4 c01 = textureLod(vk_tex2d[nonuniformEXT(slot)], vec2(x0, y1), 0.0);
+    vec4 c11 = textureLod(vk_tex2d[nonuniformEXT(slot)], vec2(x1, y1), 0.0);
+    r = g0y * (g0x * c00 + g1x * c10) + g1y * (g0x * c01 + g1x * c11);
+  }
+  else {
+    r = textureLod(vk_tex2d[nonuniformEXT(slot)], uv, 0.0);
+  }
+
+  uint dt = info.data_type;
+  if (dt == IMAGE_DATA_TYPE_FLOAT || dt == IMAGE_DATA_TYPE_BYTE || dt == IMAGE_DATA_TYPE_HALF ||
+      dt == IMAGE_DATA_TYPE_USHORT)
+  {
+    return vec4(r.x, r.x, r.x, 1.0);
+  }
+  return r;
+}
+
+vec4 svm_image_texture(int id, vec2 uv, uint flags, vec4 missing_rgba)
+{
+  int tex_id = vk_image_udim_map(id, uv);
+  vec4 r = vk_image_interp_2d(tex_id, uv, missing_rgba);
+  float alpha = r.w;
+  if ((flags & NODE_IMAGE_ALPHA_UNASSOCIATE) != 0u && alpha != 1.0 && alpha != 0.0) {
+    r.xyz /= alpha;
+  }
+  if ((flags & NODE_IMAGE_COMPRESS_AS_SRGB) != 0u) {
+    r = color_srgb_to_linear_v4(r);
+  }
+  return r;
+}
+
 vec3 xyz_to_rgb_clamped(vec3 xyz)
 {
   vec3 rgb = vec3(dot(params.data.film.xyz_to_r.xyz, xyz),
@@ -1021,10 +1153,19 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       uint mw_off = nodes.v[offset + 1] & 0xFFu;
       offset += 2;
 #ifdef SVM_NO_SURFACE_BSDF
-      if (ctype == CLOSURE_BSDF_PRINCIPLED_ID) {
+      if (ctype == CLOSURE_BSDF_TRANSPARENT_ID) {
+        float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : svm_stack_get(mw_off);
+        if (mw > 0.0) {
+          g_svm_transparent_weight += max(closure_weight * mw, vec3(0.0));
+        }
+      }
+      else if (ctype == CLOSURE_BSDF_PRINCIPLED_ID) {
         float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : svm_stack_get(mw_off);
         if (mw > 0.0) {
           float alpha = saturatef(svm_load_in_f(nodes.v[offset + 11]));
+          if (alpha < 1.0) {
+            g_svm_transparent_weight += vec3(mw * (1.0 - alpha));
+          }
           vec3 emit_col = svm_load_in_v3(nodes, offset + 22);
           float emit_str = svm_load_in_f(nodes.v[offset + 25]);
           if (emit_str > 0.0) {
@@ -1118,9 +1259,18 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
           svm_add_closure(VK_BSDF_TRANSPARENT, tw, tw, sd.N, 0.0, 1.0);
         }
       }
-      else if (ctype == CLOSURE_BSDF_TRANSLUCENT_ID || ctype == CLOSURE_BSDF_SHEEN_ID ||
-               ctype == CLOSURE_BSDF_ASHIKHMIN_VELVET_ID)
-      {
+      else if (ctype == CLOSURE_BSDF_TRANSLUCENT_ID) {
+        uint n_off = nodes.v[offset + 1] & 0xFFu;
+        offset += 2;
+        if (mw > 0.0) {
+          vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
+          if (is_zero_v3(N)) N = sd.N;
+          N = maybe_ensure_valid_specular_reflection(sd, N);
+          svm_add_closure(
+              VK_BSDF_TRANSLUCENT, max(closure_weight * mw, vec3(0.0)), vec3(1.0), N, 0.0, 1.0);
+        }
+      }
+      else if (ctype == CLOSURE_BSDF_SHEEN_ID || ctype == CLOSURE_BSDF_ASHIKHMIN_VELVET_ID) {
         uint n_off = nodes.v[offset + 1] & 0xFFu;
         offset += 2;
         if (mw > 0.0) {
@@ -1439,6 +1589,123 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       }
       break;
     }
+    case NODE_TEX_IMAGE:
+    case NODE_TEX_IMAGE_DERIVATIVE:
+    case NODE_TEX_IMAGE_BOX:
+    case NODE_TEX_IMAGE_BOX_DERIVATIVE:
+    case NODE_TEX_ENVIRONMENT:
+    case NODE_TEX_ENVIRONMENT_DERIVATIVE: {
+      int img_id = int(nodes.v[offset + 0]);
+      uint param1 = nodes.v[offset + 1];
+      vec3 missing_col = svm_load_in_v3(nodes, offset + 2);
+      float missing_a = svm_load_in_f(nodes.v[offset + 5]);
+      uint packed = nodes.v[offset + 6];
+      uint flags = packed & 0xFFu;
+      uint co_off = (packed >> 8u) & 0xFFu;
+      uint out_off = (packed >> 16u) & 0xFFu;
+      uint alpha_off = (packed >> 24u) & 0xFFu;
+      offset += 7;
+
+      bool is_box = (node_type == NODE_TEX_IMAGE_BOX || node_type == NODE_TEX_IMAGE_BOX_DERIVATIVE);
+      bool is_env = (node_type == NODE_TEX_ENVIRONMENT ||
+                     node_type == NODE_TEX_ENVIRONMENT_DERIVATIVE);
+      vec3 co = (co_off < SVM_STACK_SIZE) ?
+                    svm_stack_get3(co_off) :
+                    (is_env ? sd.P : (is_box ? vec3(0.0) : vec3(sd.u, sd.v, 0.0)));
+      vec4 missing_rgba = vec4(missing_col, missing_a);
+      vec4 f = vec4(0.0);
+
+      vec3 w = vec3(1.0, 0.0, 0.0);
+      vec3 signed_N = vec3(0.0);
+      int num_taps = 1;
+
+      if (is_box) {
+        float blend = uintBitsToFloat(param1);
+        vec3 N = sd.N;
+        if (sd.object != OBJECT_NONE && (sd.object_flag & SD_OBJECT_TRANSFORM_APPLIED) == 0u) {
+          KernelObject kobj = ObjectBuf(params.arrays.objects).v[sd.object];
+          N = normalize(transform_direction_transposed(kobj.tfm[0], kobj.tfm[1], kobj.tfm[2], N));
+        }
+        signed_N = N;
+        N = abs(N);
+        N /= max(N.x + N.y + N.z, 1e-7);
+
+        w = vec3(0.0);
+        float limit = 0.5 * (1.0 + blend);
+        if (N.x > limit * (N.x + N.y) && N.x > limit * (N.x + N.z)) {
+          w.x = 1.0;
+        }
+        else if (N.y > limit * (N.x + N.y) && N.y > limit * (N.y + N.z)) {
+          w.y = 1.0;
+        }
+        else if (N.z > limit * (N.x + N.z) && N.z > limit * (N.y + N.z)) {
+          w.z = 1.0;
+        }
+        else if (blend > 0.0) {
+          if (N.z < (1.0 - limit) * (N.y + N.x)) {
+            w.x = saturatef((N.x / (N.x + N.y) - 0.5 * (1.0 - blend)) / blend);
+            w.y = 1.0 - w.x;
+          }
+          else if (N.x < (1.0 - limit) * (N.y + N.z)) {
+            w.y = saturatef((N.y / (N.y + N.z) - 0.5 * (1.0 - blend)) / blend);
+            w.z = 1.0 - w.y;
+          }
+          else if (N.y < (1.0 - limit) * (N.x + N.z)) {
+            w.x = saturatef((N.x / (N.x + N.z) - 0.5 * (1.0 - blend)) / blend);
+            w.z = 1.0 - w.x;
+          }
+          else {
+            float denom = max(2.0 * limit - 1.0, 1e-6);
+            w = ((2.0 - limit) * N + vec3(limit - 1.0)) / denom;
+          }
+        }
+        else {
+          w.x = 1.0;
+        }
+        num_taps = 3;
+      }
+
+      for (int tap = 0; tap < num_taps; ++tap) {
+        float tw = (tap == 0) ? w.x : ((tap == 1) ? w.y : w.z);
+        if (tw <= 0.0) {
+          continue;
+        }
+        vec2 uv;
+        if (is_box) {
+          if (tap == 0) {
+            uv = vec2((signed_N.x < 0.0) ? (1.0 - co.y) : co.y, co.z);
+          }
+          else if (tap == 1) {
+            uv = vec2((signed_N.y > 0.0) ? (1.0 - co.x) : co.x, co.z);
+          }
+          else {
+            uv = vec2((signed_N.z < 0.0) ? (1.0 - co.y) : co.y, co.x);
+          }
+        }
+        else if (is_env) {
+          vec3 dir = safe_normalize(co);
+          uv = (param1 == 0u) ? direction_to_equirectangular(dir) : direction_to_mirrorball(dir);
+        }
+        else if (param1 == NODE_IMAGE_PROJ_SPHERE) {
+          uv = map_to_sphere((co - vec3(0.5)) * 2.0);
+        }
+        else if (param1 == NODE_IMAGE_PROJ_TUBE) {
+          uv = map_to_tube((co - vec3(0.5)) * 2.0);
+        }
+        else {
+          uv = co.xy;
+        }
+        f += tw * svm_image_texture(img_id, uv, flags, missing_rgba);
+      }
+
+      if (out_off != SVM_STACK_INVALID) {
+        svm_stack_set3(out_off, f.xyz);
+      }
+      if (alpha_off != SVM_STACK_INVALID) {
+        svm_stack_set(alpha_off, f.w);
+      }
+      break;
+    }
     case NODE_TEX_SKY: {
       uint sky_type = nodes.v[offset + 0];
       uint u1 = nodes.v[offset + 1];
@@ -1453,25 +1720,67 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
         float rad_x = uintBitsToFloat(nodes.v[offset + 2]);
         float rad_y = uintBitsToFloat(nodes.v[offset + 3]);
         float rad_z = uintBitsToFloat(nodes.v[offset + 4]);
-        float theta = min(safe_acosf(dir.z), M_PI_2_F - 0.001);
-        float phi = -atan(dir.y, dir.x) + M_PI_2_F;
+        vec2 sph = direction_to_spherical(dir);
+        float theta = min(sph.x, M_PI_2_F - 0.001);
+        float phi = -sph.y + M_PI_2_F;
         float gamma = sky_angle_between(theta, phi, suntheta, sunphi);
-        vec3 xyz = vec3(rad_x * sky_hosek_channel(nodes, offset + 5, theta, gamma),
-                        rad_y * sky_hosek_channel(nodes, offset + 14, theta, gamma),
-                        rad_z * sky_hosek_channel(nodes, offset + 23, theta, gamma));
-        vec3 rgb = xyz_to_rgb_clamped(xyz * (M_2PI_F / 683.0));
+        vec3 rgb;
+        if (sky_type == 0u) {
+          /* Preetham (xyY -> XYZ -> RGB) */
+          float x = rad_y * sky_perez_channel(nodes, offset + 14, theta, gamma);
+          float y = rad_z * sky_perez_channel(nodes, offset + 23, theta, gamma);
+          float Y = rad_x * sky_perez_channel(nodes, offset + 5, theta, gamma);
+          float X = (y != 0.0) ? ((Y / y) * x) : 0.0;
+          float Z = (y != 0.0) ? ((Y / y) * (1.0 - x - y)) : 0.0;
+          rgb = xyz_to_rgb_clamped(vec3(X, Y, Z));
+        }
+        else {
+          /* Hosek-Wilkie */
+          vec3 xyz = vec3(rad_x * sky_hosek_channel(nodes, offset + 5, theta, gamma),
+                          rad_y * sky_hosek_channel(nodes, offset + 14, theta, gamma),
+                          rad_z * sky_hosek_channel(nodes, offset + 23, theta, gamma));
+          rgb = xyz_to_rgb_clamped(xyz * (M_2PI_F / 683.0));
+        }
         offset += 32;
         svm_stack_set3(out_off, rgb);
       }
       else {
-        vec3 bottom = vec3(uintBitsToFloat(nodes.v[offset + 0]),
-                           uintBitsToFloat(nodes.v[offset + 1]),
-                           uintBitsToFloat(nodes.v[offset + 2]));
-        vec3 top = vec3(uintBitsToFloat(nodes.v[offset + 3]),
-                        uintBitsToFloat(nodes.v[offset + 4]),
-                        uintBitsToFloat(nodes.v[offset + 5]));
+        /* Nishita single/multiple scattering (matches src/kernel/svm/sky.h:145-184) */
+        vec3 pixel_bottom = vec3(uintBitsToFloat(nodes.v[offset + 0]),
+                                 uintBitsToFloat(nodes.v[offset + 1]),
+                                 uintBitsToFloat(nodes.v[offset + 2]));
+        vec3 pixel_top = vec3(uintBitsToFloat(nodes.v[offset + 3]),
+                              uintBitsToFloat(nodes.v[offset + 4]),
+                              uintBitsToFloat(nodes.v[offset + 5]));
+        float sun_elevation = uintBitsToFloat(nodes.v[offset + 6]);
+        float sun_rotation = uintBitsToFloat(nodes.v[offset + 7]);
+        float angular_diameter = uintBitsToFloat(nodes.v[offset + 8]);
+        float sun_intensity = uintBitsToFloat(nodes.v[offset + 9]);
+        float earth_intersection_angle = uintBitsToFloat(nodes.v[offset + 10]);
+        int texture_id = int(nodes.v[offset + 11]);
         offset += 12;
-        svm_stack_set3(out_off, mix(bottom, top, saturatef(dir.z)));
+
+        vec3 xyz = vec3(0.0);
+        vec2 sph = direction_to_spherical(dir);
+        vec3 sun_dir = spherical_to_direction(sun_elevation - M_PI_2_F, sun_rotation - M_PI_2_F);
+        float sun_dir_angle = precise_angle(dir, sun_dir);
+        float half_angular = angular_diameter * 0.5;
+        float dir_elevation = M_PI_2_F - sph.x;
+
+        if (angular_diameter >= 0.0 && sun_dir_angle < half_angular &&
+            dir_elevation > earth_intersection_angle &&
+            !(((path_flag & PATH_RAY_IMPORTANCE_BAKE) != 0u) &&
+              (params.data.background.sun_weight > 0.0)))
+        {
+          float y_sun = ((dir_elevation - sun_elevation) / angular_diameter) + 0.5;
+          float limb = 1.0 - 0.6 * (1.0 - safe_sqrtf(1.0 - sqr(sun_dir_angle / half_angular)));
+          xyz = mix(pixel_bottom, pixel_top, y_sun) * (sun_intensity * limb);
+        }
+
+        float sx = fract((-sph.y - M_PI_2_F + sun_rotation) * M_1_2PI_F);
+        float sy = copysignf(sqrt(abs(dir_elevation) * M_2_PI_F), dir_elevation) * 0.5 + 0.5;
+        xyz += vk_image_interp_2d(texture_id, vec2(sx, sy), vec4(1.0, 0.0, 1.0, 1.0)).xyz;
+        svm_stack_set3(out_off, xyz_to_rgb_clamped(xyz));
       }
       break;
     }
@@ -1762,14 +2071,10 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
     case NODE_BRIGHTCONTRAST:
       offset += 6;
       break;
-    case NODE_TEX_IMAGE:
-    case NODE_TEX_IMAGE_DERIVATIVE:
     case NODE_MIN_MAX:
       offset += 7;
       break;
     case NODE_HSV:
-    case NODE_TEX_IMAGE_BOX:
-    case NODE_TEX_IMAGE_BOX_DERIVATIVE:
     case NODE_VECTOR_DISPLACEMENT:
       offset += 8;
       break;

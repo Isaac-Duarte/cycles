@@ -341,10 +341,226 @@ struct VulkanIntegratorState {
   uint pad0;
 };
 
+/* Append-Only Extended ABI (exact match to params.h offsets 2144 / 3200 / 4360) */
+struct VulkanTables {
+  int filter_table_offset;
+  int ggx_E;
+  int ggx_Eavg;
+  int ggx_glass_E;
+
+  int ggx_glass_Eavg;
+  int ggx_glass_inv_E;
+  int ggx_glass_inv_Eavg;
+  int sheen_ltc;
+
+  int ggx_gen_schlick_ior_s;
+  int ggx_gen_schlick_s;
+  int thin_film_table;
+  int pad0;
+};
+
+struct VulkanCameraExt {
+  int use_dof_or_motion_blur;
+  int num_motion_steps;
+  int have_perspective_motion;
+  int shutter_table_offset;
+
+  int panorama_type;
+  int rolling_shutter_type;
+  int motion_position;
+  int pad0;
+
+  float fisheye_fov;
+  float fisheye_lens;
+  float fisheye_lens_polynomial_bias;
+  float rolling_shutter_duration;
+
+  vec4 equirectangular_range;
+  vec4 fisheye_lens_polynomial_coefficients;
+  vec4 central_cylindrical_range;
+
+  float interocular_offset;
+  float convergence_distance;
+  float pole_merge_angle_from;
+  float pole_merge_angle_to;
+
+  vec4 ndctoworld[4];
+  vec4 worldtoscreen[4];
+  vec4 worldtondc[4];
+  vec4 perspective_pre[4];
+  vec4 perspective_post[4];
+};
+
+struct VulkanIntegratorExt {
+  int ao_bounces;
+  float ao_bounces_distance;
+  float ao_bounces_factor;
+  float ao_additive_factor;
+
+  float differential_widen_scale;
+  int use_caustics;
+  int blue_noise_sequence_length;
+  int use_volumes;
+
+  int volume_ray_marching;
+  int volume_max_steps;
+  int has_shadow_catcher;
+  int direct_light_sampling_type;
+
+  float background_map_dD;
+  int bvh_curve_subdivisions;
+  uint bvh_use_hwrt;
+  uint volume_stack_size;
+};
+
+struct VulkanFilmExt {
+  vec4 rec709_to_r;
+  vec4 rec709_to_g;
+  vec4 rec709_to_b;
+  vec4 white_xyz;
+
+  int pass_roughness;
+  int pass_motion;
+  int pass_motion_weight;
+  int pass_object_id;
+
+  int pass_material_id;
+  int pass_glossy_color;
+  int pass_transmission_color;
+  int pass_diffuse_direct;
+
+  int pass_diffuse_indirect;
+  int pass_glossy_direct;
+  int pass_glossy_indirect;
+  int pass_transmission_direct;
+
+  int pass_transmission_indirect;
+  int pass_volume_direct;
+  int pass_volume_indirect;
+  int pass_volume_scatter;
+
+  int pass_volume_transmit;
+  int pass_volume_majorant;
+  int pass_volume_majorant_sample_count;
+  int pass_ao;
+
+  int pass_mist;
+  float mist_start;
+  float mist_inv_depth;
+  float mist_falloff;
+
+  int pass_aov_color;
+  int pass_aov_value;
+  int pass_lightgroup;
+  int pass_shadow_catcher;
+
+  int pass_shadow_catcher_sample_count;
+  int pass_shadow_catcher_matte;
+  int pass_denoising_albedo;
+  int pass_denoising_normal;
+
+  int pass_denoising_roughness;
+  int pass_denoising_depth;
+  int pass_cryptomatte;
+  int cryptomatte_passes;
+
+  int cryptomatte_depth;
+  int denoising_pass_flag;
+  int use_approximate_shadow_catcher;
+  int pad0;
+};
+
+struct VulkanSceneExt {
+  float scene_time;
+  float scene_frame;
+  int bake_use;
+  int bake_object_index;
+
+  int bake_tri_offset;
+  int bake_use_camera;
+  float image_mip_bias;
+  uint pad0;
+
+  uint light_link_sets[64];
+};
+
+struct VulkanKernelDataExt {
+  VulkanTables tables;
+  VulkanCameraExt cam;
+  VulkanIntegratorExt integrator;
+  VulkanFilmExt film;
+  VulkanSceneExt scene;
+};
+
+struct VulkanIntegratorStateExt {
+  uint64_t path_portal_bounce;
+  uint64_t path_mnee_shadow_state;
+  uint64_t path_mis_ray_object;
+  uint64_t path_pass_diffuse_weight;
+  uint64_t path_pass_glossy_weight;
+  uint64_t path_denoising_feature_throughput;
+
+  uint64_t subsurface_radius;
+  uint64_t subsurface_N;
+  uint64_t subsurface_albedo;
+  uint64_t subsurface_anisotropy;
+
+  uint64_t volume_stack_object[32];
+  uint64_t volume_stack_shader[32];
+
+  uint64_t shadow_volume_stack_object[32];
+  uint64_t shadow_volume_stack_shader[32];
+
+  uint64_t shadow_path_portal_bounce;
+  uint64_t shadow_path_unshadowed_throughput;
+  uint64_t shadow_path_pass_diffuse_weight;
+  uint64_t shadow_path_pass_glossy_weight;
+
+  uint64_t shadow_link_dedicated_light_weight;
+  uint64_t shadow_link_last_isect_prim;
+  uint64_t shadow_link_last_isect_object;
+};
+
+struct VulkanFilmConvert {
+  int pass_offset;
+  int pass_stride;
+
+  int pass_use_exposure;
+  int pass_use_filter;
+
+  int pass_divide;
+  int pass_indirect;
+
+  int pass_combined;
+  int pass_sample_count;
+  int pass_adaptive_aux_buffer;
+  int pass_motion_weight;
+  int pass_shadow_catcher;
+  int pass_shadow_catcher_sample_count;
+  int pass_shadow_catcher_matte;
+  int pass_background;
+
+  float scale;
+  float exposure;
+  float scale_exposure;
+
+  int use_approximate_shadow_catcher;
+  int use_approximate_shadow_catcher_background;
+  int show_active_pixels;
+
+  int num_components;
+  int pixel_stride;
+  int is_denoised;
+  int pad1;
+};
+
 struct VulkanKernelParams {
   VulkanKernelData data;
   VulkanDataArrays arrays;
   VulkanIntegratorState state;
+  VulkanKernelDataExt data_ext;
+  VulkanIntegratorStateExt state_ext;
+  VulkanFilmConvert film_convert;
 };
 
 /* --------------------------------------------------------------------
@@ -613,6 +829,79 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Att
 {
   AttributeMap v[];
 };
+
+/* KernelImageInfo: 40 bytes (verified against C++) */
+struct KernelImageInfo {
+  uint64_t data;
+  uint data_type;
+  uint interpolation;
+  uint extension;
+  uint width;
+  uint height;
+  float inv_width;
+  float inv_height;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer ImageInfoBuf
+{
+  KernelImageInfo v[];
+};
+
+/* KernelImageUDIM: 8 bytes */
+struct KernelImageUDIM {
+  int tile;
+  int image_texture_id;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ImageUdimBuf
+{
+  KernelImageUDIM v[];
+};
+
+/* KernelImageTexture: 112 bytes (verified against C++) */
+struct KernelImageTexture {
+  uint image_info_id;
+  uint tile_descriptor_offset;
+  int tile_size_shift;
+  int tile_levels;
+  int tile_num;
+  int width;
+  int height;
+  uint interpolation;
+  uint extension;
+  uint use_transform_3d;
+  vec4 transform_3d[3];
+  vec4 average_color;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ImageTexBuf
+{
+  KernelImageTexture v[];
+};
+
+const uint KERNEL_IMAGE_NONE = 0x7FFFFFFFu;
+const uint KERNEL_TILE_LOAD_NONE = 0xFFFFFFFFu;
+const uint KERNEL_TILE_LOAD_FAILED = 0xFFFFFFFEu;
+const uint KERNEL_TILE_LOAD_IN_PROGRESS = 0xFFFFFFFDu;
+
+const uint IMAGE_DATA_TYPE_FLOAT4 = 0u;
+const uint IMAGE_DATA_TYPE_BYTE4 = 1u;
+const uint IMAGE_DATA_TYPE_HALF4 = 2u;
+const uint IMAGE_DATA_TYPE_FLOAT = 3u;
+const uint IMAGE_DATA_TYPE_BYTE = 4u;
+const uint IMAGE_DATA_TYPE_HALF = 5u;
+const uint IMAGE_DATA_TYPE_USHORT4 = 6u;
+const uint IMAGE_DATA_TYPE_USHORT = 7u;
+
+const uint INTERPOLATION_LINEAR = 0u;
+const uint INTERPOLATION_CLOSEST = 1u;
+const uint INTERPOLATION_CUBIC = 2u;
+const uint INTERPOLATION_SMART = 3u;
+
+const uint EXTENSION_REPEAT = 0u;
+const uint EXTENSION_EXTEND = 1u;
+const uint EXTENSION_CLIP = 2u;
+const uint EXTENSION_MIRROR = 3u;
 
 /* KernelShaderEvalInput: 16 bytes */
 struct KernelShaderEvalInput {

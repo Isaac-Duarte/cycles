@@ -15,6 +15,7 @@
 #extension GL_EXT_shader_atomic_float : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_nonuniform_qualifier : require
 
 /* --------------------------------------------------------------------
  * Mathematical & Sentinel Constants
@@ -26,6 +27,7 @@ const float M_4PI_F = 12.56637061435917295385;
 const float M_PI_2_F = 1.57079632679489661923;
 const float M_PI_4_F = 0.78539816339744830962;
 const float M_1_PI_F = 0.31830988618379067154;
+const float M_2_PI_F = 0.63661977236758134308;
 const float M_1_2PI_F = 0.15915494309189533577;
 const float M_SQRT2_F = 1.41421356237309504880;
 const float FLT_MAX = 3.402823466e+38;
@@ -134,6 +136,7 @@ const uint SHADER_MASK = ~(SHADER_SMOOTH_NORMAL | SHADER_CAST_SHADOW | SHADER_US
 const int SD_USE_BUMP_MAP_CORRECTION = (1 << 15);
 const int SD_MIS_FRONT = (1 << 16);
 const int SD_HAS_TRANSPARENT_SHADOW = (1 << 17);
+const int SD_HAS_ONLY_VOLUME = (1 << 19);
 const int SD_HAS_CONSTANT_EMISSION = (1 << 27);
 const int SD_HAS_EMISSION = (1 << 29);
 const int SD_HAS_RAYTRACE = (1 << 30);
@@ -681,6 +684,98 @@ float intersection_t_offset(float t)
     return FLT_MIN;
   }
   return uintBitsToFloat(floatBitsToUint(t) + 1u);
+}
+
+/* Color & texture coordinate helpers (matching src/util/color.h & src/kernel/camera/projection.h) */
+float color_srgb_to_linear(float c)
+{
+  if (c < 0.04045) {
+    return (c < 0.0) ? 0.0 : c * (1.0 / 12.92);
+  }
+  return pow((c + 0.055) * (1.0 / 1.055), 2.4);
+}
+
+vec4 color_srgb_to_linear_v4(vec4 c)
+{
+  return vec4(color_srgb_to_linear(c.x),
+              color_srgb_to_linear(c.y),
+              color_srgb_to_linear(c.z),
+              c.w);
+}
+
+vec2 direction_to_spherical(vec3 dir)
+{
+  float theta = safe_acosf(dir.z);
+  float phi = atan(dir.x, dir.y);
+  return vec2(theta, phi);
+}
+
+vec3 spherical_to_direction(float theta, float phi)
+{
+  float sin_theta = sin(theta);
+  return vec3(sin_theta * cos(phi), sin_theta * sin(phi), cos(theta));
+}
+
+float precise_angle(vec3 a, vec3 b)
+{
+  return 2.0 * atan(length(a - b), length(a + b));
+}
+
+vec2 direction_to_equirectangular(vec3 dir)
+{
+  if (is_zero_v3(dir)) {
+    return vec2(0.0);
+  }
+  float phi = (dir.x == 0.0 && dir.y == 0.0) ? 0.0 : atan(dir.y, dir.x);
+  float u = (phi - M_PI_F) / (-M_2PI_F);
+  float v = (safe_acosf(dir.z / length(dir)) - M_PI_F) / (-M_PI_F);
+  return vec2(u, v);
+}
+
+vec2 direction_to_mirrorball(vec3 dir)
+{
+  dir.y -= 1.0;
+  float div = 2.0 * safe_sqrtf(max(-0.5 * dir.y, 0.0));
+  if (div > 0.0) {
+    dir /= div;
+  }
+  float u = 0.5 * (dir.x + 1.0);
+  float v = 0.5 * (dir.z + 1.0);
+  return vec2(u, v);
+}
+
+vec2 map_to_tube(vec3 dir)
+{
+  float u, v;
+  v = (dir.z + 1.0) * 0.5;
+  float len = sqrt(dir.x * dir.x + dir.y * dir.y);
+  if (len > 0.0) {
+    u = (1.0 - (atan(dir.x / len, dir.y / len) / M_PI_F)) * 0.5;
+  }
+  else {
+    u = 0.0;
+  }
+  return vec2(u, v);
+}
+
+vec2 map_to_sphere(vec3 dir)
+{
+  float l = length(dir);
+  float u, v;
+  if (l > 0.0) {
+    if (dir.x != 0.0 || dir.y != 0.0) {
+      u = (1.0 - atan(dir.x, dir.y) / M_PI_F) * 0.5;
+    }
+    else {
+      u = 0.0;
+    }
+    v = 1.0 - safe_acosf(dir.z / l) / M_PI_F;
+  }
+  else {
+    u = 0.0;
+    v = 0.0;
+  }
+  return vec2(u, v);
 }
 
 /* Octahedral normal decoding (matching src/util/types_normal.h) */

@@ -341,6 +341,24 @@ void integrator_shadow_path_terminate(int shadow_state, uint current_kernel)
   shadow_set_queued_kernel(shadow_state, 0u);
 }
 
+/* Shadow intersection array accessors (shadow_isect[0..3]) */
+float shadow_get_isect_t(int sh, int idx) { return F32Buf(params.state.shadow_isect_t[idx]).v[sh]; }
+float shadow_get_isect_u(int sh, int idx) { return F32Buf(params.state.shadow_isect_u[idx]).v[sh]; }
+float shadow_get_isect_v(int sh, int idx) { return F32Buf(params.state.shadow_isect_v[idx]).v[sh]; }
+int shadow_get_isect_prim(int sh, int idx) { return I32Buf(params.state.shadow_isect_prim[idx]).v[sh]; }
+int shadow_get_isect_object(int sh, int idx) { return I32Buf(params.state.shadow_isect_object[idx]).v[sh]; }
+int shadow_get_isect_type(int sh, int idx) { return I32Buf(params.state.shadow_isect_type[idx]).v[sh]; }
+
+void shadow_set_isect(int sh, int idx, float t, float u, float v, int prim, int obj, int type)
+{
+  F32Buf(params.state.shadow_isect_t[idx]).v[sh] = t;
+  F32Buf(params.state.shadow_isect_u[idx]).v[sh] = u;
+  F32Buf(params.state.shadow_isect_v[idx]).v[sh] = v;
+  I32Buf(params.state.shadow_isect_prim[idx]).v[sh] = prim;
+  I32Buf(params.state.shadow_isect_object[idx]).v[sh] = obj;
+  I32Buf(params.state.shadow_isect_type[idx]).v[sh] = type;
+}
+
 /* --------------------------------------------------------------------
  * State Compaction Copy Helpers (matches src/kernel/integrator/state_util.h)
  */
@@ -351,6 +369,15 @@ void copy_u32(uint64_t bda, int dst, int src) { if (bda != 0ul) U32Buf(bda).v[ds
 void copy_i32(uint64_t bda, int dst, int src) { if (bda != 0ul) I32Buf(bda).v[dst] = I32Buf(bda).v[src]; }
 void copy_f32(uint64_t bda, int dst, int src) { if (bda != 0ul) F32Buf(bda).v[dst] = F32Buf(bda).v[src]; }
 void copy_vec3(uint64_t bda, int dst, int src) { if (bda != 0ul) Vec3Buf(bda).v[dst] = Vec3Buf(bda).v[src]; }
+void copy_half3(uint64_t bda, int dst, int src)
+{
+  if (bda != 0ul) {
+    U16Buf b = U16Buf(bda);
+    b.v[dst * 3 + 0] = b.v[src * 3 + 0];
+    b.v[dst * 3 + 1] = b.v[src * 3 + 1];
+    b.v[dst * 3 + 2] = b.v[src * 3 + 2];
+  }
+}
 
 void integrator_state_move(int to_s, int from_s)
 {
@@ -393,6 +420,23 @@ void integrator_state_move(int to_s, int from_s)
   copy_i32(params.state.isect_object, to_s, from_s);
   copy_i32(params.state.isect_type, to_s, from_s);
 
+  /* Extended state fields (SSS, MNEE, volumes, passes) */
+  copy_u16(params.state_ext.path_portal_bounce, to_s, from_s);
+  copy_i32(params.state_ext.path_mnee_shadow_state, to_s, from_s);
+  copy_i32(params.state_ext.path_mis_ray_object, to_s, from_s);
+  copy_half3(params.state_ext.path_pass_diffuse_weight, to_s, from_s);
+  copy_half3(params.state_ext.path_pass_glossy_weight, to_s, from_s);
+  copy_half3(params.state_ext.path_denoising_feature_throughput, to_s, from_s);
+  copy_vec3(params.state_ext.subsurface_radius, to_s, from_s);
+  copy_vec3(params.state_ext.subsurface_N, to_s, from_s);
+  copy_half3(params.state_ext.subsurface_albedo, to_s, from_s);
+  copy_u16(params.state_ext.subsurface_anisotropy, to_s, from_s);
+  uint vstack_sz = min(params.data_ext.integrator.volume_stack_size, 32u);
+  for (uint vi = 0u; vi < vstack_sz; ++vi) {
+    copy_i32(params.state_ext.volume_stack_object[vi], to_s, from_s);
+    copy_i32(params.state_ext.volume_stack_shader[vi], to_s, from_s);
+  }
+
   state_set_queued_kernel(from_s, 0u);
 }
 
@@ -433,6 +477,19 @@ void integrator_shadow_state_move(int to_s, int from_s)
     copy_i32(params.state.shadow_isect_prim[i], to_s, from_s);
     copy_i32(params.state.shadow_isect_object[i], to_s, from_s);
     copy_i32(params.state.shadow_isect_type[i], to_s, from_s);
+  }
+
+  copy_u16(params.state_ext.shadow_path_portal_bounce, to_s, from_s);
+  copy_vec3(params.state_ext.shadow_path_unshadowed_throughput, to_s, from_s);
+  copy_half3(params.state_ext.shadow_path_pass_diffuse_weight, to_s, from_s);
+  copy_half3(params.state_ext.shadow_path_pass_glossy_weight, to_s, from_s);
+  copy_u16(params.state_ext.shadow_link_dedicated_light_weight, to_s, from_s);
+  copy_i32(params.state_ext.shadow_link_last_isect_prim, to_s, from_s);
+  copy_i32(params.state_ext.shadow_link_last_isect_object, to_s, from_s);
+  uint vstack_sz = min(params.data_ext.integrator.volume_stack_size, 32u);
+  for (uint vi = 0u; vi < vstack_sz; ++vi) {
+    copy_i32(params.state_ext.shadow_volume_stack_object[vi], to_s, from_s);
+    copy_i32(params.state_ext.shadow_volume_stack_shader[vi], to_s, from_s);
   }
 
   shadow_set_queued_kernel(from_s, 0u);

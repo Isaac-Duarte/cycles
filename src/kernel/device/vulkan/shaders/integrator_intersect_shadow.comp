@@ -3,11 +3,172 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #version 460
+#extension GL_EXT_ray_query : require
 
 #include "bvh2.glsl"
 #include "state.glsl"
 
+layout(set = 0, binding = 1) uniform accelerationStructureEXT vk_tlas;
+
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void sort_shadow_intersections(int sh, uint num_hits)
+{
+  if (num_hits <= 1u) {
+    return;
+  }
+  uint n = num_hits;
+  bool swapped = true;
+  while (swapped && n > 1u) {
+    swapped = false;
+    for (uint j = 0u; j < n - 1u; ++j) {
+      int j0 = int(j);
+      int j1 = int(j + 1u);
+      float t0 = shadow_get_isect_t(sh, j0);
+      float t1 = shadow_get_isect_t(sh, j1);
+      if (t0 > t1) {
+        float u0 = shadow_get_isect_u(sh, j0);
+        float v0 = shadow_get_isect_v(sh, j0);
+        int p0 = shadow_get_isect_prim(sh, j0);
+        int o0 = shadow_get_isect_object(sh, j0);
+        int ty0 = shadow_get_isect_type(sh, j0);
+
+        shadow_set_isect(sh,
+                         j0,
+                         t1,
+                         shadow_get_isect_u(sh, j1),
+                         shadow_get_isect_v(sh, j1),
+                         shadow_get_isect_prim(sh, j1),
+                         shadow_get_isect_object(sh, j1),
+                         shadow_get_isect_type(sh, j1));
+        shadow_set_isect(sh, j1, t0, u0, v0, p0, o0, ty0);
+        swapped = true;
+      }
+    }
+    --n;
+  }
+}
+
+bool hwrt_intersect_shadow_opaque(vec3 ray_P,
+                                  vec3 ray_D,
+                                  float ray_tmin,
+                                  float ray_tmax,
+                                  uint visibility,
+                                  int light_obj,
+                                  int light_prim)
+{
+  if (ray_tmin >= ray_tmax) {
+    return false;
+  }
+  U32Buf prim_off_buf = U32Buf(params.arrays.object_prim_offset);
+  rayQueryEXT rq;
+  rayQueryInitializeEXT(rq,
+                        vk_tlas,
+                        gl_RayFlagsTerminateOnFirstHitEXT,
+                        visibility & 0xFFu,
+                        ray_P,
+                        ray_tmin,
+                        ray_D,
+                        ray_tmax);
+  while (rayQueryProceedEXT(rq)) {
+    if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+      int cand_obj = rayQueryGetIntersectionInstanceIdEXT(rq, false);
+      int cand_prim = int(prim_off_buf.v[cand_obj]) +
+                      rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+      if (cand_obj == light_obj && cand_prim == light_prim) {
+        continue;
+      }
+      rayQueryConfirmIntersectionEXT(rq);
+    }
+  }
+  return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+bool hwrt_intersect_shadow_all(int sh,
+                               vec3 ray_P,
+                               vec3 ray_D,
+                               float ray_tmin,
+                               float ray_tmax,
+                               uint visibility,
+                               int light_obj,
+                               int light_prim,
+                               int max_transparent_hits,
+                               out uint out_num_hits)
+{
+  out_num_hits = 0u;
+  if (ray_tmin >= ray_tmax) {
+    return false;
+  }
+
+  U32Buf prim_off_buf = U32Buf(params.arrays.object_prim_offset);
+  U32Buf tri_shader_buf = U32Buf(params.arrays.tri_shader);
+  ShaderBuf shaders_buf = ShaderBuf(params.arrays.shaders);
+
+  uint num_hits = 0u;
+  int num_transparent_hits = 0;
+  uint record_idx = 0u;
+  float max_record_t = FLT_MAX;
+  bool opaque_hit = false;
+
+  rayQueryEXT rq;
+  rayQueryInitializeEXT(rq, vk_tlas, 0u, visibility & 0xFFu, ray_P, ray_tmin, ray_D, ray_tmax);
+  while (rayQueryProceedEXT(rq)) {
+    if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) {
+      continue;
+    }
+
+    int cand_obj = rayQueryGetIntersectionInstanceIdEXT(rq, false);
+    int cand_prim = int(prim_off_buf.v[cand_obj]) +
+                    rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+    if (cand_obj == light_obj && cand_prim == light_prim) {
+      continue;
+    }
+
+    int raw_shader = int(tri_shader_buf.v[cand_prim]);
+    int shader_flags = shaders_buf.v[raw_shader & int(SHADER_MASK)].flags;
+    if ((shader_flags & SD_HAS_TRANSPARENT_SHADOW) == 0) {
+      opaque_hit = true;
+      rayQueryTerminateEXT(rq);
+      break;
+    }
+
+    if ((shader_flags & SD_HAS_ONLY_VOLUME) == 0) {
+      ++num_transparent_hits;
+      if (num_transparent_hits > max_transparent_hits) {
+        opaque_hit = true;
+        rayQueryTerminateEXT(rq);
+        break;
+      }
+    }
+
+    float cand_t = rayQueryGetIntersectionTEXT(rq, false);
+    ++num_hits;
+    if (num_hits <= 4u || cand_t < max_record_t) {
+      vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+      shadow_set_isect(
+          sh, int(record_idx), cand_t, bary.x, bary.y, cand_prim, cand_obj, PRIMITIVE_TRIANGLE);
+      if (num_hits >= 4u) {
+        uint max_idx = 0u;
+        float tmax_h = shadow_get_isect_t(sh, 0);
+        for (uint r = 1u; r < 4u; ++r) {
+          float rt = shadow_get_isect_t(sh, int(r));
+          if (rt > tmax_h) {
+            tmax_h = rt;
+            max_idx = r;
+          }
+        }
+        record_idx = max_idx;
+        max_record_t = tmax_h;
+      }
+      else {
+        record_idx = num_hits;
+      }
+    }
+  }
+
+  out_num_hits = opaque_hit ? 0u : num_hits;
+  return opaque_hit;
+}
 
 void main()
 {
@@ -25,31 +186,79 @@ void main()
   vec3 ray_D = shadow_get_ray_D(sh);
   float ray_tmin = shadow_get_ray_tmin(sh);
   float ray_tmax = shadow_get_ray_tmax(sh);
-
-  int self_obj = I32Buf(params.state.shadow_isect_object[3]).v[sh];
-  int self_prim = I32Buf(params.state.shadow_isect_prim[3]).v[sh];
   int light_obj = shadow_get_ray_self_light_object(sh);
   int light_prim = shadow_get_ray_self_light_prim(sh);
 
-  BvhIntersection isect;
-  bool opaque_hit = bvh2_intersect(ray_P,
-                                   ray_D,
-                                   ray_tmin,
-                                   ray_tmax,
-                                   PATH_RAY_VISIBILITY_SHADOW_OPAQUE,
-                                   self_obj,
-                                   self_prim,
-                                   light_obj,
-                                   light_prim,
-                                   true,
-                                   isect);
+  bool use_hwrt = (params.data_ext.integrator.bvh_use_hwrt != 0u);
+  bool opaque_hit = false;
+  uint num_hits = 0u;
+
+  if (params.data.integrator.transparent_shadows != 0) {
+    int max_trans = max(
+        params.data.integrator.transparent_max_bounce - int(shadow_get_transparent_bounce(sh)), 0);
+    if (use_hwrt) {
+      opaque_hit = hwrt_intersect_shadow_all(sh,
+                                             ray_P,
+                                             ray_D,
+                                             ray_tmin,
+                                             ray_tmax,
+                                             PATH_RAY_VISIBILITY_SHADOW,
+                                             light_obj,
+                                             light_prim,
+                                             max_trans,
+                                             num_hits);
+    }
+    else {
+      opaque_hit = bvh2_intersect_shadow_all(sh,
+                                             ray_P,
+                                             ray_D,
+                                             ray_tmin,
+                                             ray_tmax,
+                                             PATH_RAY_VISIBILITY_SHADOW,
+                                             light_obj,
+                                             light_prim,
+                                             max_trans,
+                                             num_hits);
+    }
+
+    if (!opaque_hit) {
+      uint num_recorded = min(num_hits, 4u);
+      if (num_recorded > 1u) {
+        sort_shadow_intersections(sh, num_recorded);
+      }
+      shadow_set_packed_num_hits(sh, num_hits);
+    }
+    else {
+      shadow_set_packed_num_hits(sh, 0u);
+    }
+  }
+  else {
+    if (use_hwrt) {
+      opaque_hit = hwrt_intersect_shadow_opaque(
+          ray_P, ray_D, ray_tmin, ray_tmax, PATH_RAY_VISIBILITY_SHADOW_OPAQUE, light_obj, light_prim);
+    }
+    else {
+      BvhIntersection isect;
+      opaque_hit = bvh2_intersect(ray_P,
+                                  ray_D,
+                                  ray_tmin,
+                                  ray_tmax,
+                                  PATH_RAY_VISIBILITY_SHADOW_OPAQUE,
+                                  OBJECT_NONE,
+                                  PRIM_NONE,
+                                  light_obj,
+                                  light_prim,
+                                  true,
+                                  isect);
+    }
+    shadow_set_packed_num_hits(sh, 0u);
+  }
 
   if (opaque_hit) {
     integrator_shadow_path_terminate(sh, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW);
     return;
   }
 
-  shadow_set_packed_num_hits(sh, 0u);
   integrator_shadow_path_next(
       sh, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW, DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
 }

@@ -793,17 +793,6 @@ vec3 equirectangular_to_direction(float u, float v)
   return vec3(sin(theta) * cos(phi), sin(theta) * sin(phi), cos(theta));
 }
 
-vec2 direction_to_equirectangular(vec3 dir)
-{
-  if (is_zero_v3(dir)) {
-    return vec2(0.0);
-  }
-  float phi = (dir.x == 0.0 && dir.y == 0.0) ? 0.0 : atan(dir.y, dir.x);
-  float u = (phi - M_PI_F) / (-M_2PI_F);
-  float v = (safe_acosf(dir.z / length(dir)) - M_PI_F) / (-M_PI_F);
-  return vec2(u, v);
-}
-
 vec3 background_map_sample(vec2 rand, out float pdf)
 {
   int res_x = params.data.background.map_res_x;

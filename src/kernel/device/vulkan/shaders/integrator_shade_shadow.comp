@@ -4,7 +4,9 @@
 
 #version 460
 
+#define SVM_NO_SURFACE_BSDF
 #include "state.glsl"
+#include "svm.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -21,10 +23,57 @@ void main()
 
   int sh = (path_index_ptr != 0ul) ? I32Buf(path_index_ptr).v[global_index] : global_index;
 
+  uint packed_num_hits = shadow_get_packed_num_hits(sh);
+  uint num_hits = packed_num_hits & 0xFFFu;
+  vec3 throughput = shadow_get_throughput(sh);
+
+  if (num_hits > 0u) {
+    uint num_recorded = min(num_hits, 4u);
+    vec3 ray_D = shadow_get_ray_D(sh);
+    float ray_dP = shadow_get_ray_dP(sh);
+    float ray_dD = shadow_get_ray_dD(sh);
+    uint tb = shadow_get_transparent_bounce(sh);
+    uint rng_off = shadow_get_rng_offset(sh);
+
+    for (uint hit = 0u; hit < num_recorded; ++hit) {
+      int h = int(hit);
+      int obj = shadow_get_isect_object(sh, h);
+      int prim = shadow_get_isect_prim(sh, h);
+      float u = shadow_get_isect_u(sh, h);
+      float v = shadow_get_isect_v(sh, h);
+      float t = shadow_get_isect_t(sh, h);
+
+      VkShaderData sd;
+      shader_setup_from_triangle_diff(obj, prim, u, v, t, ray_D, ray_dP, ray_dD, sd);
+
+      if ((sd.shader_flag & SD_HAS_ONLY_VOLUME) == 0) {
+        svm_eval_surface(sd, PATH_RAY_VISIBILITY_SHADOW, 0u);
+        throughput *= g_svm_transparent_weight;
+        if (reduce_max_v3(throughput) <= 0.0) {
+          integrator_shadow_path_terminate(sh, DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
+          return;
+        }
+        tb += 1u;
+        rng_off += uint(PRNG_BOUNCE_NUM);
+      }
+    }
+
+    shadow_set_throughput(sh, throughput);
+    shadow_set_transparent_bounce(sh, tb);
+    shadow_set_rng_offset(sh, rng_off);
+
+    if (num_hits >= 4u) {
+      float last_hit_t = shadow_get_isect_t(sh, int(num_recorded - 1u));
+      shadow_set_ray_tmin(sh, intersection_t_offset(last_hit_t));
+      integrator_shadow_path_next(
+          sh, DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW);
+      return;
+    }
+  }
+
   uint pixel_index = shadow_get_render_pixel_index(sh);
   uint sample_idx = shadow_get_sample(sh);
   int bounce = int(shadow_get_bounce(sh));
-  vec3 throughput = shadow_get_throughput(sh);
 
   vec3 contribution = film_clamp_light(throughput, bounce);
   film_write_combined(render_buffer, pixel_index, sample_idx, contribution);

@@ -42,7 +42,7 @@ bool closure_is_beckmann(uint t)
 
 bool closure_has_transmission(uint t)
 {
-  return closure_is_glass(t) || closure_is_refraction(t);
+  return closure_is_glass(t) || closure_is_refraction(t) || t == VK_BSDF_TRANSLUCENT;
 }
 
 bool alpha_is_almost_specular(float alpha)
@@ -295,6 +295,14 @@ void eval_surface_bsdf_nee(VkShaderData sd,
         bsdf_pdf += pick_prob * pdf_c;
       }
     }
+    else if (sc.type == VK_BSDF_TRANSLUCENT) {
+      float NdotL = -cosNO_sc;
+      if (NdotL > 0.0) {
+        float pdf_c = NdotL * M_1_PI_F;
+        bsdf_eval += sc.weight * (pdf_c * bump_shadow);
+        bsdf_pdf += pick_prob * pdf_c;
+      }
+    }
     else if (closure_is_glossy(sc.type) || closure_is_glass(sc.type) ||
              closure_is_refraction(sc.type))
     {
@@ -383,7 +391,7 @@ void integrate_direct_light(int state,
   bool has_eval = false;
   for (int i = 0; i < g_svm_num_closures; ++i) {
     uint t = g_svm_closures[i].type;
-    if (closure_is_diffuse(t) ||
+    if (closure_is_diffuse(t) || t == VK_BSDF_TRANSLUCENT ||
         ((closure_is_glossy(t) || closure_is_glass(t) || closure_is_refraction(t)) &&
          !alpha_is_almost_specular(g_svm_closures[i].roughness)))
     {
@@ -465,9 +473,6 @@ void integrate_direct_light(int state,
   shadow_set_ray_time(sh, 0.5);
   shadow_set_ray_self_light_object(sh, ls.object);
   shadow_set_ray_self_light_prim(sh, ls.prim);
-
-  I32Buf(params.state.shadow_isect_object[3]).v[sh] = skip_self ? sd.object : OBJECT_NONE;
-  I32Buf(params.state.shadow_isect_prim[3]).v[sh] = skip_self ? sd.prim : PRIM_NONE;
 
   shadow_set_render_pixel_index(sh, state_get_render_pixel_index(state));
   shadow_set_sample(sh, sample_idx);
@@ -661,6 +666,18 @@ void main()
     }
     bsdf_pdf *= pick_prob;
     is_diffuse = true;
+    sampled_alpha = 1.0;
+  }
+  else if (sc.type == VK_BSDF_TRANSLUCENT) {
+    sample_cos_hemisphere(-sc.N, rand_bsdf.xy, wo, bsdf_pdf);
+    if (dot(wo, sd.Ng) >= 0.0 || bsdf_pdf <= 0.0) {
+      integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE);
+      return;
+    }
+    bsdf_weight = sc.weight / pick_prob;
+    bsdf_pdf *= pick_prob;
+    is_diffuse = true;
+    is_transmit = true;
     sampled_alpha = 1.0;
   }
   else if (closure_is_glossy(sc.type) || closure_is_glass(sc.type) ||

@@ -378,6 +378,227 @@ bool bvh2_intersect(vec3 ray_P,
   return (isect.prim != PRIM_NONE);
 }
 
+/* Transparent shadow BVH2 traversal (matches src/kernel/bvh/shadow_all.h + intersect_filter.h).
+ * Records up to 4 closest transparent hits in params.state.shadow_isect[0..3][sh].
+ * Returns true if an opaque surface or max_transparent_hits blocked the ray. */
+bool bvh2_intersect_shadow_all(int sh,
+                               vec3 ray_P,
+                               vec3 ray_D,
+                               float ray_tmin,
+                               float ray_tmax,
+                               uint visibility,
+                               int self_light_object,
+                               int self_light_prim,
+                               int max_transparent_hits,
+                               out uint out_num_hits)
+{
+  out_num_hits = 0u;
+  if (params.arrays.bvh_nodes == 0ul || params.arrays.bvh_leaf_nodes == 0ul ||
+      ray_tmin >= ray_tmax)
+  {
+    return false;
+  }
+
+  int traversal_stack[BVH_STACK_SIZE];
+  traversal_stack[0] = ENTRYPOINT_SENTINEL;
+  int stack_ptr = 0;
+  int node_addr = params.data.bvh.root;
+
+  vec3 P = ray_P;
+  vec3 dir = bvh_clamp_direction(ray_D);
+  vec3 idir = 1.0 / dir;
+  int object = OBJECT_NONE;
+
+  Vec4Buf bvh_nodes_buf = Vec4Buf(params.arrays.bvh_nodes);
+  Vec4Buf bvh_leaf_buf = Vec4Buf(params.arrays.bvh_leaf_nodes);
+  U32Buf prim_vis_buf = U32Buf(params.arrays.prim_visibility);
+  U32Buf prim_idx_buf = U32Buf(params.arrays.prim_index);
+  U32Buf prim_object_buf = U32Buf(params.arrays.prim_object);
+  U32Buf object_node_buf = U32Buf(params.arrays.object_node);
+  ObjectBuf objects_buf = ObjectBuf(params.arrays.objects);
+  Uvec3Buf tri_vindex_buf = Uvec3Buf(params.arrays.tri_vindex);
+  Vec3Buf tri_verts_buf = Vec3Buf(params.arrays.tri_verts);
+  U32Buf tri_shader_buf = U32Buf(params.arrays.tri_shader);
+  ShaderBuf shaders_buf = ShaderBuf(params.arrays.shaders);
+
+  uint num_hits = 0u;
+  int num_transparent_hits = 0;
+  uint record_idx = 0u;
+  float max_record_t = FLT_MAX;
+
+  do {
+    do {
+      while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
+        vec4 cnodes = bvh_nodes_buf.v[node_addr + 0];
+        float d0, d1;
+        int mask = bvh_aligned_node_intersect(
+            bvh_nodes_buf, P, idir, ray_tmin, ray_tmax, node_addr, visibility, d0, d1);
+
+        int child0 = floatBitsToInt(cnodes.z);
+        int child1 = floatBitsToInt(cnodes.w);
+
+        if (mask == 3) {
+          if (d1 < d0) {
+            node_addr = child1;
+            ++stack_ptr;
+            if (stack_ptr < BVH_STACK_SIZE) {
+              traversal_stack[stack_ptr] = child0;
+            }
+          }
+          else {
+            node_addr = child0;
+            ++stack_ptr;
+            if (stack_ptr < BVH_STACK_SIZE) {
+              traversal_stack[stack_ptr] = child1;
+            }
+          }
+        }
+        else if (mask == 1) {
+          node_addr = child0;
+        }
+        else if (mask == 2) {
+          node_addr = child1;
+        }
+        else {
+          node_addr = traversal_stack[stack_ptr];
+          --stack_ptr;
+        }
+      }
+
+      if (node_addr < 0) {
+        vec4 leaf = bvh_leaf_buf.v[-node_addr - 1];
+        int prim_addr = floatBitsToInt(leaf.x);
+
+        if (prim_addr >= 0) {
+          int prim_addr2 = floatBitsToInt(leaf.y);
+          uint leaf_type = uint(floatBitsToInt(leaf.w));
+
+          node_addr = traversal_stack[stack_ptr];
+          --stack_ptr;
+
+          if ((leaf_type & uint(PRIMITIVE_TRIANGLE)) != 0u) {
+            for (; prim_addr < prim_addr2; ++prim_addr) {
+              if ((prim_vis_buf.v[prim_addr] & visibility) == 0u) {
+                continue;
+              }
+              int prim_obj = (object == OBJECT_NONE) ? int(prim_object_buf.v[prim_addr]) : object;
+              int prim = int(prim_idx_buf.v[prim_addr]);
+
+              if (prim_obj == self_light_object && prim == self_light_prim) {
+                continue;
+              }
+
+              int pos_offset = objects_buf.v[prim_obj].position_offset;
+              uvec3 vidx = tri_vindex_buf.v[prim];
+              vec3 tri_a = tri_verts_buf.v[pos_offset + int(vidx.x)];
+              vec3 tri_b = tri_verts_buf.v[pos_offset + int(vidx.y)];
+              vec3 tri_c = tri_verts_buf.v[pos_offset + int(vidx.z)];
+
+              float hu, hv, ht;
+              if (!ray_triangle_intersect(
+                      P, dir, ray_tmin, ray_tmax, tri_a, tri_b, tri_c, hu, hv, ht))
+              {
+                continue;
+              }
+              BvhIntersection isect;
+              isect.t = ht;
+              isect.u = hu;
+              isect.v = hv;
+              isect.prim = prim;
+              isect.object = prim_obj;
+              isect.type = PRIMITIVE_TRIANGLE;
+
+              int raw_shader = int(tri_shader_buf.v[prim]);
+              int shader_flags = shaders_buf.v[raw_shader & int(SHADER_MASK)].flags;
+              if ((shader_flags & SD_HAS_TRANSPARENT_SHADOW) == 0) {
+                out_num_hits = 0u;
+                return true;
+              }
+
+              /* Skip if already recorded (spatial splits) */
+              uint recorded = min(num_hits, 4u);
+              bool dup = false;
+              for (uint r = 0u; r < recorded; ++r) {
+                if (I32Buf(params.state.shadow_isect_object[r]).v[sh] == prim_obj &&
+                    I32Buf(params.state.shadow_isect_prim[r]).v[sh] == prim)
+                {
+                  dup = true;
+                  break;
+                }
+              }
+              if (dup) {
+                continue;
+              }
+
+              if ((shader_flags & SD_HAS_ONLY_VOLUME) == 0) {
+                ++num_transparent_hits;
+                if (num_transparent_hits > max_transparent_hits) {
+                  out_num_hits = 0u;
+                  return true;
+                }
+              }
+
+              ++num_hits;
+              if (num_hits <= 4u || isect.t < max_record_t) {
+                F32Buf(params.state.shadow_isect_t[record_idx]).v[sh] = isect.t;
+                F32Buf(params.state.shadow_isect_u[record_idx]).v[sh] = isect.u;
+                F32Buf(params.state.shadow_isect_v[record_idx]).v[sh] = isect.v;
+                I32Buf(params.state.shadow_isect_prim[record_idx]).v[sh] = prim;
+                I32Buf(params.state.shadow_isect_object[record_idx]).v[sh] = prim_obj;
+                I32Buf(params.state.shadow_isect_type[record_idx]).v[sh] = isect.type;
+
+                if (num_hits >= 4u) {
+                  uint max_idx = 0u;
+                  float tmax_h = F32Buf(params.state.shadow_isect_t[0]).v[sh];
+                  for (uint r = 1u; r < 4u; ++r) {
+                    float rt = F32Buf(params.state.shadow_isect_t[r]).v[sh];
+                    if (rt > tmax_h) {
+                      tmax_h = rt;
+                      max_idx = r;
+                    }
+                  }
+                  record_idx = max_idx;
+                  max_record_t = tmax_h;
+                }
+                else {
+                  record_idx = num_hits;
+                }
+              }
+            }
+          }
+        }
+        else {
+          /* Instance push */
+          object = int(prim_object_buf.v[-prim_addr - 1]);
+          KernelObject kobj = objects_buf.v[object];
+          P = transform_point(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], ray_P);
+          dir = bvh_clamp_direction(
+              transform_direction(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], ray_D));
+          idir = 1.0 / dir;
+
+          ++stack_ptr;
+          if (stack_ptr < BVH_STACK_SIZE) {
+            traversal_stack[stack_ptr] = ENTRYPOINT_SENTINEL;
+          }
+          node_addr = int(object_node_buf.v[object]);
+        }
+      }
+    } while (node_addr != ENTRYPOINT_SENTINEL);
+
+    if (stack_ptr >= 0) {
+      P = ray_P;
+      dir = bvh_clamp_direction(ray_D);
+      idir = 1.0 / dir;
+      object = OBJECT_NONE;
+      node_addr = traversal_stack[stack_ptr];
+      --stack_ptr;
+    }
+  } while (node_addr != ENTRYPOINT_SENTINEL);
+
+  out_num_hits = num_hits;
+  return false;
+}
+
 /* Triangle geometry helpers for shading */
 void triangle_world_vertices(int object, int prim, out vec3 v0, out vec3 v1, out vec3 v2)
 {
