@@ -1,0 +1,550 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "volume.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const uint DISP_SPACE_TANGENT = 0u;
+const uint DISP_SPACE_OBJECT = 1u;
+const uint DISP_SPACE_WORLD = 2u;
+
+const uint DISP_ATTR_FACE = (1u << 2u);
+const uint DISP_ATTR_VERTEX = (1u << 3u);
+const uint DISP_ATTR_CORNER = (1u << 4u);
+
+vec3 disp_object_dir(int obj, vec3 D)
+{
+  if (obj == OBJECT_NONE || params.arrays.objects == 0ul) {
+    return D;
+  }
+  KernelObject kobj = ObjectBuf(params.arrays.objects).v[obj];
+  return transform_direction(kobj.tfm[0], kobj.tfm[1], kobj.tfm[2], D);
+}
+
+vec3 disp_object_inv_dir(int obj, vec3 D)
+{
+  if (obj == OBJECT_NONE || params.arrays.objects == 0ul) {
+    return D;
+  }
+  KernelObject kobj = ObjectBuf(params.arrays.objects).v[obj];
+  return transform_direction(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], D);
+}
+
+vec3 disp_object_inv_norm(int obj, vec3 N)
+{
+  if (obj == OBJECT_NONE || params.arrays.objects == 0ul) {
+    return N;
+  }
+  KernelObject kobj = ObjectBuf(params.arrays.objects).v[obj];
+  return safe_normalize(transform_direction_transposed(kobj.tfm[0], kobj.tfm[1], kobj.tfm[2], N));
+}
+
+bool disp_find_tri_attr(int obj, int prim, float su, float sv, int attr_id, out vec4 out_val)
+{
+  out_val = vec4(0.0, 0.0, 0.0, 1.0);
+  AttributeMap entry;
+  if (!vol_find_attr(obj, attr_id, entry)) {
+    return false;
+  }
+
+  uint elem = uint(entry.element);
+  uint atype = uint(entry.type);
+  int base = entry.offset;
+
+  int i0 = 0, i1 = 0, i2 = 0;
+  bool is_tri = false;
+  if ((elem & DISP_ATTR_VERTEX) != 0u && prim != PRIM_NONE) {
+    uvec3 vidx = Uvec3Buf(params.arrays.tri_vindex).v[prim];
+    i0 = int(vidx.x);
+    i1 = int(vidx.y);
+    i2 = int(vidx.z);
+    is_tri = true;
+  }
+  else if ((elem & DISP_ATTR_CORNER) != 0u && prim != PRIM_NONE) {
+    i0 = prim * 3 + 0;
+    i1 = prim * 3 + 1;
+    i2 = prim * 3 + 2;
+    is_tri = true;
+  }
+  else if ((elem & DISP_ATTR_FACE) != 0u && prim != PRIM_NONE) {
+    i0 = prim;
+  }
+
+  float w = 1.0 - su - sv;
+  if (atype == VATTR_NODE_FLOAT && params.arrays.attributes_float != 0ul) {
+    F32Buf b = F32Buf(params.arrays.attributes_float);
+    float f = is_tri ? (w * b.v[base + i0] + su * b.v[base + i1] + sv * b.v[base + i2]) :
+                       b.v[base + i0];
+    out_val = vec4(f, f, f, 1.0);
+    return true;
+  }
+  else if (atype == VATTR_NODE_FLOAT2 && params.arrays.attributes_float2 != 0ul) {
+    Vec2Buf b = Vec2Buf(params.arrays.attributes_float2);
+    vec2 f = is_tri ? (w * b.v[base + i0] + su * b.v[base + i1] + sv * b.v[base + i2]) :
+                      b.v[base + i0];
+    out_val = vec4(f, 0.0, 1.0);
+    return true;
+  }
+  else if (atype == VATTR_NODE_FLOAT3 && params.arrays.attributes_float3 != 0ul) {
+    Vec3Buf b = Vec3Buf(params.arrays.attributes_float3);
+    vec3 f = is_tri ? (w * b.v[base + i0] + su * b.v[base + i1] + sv * b.v[base + i2]) :
+                      b.v[base + i0];
+    out_val = vec4(f, 1.0);
+    return true;
+  }
+  else if ((atype == VATTR_NODE_FLOAT4 || atype == VATTR_NODE_RGBA) &&
+           params.arrays.attributes_float4 != 0ul)
+  {
+    Vec4Buf b = Vec4Buf(params.arrays.attributes_float4);
+    out_val = is_tri ? (w * b.v[base + i0] + su * b.v[base + i1] + sv * b.v[base + i2]) :
+                       b.v[base + i0];
+    return true;
+  }
+  return false;
+}
+
+void main()
+{
+  uint64_t input_ptr = arg_ptr(0);
+  uint64_t output_ptr = arg_ptr(1);
+  /* uint64_t cache_miss_ptr = arg_ptr(2); */
+  int offset_in = arg_int(3);
+  int work_size = arg_int(4);
+
+  int work_idx = int(gl_GlobalInvocationID.x);
+  if (work_idx >= work_size || input_ptr == 0ul || output_ptr == 0ul) {
+    return;
+  }
+
+  int idx = offset_in + work_idx;
+  KernelShaderEvalInput inp = ShaderEvalInputBuf(input_ptr).v[idx];
+
+  int object = inp.object;
+  int prim = inp.prim;
+  float su = inp.u;
+  float sv = inp.v;
+
+  if (object == OBJECT_NONE || prim == PRIM_NONE || params.arrays.objects == 0ul) {
+    F32Buf out_buf = F32Buf(output_ptr);
+    out_buf.v[idx * 3 + 0] = 0.0;
+    out_buf.v[idx * 3 + 1] = 0.0;
+    out_buf.v[idx * 3 + 2] = 0.0;
+    return;
+  }
+
+  /* Setup shader data (matching shader_setup_from_displace in shader_data.h) */
+  uint obj_flag = U32Buf(params.arrays.object_flag).v[object];
+  int raw_shader = int(U32Buf(params.arrays.tri_shader).v[prim]) | int(SHADER_SMOOTH_NORMAL);
+  int shader_id = raw_shader & int(SHADER_MASK);
+
+  KernelObject kobj = ObjectBuf(params.arrays.objects).v[object];
+  uvec3 vidx = Uvec3Buf(params.arrays.tri_vindex).v[prim];
+  Vec3Buf verts = Vec3Buf(params.arrays.tri_verts);
+  vec3 v0 = verts.v[kobj.position_offset + int(vidx.x)];
+  vec3 v1 = verts.v[kobj.position_offset + int(vidx.y)];
+  vec3 v2 = verts.v[kobj.position_offset + int(vidx.z)];
+
+  vec3 P = v0 + su * (v1 - v0) + sv * (v2 - v0);
+  vec3 dPdu = v1 - v0;
+  bool neg_applied = ((obj_flag & SD_OBJECT_NEGATIVE_SCALE) != 0u) &&
+                     ((obj_flag & SD_OBJECT_TRANSFORM_APPLIED) != 0u);
+  vec3 Ng = neg_applied ? safe_normalize(cross(v2 - v0, v1 - v0)) :
+                          safe_normalize(cross(v1 - v0, v2 - v0));
+  vec3 N = Ng;
+
+  if (params.arrays.attributes_normal != 0ul) {
+    int i0, i1, i2;
+    if ((obj_flag & SD_OBJECT_HAS_CORNER_NORMALS) != 0u) {
+      i0 = prim * 3 + 0;
+      i1 = prim * 3 + 1;
+      i2 = prim * 3 + 2;
+    }
+    else {
+      i0 = int(vidx.x);
+      i1 = int(vidx.y);
+      i2 = int(vidx.z);
+    }
+    U32Buf norms = U32Buf(params.arrays.attributes_normal);
+    vec3 n0 = decode_packed_normal(norms.v[kobj.normal_offset + i0]);
+    vec3 n1 = decode_packed_normal(norms.v[kobj.normal_offset + i1]);
+    vec3 n2 = decode_packed_normal(norms.v[kobj.normal_offset + i2]);
+    vec3 Ns = safe_normalize((1.0 - su - sv) * n0 + su * n1 + sv * n2);
+    if (!is_zero_v3(Ns)) {
+      N = Ns;
+    }
+  }
+
+  if ((obj_flag & SD_OBJECT_TRANSFORM_APPLIED) == 0u) {
+    P = transform_point(kobj.tfm[0], kobj.tfm[1], kobj.tfm[2], P);
+    Ng = safe_normalize(transform_direction_transposed(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], Ng));
+    N = safe_normalize(transform_direction_transposed(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], N));
+    dPdu = transform_direction(kobj.tfm[0], kobj.tfm[1], kobj.tfm[2], dPdu);
+  }
+
+  vec3 orig_P = P;
+  vec3 wi = N;
+
+  /* Evaluate displacement SVM graph starting at SVMNodeShaderJump.offset_displacement */
+  if (params.arrays.svm_nodes != 0ul) {
+    U32Buf nodes = U32Buf(params.arrays.svm_nodes);
+    int offset = shader_id * 4;
+
+    for (int iter = 0; iter < 512; ++iter) {
+      uint node_type = nodes.v[offset++];
+      switch (node_type) {
+      case VNODE_END:
+        iter = 512;
+        break;
+      case VNODE_SHADER_JUMP: {
+        int off_disp = int(nodes.v[offset + 2]);
+        if (off_disp <= 0) {
+          iter = 512;
+        }
+        else {
+          offset = off_disp;
+        }
+        break;
+      }
+      case VNODE_PAD1:
+      case VNODE_NONE:
+        break;
+      case VNODE_SET_DISPLACEMENT: {
+        uint fac_off = nodes.v[offset + 0] & 0xFFu;
+        offset += 1;
+        P += vol_stack_get3(fac_off);
+        break;
+      }
+      case VNODE_DISPLACEMENT: {
+        uint space = nodes.v[offset + 0];
+        float height = vol_load_in_f(nodes.v[offset + 1]);
+        float midlevel = vol_load_in_f(nodes.v[offset + 2]);
+        float scale = vol_load_in_f(nodes.v[offset + 3]);
+        uint u4 = nodes.v[offset + 4];
+        uint n_off = u4 & 0xFFu;
+        uint out_off = (u4 >> 8u) & 0xFFu;
+        offset += 5;
+
+        vec3 dP = (n_off == VOL_SVM_STACK_INVALID) ? N : vol_stack_get3(n_off);
+        if (space == DISP_SPACE_OBJECT) {
+          dP = disp_object_inv_norm(object, dP);
+          dP *= (height - midlevel) * scale;
+          dP = disp_object_dir(object, dP);
+        }
+        else {
+          dP *= (height - midlevel) * scale;
+        }
+        vol_stack_set3(out_off, dP);
+        break;
+      }
+      case VNODE_VECTOR_DISPLACEMENT: {
+        uint space = nodes.v[offset + 0];
+        vec3 vec = vol_load_in_v3(nodes, offset + 1);
+        float midlevel = vol_load_in_f(nodes.v[offset + 4]);
+        float scale = vol_load_in_f(nodes.v[offset + 5]);
+        int attr_tan = int(nodes.v[offset + 6]);
+        int attr_sign = int(nodes.v[offset + 7]);
+        uint out_off = nodes.v[offset + 8] & 0xFFu;
+        offset += 9;
+
+        vec3 dP = (vec - vec3(midlevel)) * scale;
+        if (space == DISP_SPACE_TANGENT) {
+          vec3 n_obj = disp_object_inv_norm(object, N);
+          vec4 t_val;
+          vec3 tangent = disp_find_tri_attr(object, prim, su, sv, attr_tan, t_val) ?
+                             t_val.xyz :
+                             safe_normalize(dPdu);
+          vec3 bitangent = safe_normalize(cross(n_obj, tangent));
+          vec4 s_val;
+          if (disp_find_tri_attr(object, prim, su, sv, attr_sign, s_val)) {
+            bitangent *= s_val.x;
+          }
+          dP = tangent * dP.x + n_obj * dP.y + bitangent * dP.z;
+        }
+        if (space != DISP_SPACE_WORLD) {
+          dP = disp_object_dir(object, dP);
+        }
+        vol_stack_set3(out_off, dP);
+        break;
+      }
+      case VNODE_VALUE_F:
+      case VNODE_VALUE_F_DERIVATIVE: {
+        float val = uintBitsToFloat(nodes.v[offset + 0]);
+        uint out_off = nodes.v[offset + 1] & 0xFFu;
+        offset += 2;
+        vol_stack_set(out_off, val);
+        break;
+      }
+      case VNODE_VALUE_V:
+      case VNODE_VALUE_V_DERIVATIVE: {
+        uint out_off = nodes.v[offset + 0] & 0xFFu;
+        vec3 val = vec3(uintBitsToFloat(nodes.v[offset + 1]),
+                        uintBitsToFloat(nodes.v[offset + 2]),
+                        uintBitsToFloat(nodes.v[offset + 3]));
+        offset += 4;
+        vol_stack_set3(out_off, val);
+        break;
+      }
+      case VNODE_GEOMETRY:
+      case VNODE_GEOMETRY_DERIVATIVE: {
+        uint u0 = nodes.v[offset + 0];
+        uint gtype = u0 & 0xFFu;
+        uint out_off = (u0 >> 24u) & 0xFFu;
+        offset += 2;
+        vec3 data = P;
+        if (gtype == 1u) data = N;
+        else if (gtype == 2u) { vec3 T, B; make_orthonormals(N, T, B); data = T; }
+        else if (gtype == 3u) data = wi;
+        else if (gtype == 4u) data = Ng;
+        else if (gtype == 5u) data = vec3(su, sv, 0.0);
+        vol_stack_set3(out_off, data);
+        break;
+      }
+      case VNODE_TEX_COORD:
+      case VNODE_TEX_COORD_DERIVATIVE: {
+        uint u0 = nodes.v[offset + 0];
+        uint ttype = u0 & 0xFFu;
+        uint out_off = (u0 >> 24u) & 0xFFu;
+        offset += 2;
+        vec3 data = P;
+        if (ttype == 0u) data = disp_object_inv_norm(object, N);
+        else if (ttype == 1u) data = vol_object_inverse_pos(object, P);
+        else if (ttype == 2u) {
+          vec4 r0 = vec4(uintBitsToFloat(nodes.v[offset + 0]), uintBitsToFloat(nodes.v[offset + 1]),
+                         uintBitsToFloat(nodes.v[offset + 2]), uintBitsToFloat(nodes.v[offset + 3]));
+          vec4 r1 = vec4(uintBitsToFloat(nodes.v[offset + 4]), uintBitsToFloat(nodes.v[offset + 5]),
+                         uintBitsToFloat(nodes.v[offset + 6]), uintBitsToFloat(nodes.v[offset + 7]));
+          vec4 r2 = vec4(uintBitsToFloat(nodes.v[offset + 8]), uintBitsToFloat(nodes.v[offset + 9]),
+                         uintBitsToFloat(nodes.v[offset + 10]), uintBitsToFloat(nodes.v[offset + 11]));
+          offset += 12;
+          data = transform_point(r0, r1, r2, P);
+        }
+        else if (ttype == 8u) data = vol_normalized_position(object, P);
+        vol_stack_set3(out_off, data);
+        break;
+      }
+      case VNODE_ATTR:
+      case VNODE_ATTR_DERIVATIVE: {
+        int attr_id = int(nodes.v[offset + 0]);
+        vec3 missing = vol_load_in_v3(nodes, offset + 1);
+        float missing_a = vol_load_in_f(nodes.v[offset + 4]);
+        uint u5 = nodes.v[offset + 5];
+        uint out_off = u5 & 0xFFu;
+        uint out_type = (u5 >> 8u) & 0xFFu;
+        offset += 7;
+
+        vec4 aval;
+        if (!disp_find_tri_attr(object, prim, su, sv, attr_id, aval)) {
+          if (attr_id == VATTR_STD_GENERATED) {
+            aval = vec4(vol_object_inverse_pos(object, P), 1.0);
+          }
+          else {
+            aval = vec4(missing, missing_a);
+          }
+        }
+        if (out_type == 0u) vol_stack_set3(out_off, aval.xyz);
+        else if (out_type == 2u) vol_stack_set(out_off, aval.w);
+        else vol_stack_set(out_off, average_v3(aval.xyz));
+        break;
+      }
+      case VNODE_TEX_CHECKER: {
+        vec3 col1 = vol_load_in_v3(nodes, offset + 0);
+        vec3 col2 = vol_load_in_v3(nodes, offset + 3);
+        float scale = vol_load_in_f(nodes.v[offset + 6]);
+        uint u7 = nodes.v[offset + 7];
+        uint co_off = u7 & 0xFFu;
+        uint col_off = (u7 >> 8u) & 0xFFu;
+        uint fac_off = (u7 >> 16u) & 0xFFu;
+        offset += 8;
+        vec3 co = (co_off < VOL_SVM_STACK_SIZE) ? vol_stack_get3(co_off) : P;
+        float f = vol_svm_checker(co * scale);
+        if (col_off != VOL_SVM_STACK_INVALID) vol_stack_set3(col_off, (f == 1.0) ? col1 : col2);
+        if (fac_off != VOL_SVM_STACK_INVALID) vol_stack_set(fac_off, f);
+        break;
+      }
+      case VNODE_TEX_NOISE: {
+        float scale = vol_load_in_f(nodes.v[offset + 4]);
+        float detail = vol_load_in_f(nodes.v[offset + 5]);
+        float rough = vol_load_in_f(nodes.v[offset + 6]);
+        float lac = vol_load_in_f(nodes.v[offset + 7]);
+        uint u11 = nodes.v[offset + 11];
+        uint vec_off = u11 & 0xFFu;
+        uint val_off = (u11 >> 8u) & 0xFFu;
+        uint col_off = (u11 >> 16u) & 0xFFu;
+        offset += 12;
+        vec3 p = ((vec_off < VOL_SVM_STACK_SIZE) ? vol_stack_get3(vec_off) : P) * scale;
+        int nch = (col_off != VOL_SVM_STACK_INVALID) ? 3 : 1;
+        vec3 nres = vec3(0.0);
+        for (int ch = 0; ch < nch; ++ch) {
+          vec3 sp = (ch == 0) ? p :
+                                ((ch == 1) ? (p + vec3(13.7, -7.3, 5.1)) :
+                                             (p + vec3(-4.9, 19.3, -11.7)));
+          float nv = vol_fbm_3d(sp, detail, rough, lac);
+          if (ch == 0) nres.x = nv;
+          else if (ch == 1) nres.y = nv;
+          else nres.z = nv;
+        }
+        if (val_off != VOL_SVM_STACK_INVALID) vol_stack_set(val_off, nres.x);
+        if (col_off != VOL_SVM_STACK_INVALID) vol_stack_set3(col_off, nres);
+        break;
+      }
+      case VNODE_MAPPING:
+      case VNODE_MAPPING_DERIVATIVE: {
+        uint mtype = nodes.v[offset + 0];
+        vec3 v = vol_load_in_v3(nodes, offset + 1);
+        vec3 loc = vol_load_in_v3(nodes, offset + 4);
+        vec3 rot = vol_load_in_v3(nodes, offset + 7);
+        vec3 sc = vol_load_in_v3(nodes, offset + 10);
+        uint out_off = nodes.v[offset + 13] & 0xFFu;
+        offset += 14;
+        mat3 R = vol_euler_to_mat3(rot);
+        vec3 res = v;
+        if (mtype == 0u) res = R * (v * sc) + loc;
+        else if (mtype == 2u) res = R * (v * sc);
+        vol_stack_set3(out_off, res);
+        break;
+      }
+      case VNODE_MATH: {
+        uint mtype = nodes.v[offset + 0];
+        float a = vol_load_in_f(nodes.v[offset + 1]);
+        float b = vol_load_in_f(nodes.v[offset + 2]);
+        float c = vol_load_in_f(nodes.v[offset + 3]);
+        uint out_off = nodes.v[offset + 4] & 0xFFu;
+        offset += 5;
+        float r = a;
+        if (mtype == 0u) r = a + b;
+        else if (mtype == 1u) r = a - b;
+        else if (mtype == 2u) r = a * b;
+        else if (mtype == 3u) r = (b != 0.0) ? (a / b) : 0.0;
+        else if (mtype == 4u) r = sin(a);
+        else if (mtype == 5u) r = cos(a);
+        else if (mtype == 10u) r = pow(max(a, 0.0), b);
+        else if (mtype == 12u) r = min(a, b);
+        else if (mtype == 13u) r = max(a, b);
+        else if (mtype == 18u) r = abs(a);
+        else if (mtype == 22u) r = safe_sqrtf(a);
+        else if (mtype == 36u) r = a * b + c;
+        vol_stack_set(out_off, r);
+        break;
+      }
+      case VNODE_VECTOR_MATH:
+      case VNODE_VECTOR_MATH_DERIVATIVE: {
+        uint mtype = nodes.v[offset + 0];
+        vec3 a = vol_load_in_v3(nodes, offset + 1);
+        vec3 b = vol_load_in_v3(nodes, offset + 4);
+        vec3 c = vol_load_in_v3(nodes, offset + 7);
+        float p1 = vol_load_in_f(nodes.v[offset + 10]);
+        uint u11 = nodes.v[offset + 11];
+        uint val_off = u11 & 0xFFu;
+        uint vec_off = (u11 >> 8u) & 0xFFu;
+        offset += 12;
+        vec3 vr = vec3(0.0);
+        float fr = 0.0;
+        if (mtype == 0u) vr = a + b;
+        else if (mtype == 1u) vr = a - b;
+        else if (mtype == 2u) vr = a * b;
+        else if (mtype == 7u) fr = dot(a, b);
+        else if (mtype == 9u) fr = length(a);
+        else if (mtype == 10u) vr = a * p1;
+        else if (mtype == 11u) vr = safe_normalize(a);
+        else if (mtype == 26u) vr = a * b + c;
+        if (val_off != VOL_SVM_STACK_INVALID) vol_stack_set(val_off, fr);
+        if (vec_off != VOL_SVM_STACK_INVALID) vol_stack_set3(vec_off, vr);
+        break;
+      }
+      case VNODE_CONVERT:
+      case VNODE_CONVERT_DERIVATIVE: {
+        uint ctype = nodes.v[offset + 0];
+        uint u1 = nodes.v[offset + 1];
+        uint from_off = u1 & 0xFFu;
+        uint to_off = (u1 >> 8u) & 0xFFu;
+        offset += 2;
+        if (ctype == 0u) vol_stack_set3(to_off, vec3(vol_stack_get(from_off)));
+        else if (ctype == 2u) vol_stack_set(to_off, dot(params.data.film.rgb_to_y.xyz, vol_stack_get3(from_off)));
+        else if (ctype == 4u) vol_stack_set(to_off, average_v3(vol_stack_get3(from_off)));
+        else vol_stack_set(to_off, vol_stack_get(from_off));
+        break;
+      }
+      case VNODE_MIX:
+      case VNODE_MIX_COLOR: {
+        vec3 c1 = vol_load_in_v3(nodes, offset + 1);
+        vec3 c2 = vol_load_in_v3(nodes, offset + 4);
+        float fac = clamp(vol_load_in_f(nodes.v[offset + 7]), 0.0, 1.0);
+        uint u8 = nodes.v[offset + 8];
+        offset += 9;
+        uint out_off = (node_type == VNODE_MIX) ? (u8 & 0xFFu) : ((u8 >> 16u) & 0xFFu);
+        vol_stack_set3(out_off, mix(c1, c2, fac));
+        break;
+      }
+      case VNODE_MIX_FLOAT: {
+        float fac = vol_load_in_f(nodes.v[offset + 0]);
+        float a = vol_load_in_f(nodes.v[offset + 1]);
+        float b = vol_load_in_f(nodes.v[offset + 2]);
+        uint u3 = nodes.v[offset + 3];
+        uint out_off = (u3 >> 8u) & 0xFFu;
+        offset += 4;
+        vol_stack_set(out_off, mix(a, b, ((u3 & 0xFFu) != 0u) ? clamp(fac, 0.0, 1.0) : fac));
+        break;
+      }
+      case VNODE_CLAMP: {
+        float mn = vol_load_in_f(nodes.v[offset + 1]);
+        float mx = vol_load_in_f(nodes.v[offset + 2]);
+        float val = vol_load_in_f(nodes.v[offset + 3]);
+        uint out_off = nodes.v[offset + 4] & 0xFFu;
+        offset += 5;
+        vol_stack_set(out_off, clamp(val, min(mn, mx), max(mn, mx)));
+        break;
+      }
+      case VNODE_SEPARATE_VECTOR:
+      case VNODE_SEPARATE_VECTOR_DERIVATIVE: {
+        vec3 v = vol_load_in_v3(nodes, offset + 0);
+        uint u3 = nodes.v[offset + 3];
+        uint idx_c = u3 & 0xFFu;
+        uint out_off = (u3 >> 8u) & 0xFFu;
+        offset += 4;
+        vol_stack_set(out_off, (idx_c == 0u) ? v.x : ((idx_c == 1u) ? v.y : v.z));
+        break;
+      }
+      case VNODE_COMBINE_VECTOR:
+      case VNODE_COMBINE_VECTOR_DERIVATIVE: {
+        float val = vol_load_in_f(nodes.v[offset + 0]);
+        uint u1 = nodes.v[offset + 1];
+        uint idx_c = u1 & 0xFFu;
+        uint out_off = (u1 >> 8u) & 0xFFu;
+        offset += 2;
+        vol_stack_set(out_off + idx_c, val);
+        break;
+      }
+      case VNODE_JUMP_IF_ZERO: {
+        int j = int(nodes.v[offset + 0]);
+        uint s = nodes.v[offset + 1] & 0xFFu;
+        offset += 2;
+        if (vol_stack_get(s) <= 0.0) offset += j;
+        break;
+      }
+      case VNODE_JUMP_IF_ONE: {
+        int j = int(nodes.v[offset + 0]);
+        uint s = nodes.v[offset + 1] & 0xFFu;
+        offset += 2;
+        if (vol_stack_get(s) >= 1.0) offset += j;
+        break;
+      }
+      default:
+        iter = 512;
+        break;
+      }
+    }
+  }
+
+  vec3 D = P - orig_P;
+  D = disp_object_inv_dir(object, D);
+  D = ensure_finite_v3(D);
+
+  F32Buf out_buf = F32Buf(output_ptr);
+  out_buf.v[idx * 3 + 0] = D.x;
+  out_buf.v[idx * 3 + 1] = D.y;
+  out_buf.v[idx * 3 + 2] = D.z;
+}

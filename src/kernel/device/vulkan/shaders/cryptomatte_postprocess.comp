@@ -1,0 +1,49 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "params_ext.glsl"
+#include "state.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+  uint64_t render_buffer = arg_ptr(0);
+  int num_pixels = arg_int(1);
+
+  int pixel_index = int(gl_GlobalInvocationID.x);
+  if (pixel_index >= num_pixels || render_buffer == 0ul) {
+    return;
+  }
+
+  int pass_crypto = params_data_ext.film.pass_cryptomatte;
+  int crypto_depth = params_data_ext.film.cryptomatte_depth;
+  if (pass_crypto == PASS_UNUSED || crypto_depth <= 0) {
+    return;
+  }
+
+  int num_slots = 2 * crypto_depth;
+  uint64_t pbase = film_pixel_base_addr(render_buffer, uint(pixel_index));
+  Vec2Buf id_buf = Vec2Buf(pbase + uint64_t(pass_crypto) * 4ul);
+
+  /* Insertion sort descending by matte weight (matching film_sort_cryptomatte_slots) */
+  for (int slot = 1; slot < num_slots; ++slot) {
+    vec2 cur = id_buf.v[slot];
+    if (cur.x == VKEXT_ID_NONE) {
+      return;
+    }
+    int i = slot;
+    while (i > 0) {
+      vec2 prev = id_buf.v[i - 1];
+      if (cur.y <= prev.y) {
+        break;
+      }
+      id_buf.v[i] = prev;
+      id_buf.v[i - 1] = cur;
+      --i;
+    }
+  }
+}

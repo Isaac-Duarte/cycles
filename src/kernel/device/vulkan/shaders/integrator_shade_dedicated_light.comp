@@ -1,0 +1,214 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "bvh2.glsl"
+#include "params_ext.glsl"
+#include "state.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+bool dedicated_shader_constant_emission(int shader_id, out vec3 L)
+{
+  int idx = shader_id & int(SHADER_MASK);
+  KernelShader ks = ShaderBuf(params.arrays.shaders).v[idx];
+  if ((ks.flags & SD_HAS_CONSTANT_EMISSION) != 0) {
+    L = ks.constant_emission;
+    return true;
+  }
+  L = vec3(0.0);
+  return false;
+}
+
+void main()
+{
+  uint64_t path_index_ptr = arg_ptr(0);
+  /* uint64_t render_buffer = arg_ptr(1); */
+  int work_size = arg_int(2);
+
+  int global_index = int(gl_GlobalInvocationID.x);
+  if (global_index >= work_size) {
+    return;
+  }
+
+  int state = (path_index_ptr != 0ul) ? I32Buf(path_index_ptr).v[global_index] : global_index;
+
+  if ((params.data.kernel_features & VKEXT_KERNEL_FEATURE_SHADOW_LINKING) != 0ul) {
+    int isect_prim = state_get_isect_prim(state);
+    int isect_object = state_get_isect_object(state);
+    int isect_type = state_get_isect_type(state);
+    float isect_t = state_get_isect_t(state);
+
+    vec3 ray_P = state_get_ray_P(state);
+    vec3 ray_D = state_get_ray_D(state);
+    float ray_tmin = state_get_ray_tmin(state);
+    uint path_flag = state_get_flag(state);
+    float mis_ray_pdf = state_get_mis_ray_pdf(state);
+    float dedicated_w = float(state_get_shadow_link_weight(state));
+
+    float light_weight = 0.0;
+    int light_group = LIGHTGROUP_NONE;
+    int shader_id = SHADER_NONE;
+    bool valid = false;
+
+    if (isect_type == PRIMITIVE_LAMP && isect_prim >= 0 && params.arrays.lights != 0ul) {
+      KernelLight kl = LightBuf(params.arrays.lights).v[isect_prim];
+      shader_id = kl.shader_id;
+      light_group = ObjectBuf(params.arrays.objects).v[kl.object_id].lightgroup;
+
+      float eval_fac = 0.0;
+      float light_pdf = 0.0;
+      if (kl.type == LIGHT_AREA) {
+        vec3 dir = vec3(kl.u[8], kl.u[9], kl.u[10]);
+        float cos_l = dot(-ray_D, dir);
+        float invarea = abs(kl.u[11]);
+        if (cos_l > 0.0 && isect_t > 0.0) {
+          eval_fac = M_1_PI_F * invarea;
+          light_pdf = (isect_t * isect_t * invarea) / cos_l;
+        }
+      }
+      else if (kl.type == LIGHT_POINT || kl.type == LIGHT_SPOT) {
+        float radius = kl.u[3];
+        if (radius > 0.0) {
+          eval_fac = kl.u[4];
+          float dist2 = dot(kl.co - ray_P, kl.co - ray_P);
+          float sin_t2 = min((radius * radius) / max(dist2, 1e-8), 1.0);
+          float cos_t = safe_sqrtf(1.0 - sin_t2);
+          float solid_angle = M_2PI_F * (1.0 - cos_t);
+          light_pdf = (solid_angle > 0.0) ? (1.0 / solid_angle) : 0.0;
+          if (kl.type == LIGHT_SPOT) {
+            vec3 spot_dir = vec3(kl.u[0], kl.u[1], kl.u[2]);
+            float cos_a = dot(-ray_D, spot_dir);
+            eval_fac *= smoothstep(0.0, 1.0, (cos_a - kl.u[5]) * kl.u[7]);
+          }
+        }
+      }
+      else if (kl.type == LIGHT_SUN) {
+        eval_fac = kl.u[4];
+        light_pdf = kl.u[3];
+      }
+
+      if (eval_fac > 0.0) {
+        float mis_w = 1.0;
+        if (params.data.integrator.use_direct_light != 0 &&
+            (path_flag & PATH_RAY_MIS_SKIP) == 0u && mis_ray_pdf > 0.0 && light_pdf > 0.0)
+        {
+          float sel_pdf = (params.data.integrator.use_light_tree != 0) ?
+                              (1.0 / max(float(params.data.integrator.num_lights), 1.0)) :
+                              params.data.integrator.distribution_pdf_lights;
+          mis_w = power_heuristic(mis_ray_pdf, light_pdf * sel_pdf);
+        }
+        light_weight = eval_fac * mis_w * dedicated_w;
+        valid = true;
+      }
+    }
+    else if (isect_prim != PRIM_NONE && isect_object != OBJECT_NONE) {
+      shader_id = int(U32Buf(params.arrays.tri_shader).v[isect_prim]);
+      int sflags = ShaderBuf(params.arrays.shaders).v[shader_id & int(SHADER_MASK)].flags;
+      if ((sflags & VKEXT_SD_HAS_ONLY_VOLUME) == 0) {
+        vec3 v0, v1, v2;
+        triangle_world_vertices(isect_object, isect_prim, v0, v1, v2);
+        vec3 N0 = cross(v1 - v0, v2 - v0);
+        float Nl = length(N0);
+        float area = 0.5 * Nl;
+        vec3 Ng = (Nl > 0.0) ? (N0 / Nl) : vec3(0.0, 0.0, 1.0);
+        float cos_pi = abs(dot(Ng, -ray_D));
+
+        float mis_w = 1.0;
+        if (params.data.integrator.use_direct_light != 0 &&
+            (path_flag & PATH_RAY_MIS_SKIP) == 0u && mis_ray_pdf > 0.0 && area > 0.0 && cos_pi > 0.0)
+        {
+          float light_pdf = (isect_t * isect_t) / (cos_pi * area);
+          light_pdf *= area * params.data.integrator.distribution_pdf_triangles;
+          mis_w = power_heuristic(mis_ray_pdf, light_pdf);
+        }
+        light_weight = mis_w * dedicated_w;
+        light_group = ObjectBuf(params.arrays.objects).v[isect_object].lightgroup;
+        valid = true;
+      }
+    }
+
+    if (valid && shader_id != SHADER_NONE && light_weight > 0.0) {
+      vec3 light_eval = vec3(1.0);
+      bool is_const = dedicated_shader_constant_emission(shader_id, light_eval);
+      if (isect_type == PRIMITIVE_LAMP && isect_prim >= 0 && params.arrays.lights != 0ul) {
+        light_eval *= LightBuf(params.arrays.lights).v[isect_prim].strength;
+      }
+      light_eval *= light_weight;
+
+      vec3 shadow_tp = state_get_throughput(state) * light_eval;
+      if (!is_const || reduce_max_v3(shadow_tp) > 0.0) {
+        uint next_k = is_const ? DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW :
+                                 DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE;
+        int sh = integrator_shadow_path_init(next_k);
+
+        shadow_set_ray_P(sh, ray_P);
+        shadow_set_ray_D(sh, ray_D);
+        shadow_set_ray_tmin(sh, ray_tmin);
+        shadow_set_ray_tmax(sh, isect_t);
+        shadow_set_ray_dP(sh, state_get_ray_dP(state));
+        shadow_set_ray_dD(sh, state_get_ray_dD(state));
+        shadow_set_ray_time(sh, state_get_ray_time(state));
+        shadow_set_ray_self_light_object(sh, isect_object);
+        shadow_set_ray_self_light_prim(sh, isect_prim);
+
+        I32Buf(params.state.shadow_isect_object[3]).v[sh] = state_get_shadow_link_last_object(state);
+        I32Buf(params.state.shadow_isect_prim[3]).v[sh] = state_get_shadow_link_last_prim(state);
+
+        if (!is_const) {
+          F32Buf(params.state.shadow_isect_t[0]).v[sh] = isect_t;
+          F32Buf(params.state.shadow_isect_u[0]).v[sh] = state_get_isect_u(state);
+          F32Buf(params.state.shadow_isect_v[0]).v[sh] = state_get_isect_v(state);
+          I32Buf(params.state.shadow_isect_prim[0]).v[sh] = isect_prim;
+          I32Buf(params.state.shadow_isect_object[0]).v[sh] = isect_object;
+          I32Buf(params.state.shadow_isect_type[0]).v[sh] = isect_type;
+        }
+
+        uint b = state_get_bounce(state);
+        shadow_set_render_pixel_index(sh, state_get_render_pixel_index(state));
+        shadow_set_sample(sh, state_get_sample(state));
+        shadow_set_rng_pixel(sh, state_get_rng_pixel(state));
+        shadow_set_rng_offset(sh, state_get_rng_offset(state));
+        shadow_set_bounce(sh, (b > 0u) ? (b - 1u) : 0u);
+        shadow_set_transparent_bounce(sh, state_get_transparent_bounce(state));
+        shadow_set_visibility(sh, state_get_visibility(state));
+        shadow_set_flag(sh, path_flag | VKEXT_PATH_RAY_SHADOW_FOR_LIGHT_LINKING);
+        shadow_set_throughput(sh, shadow_tp);
+        shadow_set_packed_num_hits(sh, 0u);
+        shadow_set_lightgroup(sh, uint(light_group + 1));
+
+        /* Copy volume stack to shadow state if volumes are active */
+        if ((params.data.kernel_features & VKEXT_KERNEL_FEATURE_VOLUME) != 0ul) {
+          int max_sz = int(
+              min(params_data_ext.integrator.volume_stack_size, VKEXT_MAX_VOLUME_STACK_SIZE));
+          for (int vi = 0; vi < max_sz; ++vi) {
+            uint64_t vo_bda = params_state_ext.volume_stack_object[vi];
+            uint64_t vs_bda = params_state_ext.volume_stack_shader[vi];
+            int vo = (vo_bda != 0ul) ? I32Buf(vo_bda).v[state] : OBJECT_NONE;
+            int vs = (vs_bda != 0ul) ? I32Buf(vs_bda).v[state] : SHADER_NONE;
+            if (params_state_ext.shadow_volume_stack_object[vi] != 0ul) {
+              I32Buf(params_state_ext.shadow_volume_stack_object[vi]).v[sh] = vo;
+            }
+            if (params_state_ext.shadow_volume_stack_shader[vi] != 0ul) {
+              I32Buf(params_state_ext.shadow_volume_stack_shader[vi]).v[sh] = vs;
+            }
+            if (vs == SHADER_NONE) {
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    /* Restore last self-intersection primitives before returning to intersect_closest */
+    state_set_isect_prim(state, state_get_shadow_link_last_prim(state));
+    state_set_isect_object(state, state_get_shadow_link_last_object(state));
+    state_set_isect_type(state, PRIMITIVE_TRIANGLE);
+  }
+
+  integrator_path_next(state,
+                       DEVICE_KERNEL_INTEGRATOR_SHADE_DEDICATED_LIGHT,
+                       DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+}
