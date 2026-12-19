@@ -104,6 +104,7 @@ void VulkanDevice::update_tlas_descriptor(VkAccelerationStructureKHR tlas)
   write.descriptorCount = 1;
   write.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 
+  const thread_scoped_lock lock(descriptor_mutex_);
   vkUpdateDescriptorSets(vk_device_, 1, &write, 0, nullptr);
 }
 
@@ -704,6 +705,9 @@ void VulkanDevice::build_bvh(BVH *bvh, Progress &progress, const bool refit)
     build_bvh_vulkan(static_cast<BVHVulkan *>(bvh), progress, refit);
   }
   else {
+    if (params_mapped_ && bvh->params.top_level) {
+      params_mapped_->data_ext.integrator.bvh_use_hwrt = 0;
+    }
     Device::build_bvh(bvh, progress, refit);
   }
 }

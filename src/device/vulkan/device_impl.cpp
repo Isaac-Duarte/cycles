@@ -465,9 +465,17 @@ bool VulkanDevice::find_mem(const device_ptr ptr, VulkanMem &out_mem) const
   return true;
 }
 
-BVHLayoutMask VulkanDevice::get_bvh_layout_mask(uint64_t /*kernel_features*/) const
+BVHLayoutMask VulkanDevice::get_bvh_layout_mask(const uint64_t kernel_features) const
 {
-  return use_hwrt_ ? BVH_LAYOUT_VULKAN : BVH_LAYOUT_BVH2;
+  if (use_hwrt_) {
+    /* Triangle BLASes only for now; fall back cleanly to BVH2 for curves/points/gsplats/motion. */
+    const uint64_t hwrt_unsupported = KERNEL_FEATURE_HAIR | KERNEL_FEATURE_POINTCLOUD |
+                                      KERNEL_FEATURE_GSPLATS | KERNEL_FEATURE_OBJECT_MOTION;
+    if ((kernel_features & hwrt_unsupported) == 0) {
+      return BVH_LAYOUT_VULKAN;
+    }
+  }
+  return BVH_LAYOUT_BVH2;
 }
 
 bool VulkanDevice::load_kernels(const uint64_t kernel_features)
@@ -820,7 +828,12 @@ bool VulkanDevice::upload_image_2d(VulkanImage &img, const void *src_data, const
   if (!create_buffer(byte_size, staging)) {
     return false;
   }
-  memcpy(staging.mapped, src_data, byte_size);
+  if (src_data) {
+    memcpy(staging.mapped, src_data, byte_size);
+  }
+  else {
+    memset(staging.mapped, 0, byte_size);
+  }
 
   const thread_scoped_lock lock(queue_mutex);
 
@@ -956,6 +969,9 @@ void VulkanDevice::update_image_descriptor_2d(const uint32_t slot,
   write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
   write.pImageInfo = &img_info;
 
+  /* ImageManager loads images concurrently across TBB threads; Vulkan requires external
+   * synchronization on dstSet for vkUpdateDescriptorSets. */
+  const thread_scoped_lock lock(descriptor_mutex_);
   vkUpdateDescriptorSets(vk_device_, 1, &write, 0, nullptr);
 }
 
@@ -985,9 +1001,11 @@ bool VulkanDevice::load_image_info()
 
   const size_t bytes = image_info_host_.size() * sizeof(KernelImageInfo);
   if (image_info_mem_.buffer == VK_NULL_HANDLE || image_info_mem_.alloc_size < bytes) {
-    destroy_rt();
-
     if (image_info_mem_.buffer != VK_NULL_HANDLE) {
+      {
+        const thread_scoped_lock q_lock(queue_mutex);
+        vkQueueWaitIdle(vk_queue_);
+      }
       destroy_buffer(image_info_mem_);
     }
     if (!create_buffer(bytes, image_info_mem_)) {
@@ -1104,6 +1122,19 @@ void VulkanDevice::image_alloc(device_image &mem)
   view_info.image = img.image;
   view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
   view_info.format = format;
+  if (mem.data_elements == 1) {
+    /* Cycles single-channel textures sample as (r, r, r, 1.0) in float4 lookups. */
+    view_info.components = {VK_COMPONENT_SWIZZLE_R,
+                            VK_COMPONENT_SWIZZLE_R,
+                            VK_COMPONENT_SWIZZLE_R,
+                            VK_COMPONENT_SWIZZLE_ONE};
+  }
+  else if (mem.data_elements == 2) {
+    view_info.components = {VK_COMPONENT_SWIZZLE_R,
+                            VK_COMPONENT_SWIZZLE_G,
+                            VK_COMPONENT_SWIZZLE_ZERO,
+                            VK_COMPONENT_SWIZZLE_ONE};
+  }
   view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
   view_info.subresourceRange.baseMipLevel = 0;
   view_info.subresourceRange.levelCount = 1;
@@ -1118,13 +1149,12 @@ void VulkanDevice::image_alloc(device_image &mem)
     return;
   }
 
-  if (mem.host_pointer) {
-    if (!upload_image_2d(img, mem.host_pointer, mem.memory_size())) {
-      vkDestroyImageView(vk_device_, img.view, nullptr);
-      vkFreeMemory(vk_device_, img.memory, nullptr);
-      vkDestroyImage(vk_device_, img.image, nullptr);
-      return;
-    }
+  /* Always upload & transition layout to SHADER_READ_ONLY_OPTIMAL (zero-fill if host_pointer null). */
+  if (!upload_image_2d(img, mem.host_pointer, mem.memory_size())) {
+    vkDestroyImageView(vk_device_, img.view, nullptr);
+    vkFreeMemory(vk_device_, img.memory, nullptr);
+    vkDestroyImage(vk_device_, img.image, nullptr);
+    return;
   }
 
   img.alloc_size = static_cast<size_t>(mem_reqs.size);
@@ -1181,6 +1211,15 @@ void VulkanDevice::image_copy_to(device_image &mem)
       return;
     }
     img = it->second;
+  }
+
+  const VkFormat desired_format = image_vk_format(mem.data_type, mem.data_elements);
+  if (img.width != static_cast<uint32_t>(mem.data_width) ||
+      img.height != static_cast<uint32_t>(mem.data_height) || img.format != desired_format)
+  {
+    image_free(mem);
+    image_alloc(mem);
+    return;
   }
 
   upload_image_2d(img, mem.host_pointer, mem.memory_size());

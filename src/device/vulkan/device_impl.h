@@ -167,6 +167,7 @@ class VulkanDevice : public Device {
   VulkanDeviceKernels kernels_;
   VkDescriptorPool descriptor_pool_ = VK_NULL_HANDLE;
   VkDescriptorSet params_descriptor_set_ = VK_NULL_HANDLE;
+  mutable thread_mutex descriptor_mutex_;
 
   /* Bindless image samplers (4 ExtensionType x 2 Filter = 8) & transfer resources. */
   static constexpr uint32_t NUM_SAMPLERS = 8;
