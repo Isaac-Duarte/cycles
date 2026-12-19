@@ -739,6 +739,41 @@ void triangle_world_vertices(int object, int prim, out vec3 v0, out vec3 v1, out
   }
 }
 
+/* Compute an offset ray origin safely clear of the self triangle plane for opaque HWRT traversal.
+ * Returns true if trace_P is strictly on the ray_D side of (self_object, self_prim) and grazing
+ * angle |dot(ray_D, Ng)| > min_cos; otherwise returns false (caller falls back to NoOpaque). */
+bool hwrt_self_offset_origin(int self_object,
+                             int self_prim,
+                             vec3 ray_P,
+                             vec3 ray_D,
+                             float min_cos,
+                             out vec3 trace_P)
+{
+  trace_P = ray_P;
+  vec3 v0, v1, v2;
+  triangle_world_vertices(self_object, self_prim, v0, v1, v2);
+  vec3 Ng = safe_normalize(cross(v1 - v0, v2 - v0));
+  float ndotd = dot(ray_D, Ng);
+  if (abs(ndotd) <= min_cos) {
+    return false;
+  }
+  vec3 offset_Ng = (ndotd >= 0.0) ? Ng : -Ng;
+  vec3 P_off = ray_offset(ray_P, offset_Ng);
+  float step = dot(P_off - ray_P, offset_Ng);
+  float dist_cur = dot(ray_P - v0, offset_Ng);
+  if (dist_cur > 0.75 * step) {
+    /* Already safely offset on the ray_D side by surface_ray_offset / terminator offset. */
+    return true;
+  }
+  if (dist_cur < -0.25 * step) {
+    /* Origin lies on the opposite side of the self triangle (e.g. bump-mapped horizon); keep
+     * exact self_prim filtering via NoOpaque to avoid crossing the self triangle. */
+    return false;
+  }
+  trace_P = P_off;
+  return true;
+}
+
 vec3 surface_ray_offset(int object, int prim, vec3 ray_P, vec3 ray_D, vec3 Ng)
 {
   KernelObject kobj = ObjectBuf(params.arrays.objects).v[object];

@@ -77,15 +77,41 @@ void main()
   if (SPEC_USE_HWRT != 0u) {
     if (bvh_ray_valid(ray_P, ray_D, ray_tmin) && ray_tmin < ray_tmax) {
       U32Buf prim_off_buf = U32Buf(params.arrays.object_prim_offset);
+      bool use_opaque_fast = false;
+      vec3 trace_P = ray_P;
+      float trace_tmax = ray_tmax;
+      float trace_t_offset = 0.0;
+
+      if (last_object == OBJECT_NONE || (last_type & PRIMITIVE_LAMP) != 0) {
+        use_opaque_fast = true;
+      }
+      else if (ray_tmin == 0.0 && last_prim != PRIM_NONE && (last_type & PRIMITIVE_TRIANGLE) != 0 &&
+               hwrt_self_offset_origin(last_object, last_prim, ray_P, ray_D, 0.03, trace_P))
+      {
+        trace_t_offset = dot(trace_P - ray_P, ray_D);
+        if (trace_tmax < FLT_MAX * 0.5) {
+          trace_tmax = max(trace_tmax - trace_t_offset, 0.0);
+        }
+        use_opaque_fast = (trace_tmax > ray_tmin);
+      }
+
       rayQueryEXT rq;
-      if (last_object == OBJECT_NONE) {
-        /* Primary camera & post-volume scatter rays: opaque fast path (zero candidate suspends) */
-        rayQueryInitializeEXT(
-            rq, vk_tlas, gl_RayFlagsOpaqueEXT, visibility & 0xFFu, ray_P, ray_tmin, ray_D, ray_tmax);
+      if (use_opaque_fast) {
+        /* Primary camera, post-volume/lamp, & offset bounce rays: opaque fast path
+         * (zero candidate suspends) */
+        rayQueryInitializeEXT(rq,
+                              vk_tlas,
+                              gl_RayFlagsOpaqueEXT,
+                              visibility & 0xFFu,
+                              trace_P,
+                              ray_tmin,
+                              ray_D,
+                              trace_tmax);
         while (rayQueryProceedEXT(rq)) {
         }
       }
       else {
+        trace_t_offset = 0.0;
         int self_local_prim = (last_prim != PRIM_NONE) ?
                                   (last_prim - int(prim_off_buf.v[last_object])) :
                                   PRIM_NONE;
@@ -115,7 +141,7 @@ void main()
         int hit_prim = int(prim_off_buf.v[hit_obj]) +
                        rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
         vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
-        isect.t = rayQueryGetIntersectionTEXT(rq, true);
+        isect.t = rayQueryGetIntersectionTEXT(rq, true) + trace_t_offset;
         isect.u = bary.x;
         isect.v = bary.y;
         isect.object = hit_obj;

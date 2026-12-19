@@ -62,17 +62,45 @@ bool hwrt_intersect_shadow_opaque(vec3 ray_P,
   if (!bvh_ray_valid(ray_P, ray_D, ray_tmin) || ray_tmin >= ray_tmax) {
     return false;
   }
+
+  /* Analytical lamps (area, point, spot, sun, sky) carry PRIMITIVE_LAMP and are not in vk_tlas;
+   * only mesh emitters require exact (light_obj, light_prim) candidate filtering. */
+  bool is_mesh_light = (light_obj != OBJECT_NONE) &&
+                       ((ObjectBuf(params.arrays.objects).v[light_obj].primitive_type &
+                         PRIMITIVE_LAMP) == 0);
+
+  bool use_opaque_fast = false;
+  vec3 trace_P = ray_P;
+  float trace_tmax = ray_tmax;
+
+  if (!is_mesh_light) {
+    if (self_obj == OBJECT_NONE) {
+      use_opaque_fast = true;
+    }
+    else if (self_prim != PRIM_NONE && ray_tmin == 0.0 &&
+             hwrt_self_offset_origin(self_obj, self_prim, ray_P, ray_D, 0.02, trace_P))
+    {
+      if (trace_tmax < FLT_MAX * 0.5) {
+        trace_tmax -= dot(trace_P - ray_P, ray_D);
+        if (trace_tmax <= ray_tmin) {
+          return false;
+        }
+      }
+      use_opaque_fast = true;
+    }
+  }
+
   rayQueryEXT rq;
-  if (self_obj == OBJECT_NONE && light_obj == OBJECT_NONE) {
+  if (use_opaque_fast) {
     /* Opaque visibility-only fast path (zero candidate suspends) */
     rayQueryInitializeEXT(rq,
                           vk_tlas,
                           gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
                           visibility & 0xFFu,
-                          ray_P,
+                          trace_P,
                           ray_tmin,
                           ray_D,
-                          ray_tmax);
+                          trace_tmax);
     while (rayQueryProceedEXT(rq)) {
     }
   }
@@ -81,7 +109,7 @@ bool hwrt_intersect_shadow_opaque(vec3 ray_P,
     int self_local_prim = (self_obj != OBJECT_NONE && self_prim != PRIM_NONE) ?
                               (self_prim - int(prim_off_buf.v[self_obj])) :
                               PRIM_NONE;
-    int light_local_prim = (light_obj != OBJECT_NONE && light_prim != PRIM_NONE) ?
+    int light_local_prim = (is_mesh_light && light_prim != PRIM_NONE) ?
                                (light_prim - int(prim_off_buf.v[light_obj])) :
                                PRIM_NONE;
     rayQueryInitializeEXT(rq,
@@ -97,7 +125,7 @@ bool hwrt_intersect_shadow_opaque(vec3 ray_P,
         int cand_obj = rayQueryGetIntersectionInstanceIdEXT(rq, false);
         int cand_local = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
         if ((cand_obj == self_obj && cand_local == self_local_prim) ||
-            (cand_obj == light_obj && cand_local == light_local_prim))
+            (is_mesh_light && cand_obj == light_obj && cand_local == light_local_prim))
         {
           continue;
         }
