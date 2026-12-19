@@ -19,6 +19,7 @@ class OIDNDenoiser : public Denoiser {
   class State;
 
   OIDNDenoiser(Device *denoiser_device, const DenoiseParams &params);
+  ~OIDNDenoiser() override;
 
   bool denoise_buffer(const BufferParams &buffer_params,
                       const BufferParams &denoised_buffer_params,
@@ -34,6 +35,14 @@ class OIDNDenoiser : public Denoiser {
   bool denoise_run(class OIDNDenoiseContext &context, const PassType pass_type);
   bool commit_and_execute_filter(OIDNFilter filter);
   void set_common_filter_params(OIDNFilter filter);
+  bool ensure_gpu_buffers(int64_t width, int64_t height);
+  void release_gpu_buffers();
+
+  bool use_gpu_oidn_ = false;
+  OIDNBuffer gpu_color_buf_ = nullptr;
+  OIDNBuffer gpu_albedo_buf_ = nullptr;
+  OIDNBuffer gpu_normal_buf_ = nullptr;
+  size_t gpu_buf_bytes_ = 0;
 #endif
 
  protected:

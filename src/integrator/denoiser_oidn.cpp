@@ -14,6 +14,9 @@
 #include "util/log.h"
 #include "util/openimagedenoise.h"
 #include "util/path.h"
+#ifdef WITH_OPENIMAGEDENOISE
+#  include "util/tbb.h"
+#endif
 
 CCL_NAMESPACE_BEGIN
 
@@ -36,6 +39,55 @@ OIDNDenoiser::OIDNDenoiser(Device *denoiser_device, const DenoiseParams &params)
   }
 #endif
 }
+
+OIDNDenoiser::~OIDNDenoiser()
+{
+#ifdef WITH_OPENIMAGEDENOISE
+  release_gpu_buffers();
+#endif
+}
+
+#ifdef WITH_OPENIMAGEDENOISE
+void OIDNDenoiser::release_gpu_buffers()
+{
+  if (gpu_color_buf_) {
+    oidnReleaseBuffer(gpu_color_buf_);
+    gpu_color_buf_ = nullptr;
+  }
+  if (gpu_albedo_buf_) {
+    oidnReleaseBuffer(gpu_albedo_buf_);
+    gpu_albedo_buf_ = nullptr;
+  }
+  if (gpu_normal_buf_) {
+    oidnReleaseBuffer(gpu_normal_buf_);
+    gpu_normal_buf_ = nullptr;
+  }
+  gpu_buf_bytes_ = 0;
+}
+
+bool OIDNDenoiser::ensure_gpu_buffers(const int64_t width, const int64_t height)
+{
+  const size_t needed = static_cast<size_t>(width) * static_cast<size_t>(height) * 3 *
+                        sizeof(float);
+  if (needed == 0) {
+    return false;
+  }
+  if (gpu_buf_bytes_ == needed && gpu_color_buf_ && gpu_albedo_buf_ && gpu_normal_buf_) {
+    return true;
+  }
+  release_gpu_buffers();
+  gpu_color_buf_ = oidnNewBuffer(base_.oidn_device_, needed);
+  gpu_albedo_buf_ = oidnNewBuffer(base_.oidn_device_, needed);
+  gpu_normal_buf_ = oidnNewBuffer(base_.oidn_device_, needed);
+  if (!gpu_color_buf_ || !gpu_albedo_buf_ || !gpu_normal_buf_) {
+    release_gpu_buffers();
+    set_error("OIDN: Failed to allocate GPU device buffers");
+    return false;
+  }
+  gpu_buf_bytes_ = needed;
+  return true;
+}
+#endif
 
 #ifdef WITH_OPENIMAGEDENOISE
 static bool oidn_progress_monitor_function(void *user_ptr, double /*n*/)
@@ -137,8 +189,147 @@ class OIDNDenoiseContext {
   /* Make the guiding passes available by a sequential denoising of various passes. */
   void read_guiding_passes()
   {
+    if (denoiser_->use_gpu_oidn_) {
+      const int64_t width = buffer_params_.width;
+      const int64_t height = buffer_params_.height;
+      const size_t bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3 *
+                           sizeof(float);
+      if (denoiser_->ensure_gpu_buffers(width, height)) {
+        if (oidn_albedo_pass_) {
+          read_pass_pixels_into_buffer(oidn_albedo_pass_);
+          oidnWriteBuffer(
+              denoiser_->gpu_albedo_buf_, 0, bytes, oidn_albedo_pass_.scaled_buffer.data());
+        }
+        if (oidn_normal_pass_) {
+          read_pass_pixels_into_buffer(oidn_normal_pass_);
+          oidnWriteBuffer(
+              denoiser_->gpu_normal_buf_, 0, bytes, oidn_normal_pass_.scaled_buffer.data());
+        }
+      }
+      return;
+    }
     read_guiding_pass(oidn_albedo_pass_);
     read_guiding_pass(oidn_normal_pass_);
+  }
+
+  bool denoise_pass_gpu(OIDNPass &oidn_color_pass, OIDNPass &oidn_output_pass)
+  {
+    const int64_t width = buffer_params_.width;
+    const int64_t height = buffer_params_.height;
+    const size_t bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3 *
+                         sizeof(float);
+
+    if (!denoiser_->ensure_gpu_buffers(width, height)) {
+      return false;
+    }
+
+    if (oidn_albedo_pass_ && !oidn_albedo_pass_.is_filtered &&
+        denoise_params_.prefilter == DENOISER_PREFILTER_ACCURATE)
+    {
+      OIDNFilter af = denoiser_->base_.albedo_filter_;
+      if (!af) {
+        denoiser_->set_error("OpenImageDenoise albedo filter is not initialized");
+        return false;
+      }
+      oidnSetFilterImage(
+          af, "albedo", denoiser_->gpu_albedo_buf_, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+      oidnSetFilterImage(
+          af, "output", denoiser_->gpu_albedo_buf_, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+      if (!denoiser_->commit_and_execute_filter(af)) {
+        return false;
+      }
+      oidn_albedo_pass_.is_filtered = true;
+    }
+    if (oidn_normal_pass_ && !oidn_normal_pass_.is_filtered &&
+        denoise_params_.prefilter == DENOISER_PREFILTER_ACCURATE)
+    {
+      OIDNFilter nf = denoiser_->base_.normal_filter_;
+      if (!nf) {
+        denoiser_->set_error("OpenImageDenoise normal filter is not initialized");
+        return false;
+      }
+      oidnSetFilterImage(
+          nf, "normal", denoiser_->gpu_normal_buf_, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+      oidnSetFilterImage(
+          nf, "output", denoiser_->gpu_normal_buf_, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+      if (!denoiser_->commit_and_execute_filter(nf)) {
+        return false;
+      }
+      oidn_normal_pass_.is_filtered = true;
+    }
+
+    read_pass_pixels_into_buffer(oidn_color_pass);
+    oidnWriteBuffer(denoiser_->gpu_color_buf_, 0, bytes, oidn_color_pass.scaled_buffer.data());
+
+    OIDNFilter f = denoiser_->base_.oidn_filter_;
+    oidnSetFilterImage(
+        f, "color", denoiser_->gpu_color_buf_, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+    if (oidn_albedo_pass_) {
+      if (!oidn_color_pass.use_denoising_albedo && !albedo_replaced_with_fake_) {
+        const int64_t n = width * height * 3;
+        oidn_albedo_pass_.scaled_buffer.resize(n);
+        for (int64_t i = 0; i < n; ++i) {
+          oidn_albedo_pass_.scaled_buffer[i] = 0.5f;
+        }
+        oidnWriteBuffer(
+            denoiser_->gpu_albedo_buf_, 0, bytes, oidn_albedo_pass_.scaled_buffer.data());
+        albedo_replaced_with_fake_ = true;
+      }
+      oidnSetFilterImage(
+          f, "albedo", denoiser_->gpu_albedo_buf_, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+    }
+    if (oidn_normal_pass_) {
+      oidnSetFilterImage(
+          f, "normal", denoiser_->gpu_normal_buf_, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+    }
+    oidnSetFilterImage(
+        f, "output", denoiser_->gpu_color_buf_, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+
+    const bool clean_aux = denoise_params_.prefilter != DENOISER_PREFILTER_FAST;
+    oidnSetFilterInt(f, "cleanAux", clean_aux);
+
+    if (!denoiser_->commit_and_execute_filter(f)) {
+      return false;
+    }
+
+    oidnReadBuffer(denoiser_->gpu_color_buf_, 0, bytes, oidn_color_pass.scaled_buffer.data());
+
+    const int64_t bx = buffer_params_.full_x;
+    const int64_t by = buffer_params_.full_y;
+    const int64_t offset = buffer_params_.offset;
+    const int64_t stride = buffer_params_.stride;
+    const int64_t pass_stride = buffer_params_.pass_stride;
+    const int64_t row_stride = stride * pass_stride;
+    const int64_t buffer_offset = (offset + bx + by * stride) * pass_stride;
+    float *buffer_data = render_buffers_->buffer.data();
+    const float *src_data = oidn_color_pass.scaled_buffer.data();
+    const bool has_pass_sample_count = (pass_sample_count_ != PASS_UNUSED);
+
+    parallel_for(int64_t(0), height, [&](int64_t y) {
+      float *buffer_row = buffer_data + buffer_offset + y * row_stride;
+      const float *src_row = src_data + y * width * 3;
+      for (int64_t x = 0; x < width; ++x) {
+        float *buffer_pixel = buffer_row + x * pass_stride;
+        float *denoised_pixel = buffer_pixel + oidn_output_pass.offset;
+        const float pixel_scale = has_pass_sample_count ?
+                                      __float_as_uint(buffer_pixel[pass_sample_count_]) :
+                                      float(num_samples_);
+        denoised_pixel[0] = src_row[x * 3 + 0] * pixel_scale;
+        denoised_pixel[1] = src_row[x * 3 + 1] * pixel_scale;
+        denoised_pixel[2] = src_row[x * 3 + 2] * pixel_scale;
+        if (oidn_output_pass.num_components == 4) {
+          if (!oidn_color_pass.use_compositing) {
+            const float *noisy_pixel = buffer_pixel + oidn_color_pass.offset;
+            denoised_pixel[3] = noisy_pixel[3];
+          }
+          else {
+            denoised_pixel[3] = 0.0f;
+          }
+        }
+      }
+    });
+
+    return true;
   }
 
   bool denoise_pass(const PassType pass_type)
@@ -161,12 +352,16 @@ class OIDNDenoiseContext {
       return false;
     }
 
-    OIDNPass oidn_color_access_pass = read_input_pass(oidn_color_pass, oidn_output_pass);
-
     if (!denoiser_->base_.oidn_filter_) {
       denoiser_->set_error("OpenImageDenoise filter is not initialized");
       return false;
     }
+
+    if (denoiser_->use_gpu_oidn_) {
+      return denoise_pass_gpu(oidn_color_pass, oidn_output_pass);
+    }
+
+    OIDNPass oidn_color_access_pass = read_input_pass(oidn_color_pass, oidn_output_pass);
 
     if (!filter_guiding_pass_if_needed(oidn_albedo_pass_)) {
       return false;
@@ -579,13 +774,45 @@ bool OIDNDenoiser::denoise_create_if_needed(const OIDNDenoiseContext &context)
 {
   /* Create device on first call if it doesn't exist yet. */
   if (!base_.oidn_device_) {
-    base_.oidn_device_ = oidnNewDevice(OIDN_DEVICE_TYPE_CPU);
-    if (!base_.oidn_device_) {
-      set_error("Failed to create OIDN CPU device");
-      return false;
+    if (params_.use_gpu && denoiser_device_ && denoiser_device_->info.type == DEVICE_VULKAN &&
+        denoiser_device_->info.has_vulkan_uuid)
+    {
+      OIDNDevice gpu_dev = oidnNewDeviceByUUID(denoiser_device_->info.vulkan_uuid);
+      if (gpu_dev) {
+        oidnCommitDevice(gpu_dev);
+        const char *err_msg = nullptr;
+        if (oidnGetDeviceError(gpu_dev, &err_msg) == OIDN_ERROR_NONE) {
+          const int dev_type = oidnGetDeviceInt(gpu_dev, "type");
+          if (dev_type != OIDN_DEVICE_TYPE_CPU) {
+            base_.oidn_device_ = gpu_dev;
+            use_gpu_oidn_ = true;
+            LOG_INFO << "OIDN: Using GPU device matched by Vulkan UUID (OIDNDeviceType="
+                     << dev_type << ", device=\"" << denoiser_device_->info.description
+                     << "\").";
+          }
+          else {
+            oidnReleaseDevice(gpu_dev);
+          }
+        }
+        else {
+          LOG_WARNING << "OIDN: oidnNewDeviceByUUID commit failed ("
+                      << (err_msg ? err_msg : "unknown") << "), falling back to CPU.";
+          oidnReleaseDevice(gpu_dev);
+        }
+      }
+      else {
+        LOG_WARNING << "OIDN: oidnNewDeviceByUUID returned null, falling back to CPU.";
+      }
     }
-    oidnSetDeviceBool(base_.oidn_device_, "setAffinity", false);
-    oidnCommitDevice(base_.oidn_device_);
+    if (!base_.oidn_device_) {
+      base_.oidn_device_ = oidnNewDevice(OIDN_DEVICE_TYPE_CPU);
+      if (!base_.oidn_device_) {
+        set_error("Failed to create OIDN CPU device");
+        return false;
+      }
+      oidnSetDeviceBool(base_.oidn_device_, "setAffinity", false);
+      oidnCommitDevice(base_.oidn_device_);
+    }
     base_.load_custom_weights();
   }
 
@@ -693,11 +920,11 @@ bool OIDNDenoiser::denoise_buffer(const BufferParams &buffer_params,
       this, params_, buffer_params, render_buffers, num_samples, allow_inplace_modification);
 
   if (context.need_denoising()) {
-    context.read_guiding_passes();
-
     if (!denoise_create_if_needed(context)) {
       return false;
     }
+
+    context.read_guiding_passes();
 
     if (!base_.denoise_configure_if_needed(context.buffer_params_.width,
                                            context.buffer_params_.height))

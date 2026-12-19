@@ -11,6 +11,7 @@
 #include "util/string.h"
 
 #include <cstdlib>
+#include <cstring>
 
 #ifdef WITH_VULKAN
 #  include "device/vulkan/device_impl.h"
@@ -95,8 +96,13 @@ void device_vulkan_info(vector<DeviceInfo> &devices)
   set<string> unique_ids;
   for (uint32_t i = 0; i < device_count; i++) {
     VkPhysicalDevice phys = phys_devices[i];
-    VkPhysicalDeviceProperties props{};
-    vkGetPhysicalDeviceProperties(phys, &props);
+    VkPhysicalDeviceIDProperties id_props{};
+    id_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = &id_props;
+    vkGetPhysicalDeviceProperties2(phys, &props2);
+    const VkPhysicalDeviceProperties &props = props2.properties;
 
     const VulkanPhysicalDeviceSupport support = vulkan_check_physical_device(phys);
     if (!support.supported) {
@@ -136,6 +142,8 @@ void device_vulkan_info(vector<DeviceInfo> &devices)
     info.has_gpu_queue = true;
     info.use_hardware_raytracing = use_hwrt;
     info.denoisers = DENOISER_NONE;
+    memcpy(info.vulkan_uuid, id_props.deviceUUID, sizeof(info.vulkan_uuid));
+    info.has_vulkan_uuid = true;
 
     devices.push_back(info);
 

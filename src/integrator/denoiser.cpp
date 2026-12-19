@@ -150,6 +150,15 @@ DenoiseParams get_effective_denoise_params(Device *denoiser_device,
       /* Denoising parameters are correct and there is no need to fall back to CPU OIDN. */
       return effective_denoise_params;
     }
+#ifdef WITH_OPENIMAGEDENOISE
+    if (single_denoiser_device->info.type == DEVICE_VULKAN &&
+        single_denoiser_device->info.has_vulkan_uuid && effective_denoise_params.use_gpu)
+    {
+      effective_denoise_params.type = DENOISER_OPENIMAGEDENOISE;
+      effective_denoise_params.upscale_factor = 1.0f;
+      return effective_denoise_params;
+    }
+#endif
   }
 
   /* Always fallback to OIDN on CPU. */
@@ -197,6 +206,15 @@ unique_ptr<Denoiser> Denoiser::create(Device *denoiser_device,
   }
 
   /* Used preference CPU when possible, and fallback on CPU fallback device otherwise. */
+#ifdef WITH_OPENIMAGEDENOISE
+  /* Use Vulkan device directly when UUID-matched GPU OIDN is requested. */
+  if (single_denoiser_device->info.type == DEVICE_VULKAN &&
+      single_denoiser_device->info.has_vulkan_uuid && effective_denoise_params.use_gpu)
+  {
+    return make_unique<OIDNDenoiser>(single_denoiser_device, effective_denoise_params);
+  }
+#endif
+
   return make_unique<OIDNDenoiser>(is_cpu_denoiser_device ? single_denoiser_device :
                                                             cpu_fallback_device,
                                    effective_denoiser_params);

@@ -111,6 +111,8 @@ class DeviceInfo {
       KERNEL_OPTIMIZATION_LEVEL_FULL;         /* Optimization level applied to path tracing
                                                * kernels (Metal only). */
   DenoiserTypeMask denoisers = DENOISER_NONE; /* Supported denoiser types. */
+  uint8_t vulkan_uuid[16] = {};
+  bool has_vulkan_uuid = false;
   int cpu_threads = 0;
   vector<DeviceInfo> multi_devices;
   string error_msg;
