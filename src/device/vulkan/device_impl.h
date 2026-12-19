@@ -31,6 +31,7 @@ struct VulkanMem {
   int32_t slab_index = -1;
   VkDeviceAddress address = 0;
   void *mapped = nullptr;
+  bool is_host_cached = false;
   size_t size = 0;
   size_t alloc_size = 0;
 };
@@ -190,7 +191,8 @@ class VulkanDevice : public Device {
   bool create_buffer_with_usage(size_t size,
                                 VkBufferUsageFlags usage,
                                 VulkanMem &out_mem,
-                                bool require_host_visible = false);
+                                bool require_host_visible = false,
+                                bool prefer_host_cached = false);
   void destroy_buffer(VulkanMem &mem);
   bool alloc_memory_suballoc(const VkMemoryRequirements &mem_reqs,
                              uint32_t mem_type,

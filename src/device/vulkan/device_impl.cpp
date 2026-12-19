@@ -730,7 +730,8 @@ bool VulkanDevice::create_buffer(const size_t size,
 bool VulkanDevice::create_buffer_with_usage(const size_t size,
                                             const VkBufferUsageFlags usage,
                                             VulkanMem &out_mem,
-                                            const bool require_host_visible)
+                                            const bool require_host_visible,
+                                            const bool prefer_host_cached)
 {
   /* Round allocation up to 16-byte multiple (ensures vkCmdFillBuffer 4-byte alignment
    * and safe scalar loads near buffer boundaries). */
@@ -772,7 +773,14 @@ bool VulkanDevice::create_buffer_with_usage(const size_t size,
     }
   };
 
-  if (require_host_visible) {
+  if (prefer_host_cached) {
+    /* For GPU->CPU readback staging, prefer HOST_CACHED system RAM over uncached
+     * DEVICE_LOCAL Write-Combined ReBAR VRAM so CPU memcpy runs at full DRAM speed. */
+    push_candidate(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                   VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    push_candidate(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  }
+  else if (require_host_visible) {
     if (has_large_host_visible_device_local_) {
       push_candidate(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
@@ -801,6 +809,7 @@ bool VulkanDevice::create_buffer_with_usage(const size_t size,
   VkDeviceSize mem_offset = 0;
   void *mapped = nullptr;
   int32_t slab_index = -1;
+  bool is_host_cached = false;
   bool allocated = false;
 
   for (uint32_t c = 0; c < num_candidates; c++) {
@@ -817,6 +826,7 @@ bool VulkanDevice::create_buffer_with_usage(const size_t size,
                               mapped,
                               slab_index))
     {
+      is_host_cached = (props & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
       allocated = true;
       break;
     }
@@ -855,6 +865,7 @@ bool VulkanDevice::create_buffer_with_usage(const size_t size,
   out_mem.slab_index = slab_index;
   out_mem.address = address;
   out_mem.mapped = mapped;
+  out_mem.is_host_cached = is_host_cached;
   out_mem.size = size;
   out_mem.alloc_size = alloc_size;
   return true;
@@ -876,6 +887,7 @@ void VulkanDevice::destroy_buffer(VulkanMem &mem)
   mem.memory_size = 0;
   mem.slab_index = -1;
   mem.address = 0;
+  mem.is_host_cached = false;
   mem.size = 0;
   mem.alloc_size = 0;
 }
@@ -940,14 +952,22 @@ bool VulkanDevice::download_buffer_data(const VulkanMem &src,
   if (size == 0 || !dst) {
     return true;
   }
-  if (src.mapped) {
+  /* Direct zero-copy memcpy on HOST_CACHED memory (UMA / Apple Silicon), or for tiny uncached
+   * WC readbacks (e.g. 76-byte wavefront queue counters) where a staging DMA submit costs more
+   * than reading a few PCIe cachelines directly. Larger uncached ReBAR WC readbacks stage via
+   * GPU DMA into HOST_CACHED system RAM to avoid ~23 MB/s uncached PCIe BAR reads. */
+  constexpr size_t kUncachedReadbackStagingThreshold = 4096;
+  if (src.mapped && (src.is_host_cached || size < kUncachedReadbackStagingThreshold)) {
     memcpy(dst, static_cast<const uint8_t *>(src.mapped) + offset, size);
     return true;
   }
 
   VulkanMem staging{};
-  if (!create_buffer_with_usage(
-          size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, staging, /*require_host_visible=*/true))
+  if (!create_buffer_with_usage(size,
+                                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                staging,
+                                /*require_host_visible=*/true,
+                                /*prefer_host_cached=*/true))
   {
     return false;
   }
@@ -959,6 +979,21 @@ bool VulkanDevice::download_buffer_data(const VulkanMem &src,
         region.dstOffset = 0;
         region.size = size;
         vkCmdCopyBuffer(cmd, src.buffer, staging.buffer, 1, &region);
+
+        VkMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT,
+                             0,
+                             1,
+                             &barrier,
+                             0,
+                             nullptr,
+                             0,
+                             nullptr);
       },
       "download_buffer_data");
 
@@ -1212,7 +1247,8 @@ void VulkanDevice::mem_or_from_device(device_memory &mem)
   }
 
   uint8_t *dst = static_cast<uint8_t *>(mem.host_pointer);
-  if (vk_mem.mapped) {
+  constexpr size_t kUncachedReadbackStagingThreshold = 4096;
+  if (vk_mem.mapped && (vk_mem.is_host_cached || size < kUncachedReadbackStagingThreshold)) {
     const uint8_t *src = static_cast<const uint8_t *>(vk_mem.mapped);
     for (size_t i = 0; i < size; i++) {
       dst[i] |= src[i];
