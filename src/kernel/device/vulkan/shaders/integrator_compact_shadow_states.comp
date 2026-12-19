@@ -1,0 +1,28 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "state.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+  uint64_t active_terminated_ptr = arg_ptr(0);
+  int active_offset = arg_int(1);
+  int terminated_offset = arg_int(2);
+  int work_size = arg_int(3);
+
+  int global_index = int(gl_GlobalInvocationID.x);
+  if (global_index >= work_size) {
+    return;
+  }
+
+  I32Buf states = I32Buf(active_terminated_ptr);
+  int from_state = states.v[active_offset + global_index];
+  int to_state = states.v[terminated_offset + global_index];
+
+  integrator_shadow_state_move(to_state, from_state);
+}

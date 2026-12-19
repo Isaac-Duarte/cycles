@@ -1,0 +1,119 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "light.glsl"
+#include "state.glsl"
+#include "svm.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+  uint64_t path_index_ptr = arg_ptr(0);
+  uint64_t render_buffer = arg_ptr(1);
+  int work_size = arg_int(2);
+
+  int global_index = int(gl_GlobalInvocationID.x);
+  if (global_index >= work_size) {
+    return;
+  }
+
+  int state = (path_index_ptr != 0ul) ? I32Buf(path_index_ptr).v[global_index] : global_index;
+
+  int lamp = state_get_isect_prim(state);
+  float isect_t = state_get_isect_t(state);
+  vec3 ray_P = state_get_ray_P(state);
+  vec3 ray_D = state_get_ray_D(state);
+
+  /* Advance ray past this light */
+  state_set_ray_tmin(state, intersection_t_offset(isect_t));
+
+  if (lamp >= 0 && lamp < params.data.integrator.num_lights && params.arrays.lights != 0ul) {
+    KernelLight kl = LightBuf(params.arrays.lights).v[lamp];
+
+    float eval_fac = 0.0;
+    float light_pdf = 0.0;
+
+    if (kl.type == LIGHT_AREA) {
+      vec3 dir = vec3(kl.u[8], kl.u[9], kl.u[10]);
+      float invarea = kl.u[11];
+      float cos_l = dot(-ray_D, dir);
+      if (cos_l > 0.0) {
+        eval_fac = 0.25 * invarea;
+        light_pdf = (isect_t * isect_t * abs(invarea)) / cos_l;
+      }
+    }
+    else if (kl.type == LIGHT_POINT || kl.type == LIGHT_SPOT) {
+      float radius = kl.u[3];
+      float dist = length(kl.co - ray_P);
+      eval_fac = kl.u[4];
+      if (radius > 0.0 && dist > radius) {
+        float sin_t2 = min((radius * radius) / (dist * dist), 1.0);
+        float cos_t = safe_sqrtf(1.0 - sin_t2);
+        float solid_angle = M_2PI_F * (1.0 - cos_t);
+        light_pdf = (solid_angle > 0.0) ? (1.0 / solid_angle) : 0.0;
+      }
+    }
+
+    if (eval_fac > 0.0) {
+      vec3 shader_eval = vec3(1.0);
+      if (!shader_constant_emission(kl.shader_id, shader_eval)) {
+        VkShaderData sd;
+        sd.P = ray_P + ray_D * isect_t;
+        sd.N = -ray_D;
+        sd.Ng = -ray_D;
+        sd.wi = -ray_D;
+        sd.u = 0.0;
+        sd.v = 0.0;
+        sd.ray_length = isect_t;
+        sd.object = kl.object_id;
+        sd.prim = lamp;
+        sd.shader = kl.shader_id;
+        sd.shader_flag = ShaderBuf(params.arrays.shaders).v[sd.shader & int(SHADER_MASK)].flags;
+        sd.object_flag = U32Buf(params.arrays.object_flag).v[kl.object_id];
+        sd.backfacing = false;
+        VkSvmResult svm_res;
+        svm_eval_surface(sd, PATH_RAY_VISIBILITY_NONE, PATH_RAY_EMISSION, svm_res);
+        shader_eval = svm_res.emission;
+      }
+
+      vec3 eval = shader_eval * kl.strength * eval_fac;
+      if (reduce_max_v3(eval) > 0.0) {
+        uint path_flag = state_get_flag(state);
+        float mis_w = 1.0;
+        if ((path_flag & PATH_RAY_MIS_SKIP) == 0u && light_pdf > 0.0) {
+          float sel_pdf = 1.0;
+          if (params.data.integrator.use_light_tree != 0 && params.arrays.light_to_tree != 0ul) {
+            uint emitter_id = U32Buf(params.arrays.light_to_tree).v[kl.object_id];
+            sel_pdf = light_tree_selection_pdf(kl.object_id, emitter_id);
+          }
+          else {
+            sel_pdf = params.data.integrator.distribution_pdf_lights;
+          }
+          mis_w = power_heuristic(state_get_mis_ray_pdf(state), light_pdf * sel_pdf);
+        }
+
+        uint pixel_index = state_get_render_pixel_index(state);
+        uint sample_idx = state_get_sample(state);
+        int bounce = int(state_get_bounce(state));
+        vec3 throughput = state_get_throughput(state);
+        vec3 contrib = film_clamp_light(throughput * eval * mis_w, bounce - 1);
+        film_write_combined(render_buffer, pixel_index, sample_idx, contrib);
+      }
+    }
+  }
+
+  uint tb = state_get_transparent_bounce(state) + 1u;
+  state_set_transparent_bounce(state, tb);
+  if (int(tb) >= params.data.integrator.transparent_max_bounce) {
+    integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_FORWARD);
+    return;
+  }
+
+  integrator_path_next(state,
+                       DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_FORWARD,
+                       DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+}

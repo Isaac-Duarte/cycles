@@ -1,0 +1,85 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "light.glsl"
+#include "state.glsl"
+#include "svm.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+  uint64_t path_index_ptr = arg_ptr(0);
+  /* uint64_t render_buffer = arg_ptr(1); */
+  int work_size = arg_int(2);
+
+  int global_index = int(gl_GlobalInvocationID.x);
+  if (global_index >= work_size) {
+    return;
+  }
+
+  int sh = (path_index_ptr != 0ul) ? I32Buf(path_index_ptr).v[global_index] : global_index;
+
+  vec3 ray_P = shadow_get_ray_P(sh);
+  vec3 ray_D = shadow_get_ray_D(sh);
+  float ray_tmax = shadow_get_ray_tmax(sh);
+  int light_obj = shadow_get_ray_self_light_object(sh);
+  int light_prim = shadow_get_ray_self_light_prim(sh);
+
+  if (light_obj == OBJECT_NONE || light_prim == PRIM_NONE) {
+    integrator_shadow_path_terminate(sh, DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE);
+    return;
+  }
+
+  int prim_type = ObjectBuf(params.arrays.objects).v[light_obj].primitive_type;
+  VkShaderData sd;
+  bool is_background = false;
+
+  if ((prim_type & PRIMITIVE_TRIANGLE) != 0) {
+    vec3 v0, v1, v2;
+    triangle_world_vertices(light_obj, light_prim, v0, v1, v2);
+    vec2 uv = ray_triangle_uv(ray_P, ray_D, v0, v1, v2);
+    shader_setup_from_triangle(light_obj, light_prim, uv.x, uv.y, ray_tmax, ray_D, sd);
+  }
+  else {
+    KernelLight kl = LightBuf(params.arrays.lights).v[light_prim];
+    if (kl.type == LIGHT_BACKGROUND) {
+      shader_setup_from_background(ray_D, sd);
+      is_background = true;
+    }
+    else {
+      vec3 hit_P = (ray_tmax >= FLT_MAX * 0.5) ? -ray_D : (ray_P + ray_D * ray_tmax);
+      sd.P = hit_P;
+      sd.N = -ray_D;
+      sd.Ng = -ray_D;
+      sd.wi = -ray_D;
+      sd.u = 0.0;
+      sd.v = 0.0;
+      sd.ray_length = ray_tmax;
+      sd.object = light_obj;
+      sd.prim = light_prim;
+      sd.shader = kl.shader_id;
+      sd.shader_flag = ShaderBuf(params.arrays.shaders).v[sd.shader & int(SHADER_MASK)].flags;
+      sd.object_flag = U32Buf(params.arrays.object_flag).v[light_obj];
+      sd.backfacing = false;
+    }
+  }
+
+  VkSvmResult svm_res;
+  svm_eval_surface(sd, PATH_RAY_VISIBILITY_NONE, PATH_RAY_EMISSION, svm_res);
+  vec3 eval = is_background ? svm_res.background : svm_res.emission;
+
+  if (reduce_max_v3(eval) <= 0.0) {
+    integrator_shadow_path_terminate(sh, DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE);
+    return;
+  }
+
+  vec3 throughput = shadow_get_throughput(sh) * eval;
+  shadow_set_throughput(sh, throughput);
+
+  integrator_shadow_path_next(
+      sh, DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW);
+}

@@ -1,0 +1,48 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "state.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared uint s_sg_offsets[65];
+shared uint s_block_base;
+
+void main()
+{
+  int num_states = arg_int(0);
+  uint64_t indices_ptr = arg_ptr(1);
+  uint64_t num_indices_ptr = arg_ptr(2);
+
+  uint state_index = gl_GlobalInvocationID.x;
+  bool is_active = (int(state_index) < num_states) &&
+                   (state_get_queued_kernel(int(state_index)) != 0u);
+
+  uint active_u = is_active ? 1u : 0u;
+  uint lane_offset = subgroupExclusiveAdd(active_u);
+  uint sg_total = subgroupAdd(active_u);
+
+  if (subgroupElect()) {
+    s_sg_offsets[gl_SubgroupID] = sg_total;
+  }
+  barrier();
+
+  if (gl_LocalInvocationID.x == 0u) {
+    uint total = 0u;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+      uint c = s_sg_offsets[i];
+      s_sg_offsets[i] = total;
+      total += c;
+    }
+    s_block_base = (total > 0u) ? uint(atomicAdd(I32Buf(num_indices_ptr).v[0], int(total))) : 0u;
+  }
+  barrier();
+
+  if (is_active) {
+    uint out_idx = s_block_base + s_sg_offsets[gl_SubgroupID] + lane_offset;
+    I32Buf(indices_ptr).v[out_idx] = int(state_index);
+  }
+}

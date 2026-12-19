@@ -1,0 +1,33 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "state.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+  uint64_t path_index_ptr = arg_ptr(0);
+  uint64_t render_buffer = arg_ptr(1);
+  int work_size = arg_int(2);
+
+  int global_index = int(gl_GlobalInvocationID.x);
+  if (global_index >= work_size) {
+    return;
+  }
+
+  int sh = (path_index_ptr != 0ul) ? I32Buf(path_index_ptr).v[global_index] : global_index;
+
+  uint pixel_index = shadow_get_render_pixel_index(sh);
+  uint sample_idx = shadow_get_sample(sh);
+  int bounce = int(shadow_get_bounce(sh));
+  vec3 throughput = shadow_get_throughput(sh);
+
+  vec3 contribution = film_clamp_light(throughput, bounce);
+  film_write_combined(render_buffer, pixel_index, sample_idx, contribution);
+
+  integrator_shadow_path_terminate(sh, DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
+}

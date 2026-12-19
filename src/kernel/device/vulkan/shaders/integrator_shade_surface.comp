@@ -4,6 +4,7 @@
 
 #version 460
 
+#include "light.glsl"
 #include "state.glsl"
 #include "svm.glsl"
 
@@ -22,7 +23,6 @@ float fresnel_dielectric(float cos_theta_i, float eta)
   return 0.5 * A * A * (1.0 + B * B);
 }
 
-/* GGX normal distribution sampling around N */
 vec3 sample_ggx_half_vector(vec3 N, float alpha, vec2 rand)
 {
   float phi = M_2PI_F * rand.x;
@@ -37,6 +37,171 @@ float ggx_g1(float cos_v, float alpha2)
 {
   float tan2 = max(1.0 - cos_v * cos_v, 0.0) / max(cos_v * cos_v, 1e-7);
   return 2.0 / (1.0 + sqrt(1.0 + alpha2 * tan2));
+}
+
+void eval_surface_bsdf_nee(VkShaderData sd,
+                           VkSvmResult svm_res,
+                           float total_w,
+                           vec3 wo,
+                           out vec3 bsdf_eval,
+                           out float bsdf_pdf)
+{
+  bsdf_eval = vec3(0.0);
+  bsdf_pdf = 0.0;
+  if (total_w <= 0.0 || dot(wo, sd.Ng) <= 0.0) {
+    return;
+  }
+
+  for (int i = 0; i < svm_res.num_closures; ++i) {
+    VkClosure sc = svm_res.closures[i];
+    float pick_prob = max(average_v3(sc.weight), 0.0) / total_w;
+    if (pick_prob <= 0.0) {
+      continue;
+    }
+
+    if (sc.type == VK_BSDF_DIFFUSE) {
+      float NdotL = dot(sc.N, wo);
+      if (NdotL > 0.0) {
+        float pdf_c = NdotL * M_1_PI_F;
+        bsdf_eval += sc.weight * pdf_c;
+        bsdf_pdf += pick_prob * pdf_c;
+      }
+    }
+    else if (sc.type == VK_BSDF_GLOSSY) {
+      float alpha = max(sqr(sc.roughness), 1e-4);
+      if (alpha > 1e-3) {
+        float NdotV = dot(sc.N, sd.wi);
+        float NdotL = dot(sc.N, wo);
+        if (NdotV > 0.0 && NdotL > 0.0) {
+          vec3 H = safe_normalize(sd.wi + wo);
+          float NdotH = max(dot(sc.N, H), 1e-6);
+          float VdotH = max(dot(sd.wi, H), 1e-6);
+          float a2 = alpha * alpha;
+          float denom = sqr(NdotH * NdotH * (a2 - 1.0) + 1.0);
+          float D = a2 / max(M_PI_F * denom, 1e-7);
+          float G = ggx_g1(NdotV, a2) * ggx_g1(NdotL, a2);
+          bsdf_eval += sc.weight * (D * G / max(4.0 * NdotV, 1e-6));
+          bsdf_pdf += pick_prob * ((D * NdotH) / max(4.0 * VdotH, 1e-6));
+        }
+      }
+    }
+  }
+}
+
+void integrate_direct_light(int state,
+                            VkShaderData sd,
+                            VkSvmResult svm_res,
+                            float total_w,
+                            vec3 throughput,
+                            uint rng_pixel,
+                            uint sample_idx,
+                            uint rng_offset,
+                            int bounce)
+{
+  if (params.data.integrator.use_direct_light == 0) {
+    return;
+  }
+
+  /* Check if any non-singular BSDF closure exists */
+  bool has_eval = false;
+  for (int i = 0; i < svm_res.num_closures; ++i) {
+    uint t = svm_res.closures[i].type;
+    if (t == VK_BSDF_DIFFUSE || (t == VK_BSDF_GLOSSY && sqr(svm_res.closures[i].roughness) > 1e-3))
+    {
+      has_eval = true;
+      break;
+    }
+  }
+  if (!has_eval) {
+    return;
+  }
+
+  vec3 rand_light = path_rng_3D(rng_pixel, sample_idx, rng_offset + uint(PRNG_LIGHT));
+  VkLightSample ls;
+  if (!light_sample_from_position(rand_light, sd.P, sd.N, bounce, ls)) {
+    return;
+  }
+
+  if (ls.prim != PRIM_NONE && ls.prim == sd.prim && ls.object == sd.object) {
+    if (dot(ls.D, sd.Ng) > 0.0) {
+      return;
+    }
+  }
+
+  vec3 bsdf_eval;
+  float bsdf_pdf;
+  eval_surface_bsdf_nee(sd, svm_res, total_w, ls.D, bsdf_eval, bsdf_pdf);
+  if (reduce_max_v3(bsdf_eval) <= 0.0) {
+    return;
+  }
+
+  /* Evaluate constant portion of light shader */
+  vec3 light_eval = vec3(1.0);
+  bool is_constant = shader_constant_emission(ls.shader, light_eval);
+  if (ls.type != LIGHT_TRIANGLE && ls.prim >= 0 && params.arrays.lights != 0ul) {
+    light_eval *= LightBuf(params.arrays.lights).v[ls.prim].strength;
+  }
+  if (is_constant && reduce_max_v3(light_eval) <= 0.0) {
+    return;
+  }
+
+  float mis_weight = (ls.type == LIGHT_POINT || ls.type == LIGHT_SPOT) &&
+                             (ls.prim >= 0 && LightBuf(params.arrays.lights).v[ls.prim].u[3] <= 0.0) ?
+                         1.0 :
+                         power_heuristic(ls.pdf, bsdf_pdf);
+
+  vec3 contrib = bsdf_eval * light_eval * (ls.eval_fac / ls.pdf * mis_weight);
+  if (reduce_max_v3(contrib) <= 0.0) {
+    return;
+  }
+
+  vec3 shadow_throughput = throughput * contrib;
+  if (reduce_max_v3(shadow_throughput) <= 0.0) {
+    return;
+  }
+
+  /* Spawn shadow path */
+  uint next_kernel = is_constant ? DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW :
+                                   DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE;
+  int sh = integrator_shadow_path_init(next_kernel);
+
+  vec3 ray_P = surface_ray_offset(sd.object, sd.prim, sd.P, ls.D, sd.Ng);
+  float ray_tmin = ((uint(ls.shader) & SHADER_CAST_SHADOW) == 0u) ? FLT_MAX : 0.0;
+  float ray_tmax = ls.t;
+  vec3 ray_D = ls.D;
+  if (ls.t < FLT_MAX) {
+    ray_D = safe_normalize_len(ls.P - ray_P, ray_tmax);
+  }
+
+  shadow_set_ray_P(sh, ray_P);
+  shadow_set_ray_D(sh, ray_D);
+  shadow_set_ray_tmin(sh, ray_tmin);
+  shadow_set_ray_tmax(sh, ray_tmax);
+  shadow_set_ray_dP(sh, 0.0);
+  shadow_set_ray_dD(sh, 0.0);
+  shadow_set_ray_time(sh, 0.5);
+  shadow_set_ray_self_light_object(sh, ls.object);
+  shadow_set_ray_self_light_prim(sh, ls.prim);
+
+  /* Store origin self primitive in shadow_isect[3], matching Cycles state_util.h */
+  I32Buf(params.state.shadow_isect_object[3]).v[sh] = sd.object;
+  I32Buf(params.state.shadow_isect_prim[3]).v[sh] = sd.prim;
+
+  shadow_set_render_pixel_index(sh, state_get_render_pixel_index(state));
+  shadow_set_sample(sh, sample_idx);
+  shadow_set_rng_pixel(sh, rng_pixel);
+  shadow_set_rng_offset(sh, rng_offset);
+  shadow_set_bounce(sh, uint(bounce));
+  shadow_set_transparent_bounce(sh, state_get_transparent_bounce(state));
+  shadow_set_visibility(sh, state_get_visibility(state));
+  shadow_set_flag(sh, state_get_flag(state));
+  shadow_set_throughput(sh, shadow_throughput);
+  shadow_set_packed_num_hits(sh, 0u);
+  shadow_set_lightgroup(sh, uint(ls.group + 1));
+
+  if (params.state.shadow_path_bsdf_eval_average != 0ul) {
+    F32Buf(params.state.shadow_path_bsdf_eval_average).v[sh] = average_v3(contrib);
+  }
 }
 
 void main()
@@ -81,11 +246,12 @@ void main()
     return;
   }
 
-  /* Direct emission accumulation (forward path tracing; MIS added in Commit 2 with NEE) */
+  /* Surface emission with MIS weight against NEE */
   if (!is_zero_v3(svm_res.emission) &&
       (params.data.integrator.filter_closures & FILTER_CLOSURE_EMISSION) == 0)
   {
-    vec3 contribution = film_clamp_light(throughput * svm_res.emission, bounce - 1);
+    float mis_w = light_mis_weight_forward_surface(sd, path_flag, state_get_mis_ray_pdf(state));
+    vec3 contribution = film_clamp_light(throughput * svm_res.emission * mis_w, bounce - 1);
     film_write_combined(render_buffer, pixel_index, sample_idx, contribution);
   }
 
@@ -107,11 +273,6 @@ void main()
     return;
   }
 
-  /* Pick a BSDF closure proportional to average weight */
-  uint rng_pixel = state_get_rng_pixel(state);
-  uint rng_offset = state_get_rng_offset(state);
-  vec3 rand_bsdf = path_rng_3D(rng_pixel, sample_idx, rng_offset + uint(PRNG_SURFACE_BSDF));
-
   float total_w = 0.0;
   for (int i = 0; i < svm_res.num_closures; ++i) {
     total_w += max(average_v3(svm_res.closures[i].weight), 0.0);
@@ -120,6 +281,16 @@ void main()
     integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE);
     return;
   }
+
+  uint rng_pixel = state_get_rng_pixel(state);
+  uint rng_offset = state_get_rng_offset(state);
+
+  /* Direct light (Next Event Estimation) */
+  integrate_direct_light(
+      state, sd, svm_res, total_w, throughput, rng_pixel, sample_idx, rng_offset, bounce);
+
+  /* Indirect light: pick & sample BSDF closure */
+  vec3 rand_bsdf = path_rng_3D(rng_pixel, sample_idx, rng_offset + uint(PRNG_SURFACE_BSDF));
 
   float r_pick = rand_bsdf.z * total_w;
   int picked = svm_res.num_closures - 1;
@@ -136,7 +307,6 @@ void main()
   VkClosure sc = svm_res.closures[picked];
   float pick_prob = max(average_v3(sc.weight), 1e-6) / total_w;
 
-  /* Sample BSDF */
   vec3 wo = vec3(0.0);
   vec3 bsdf_weight = vec3(0.0);
   float bsdf_pdf = 0.0;
@@ -157,6 +327,7 @@ void main()
       return;
     }
     bsdf_weight = sc.weight / pick_prob;
+    bsdf_pdf *= pick_prob;
     is_diffuse = true;
   }
   else if (sc.type == VK_BSDF_GLOSSY) {
@@ -184,7 +355,7 @@ void main()
       bsdf_weight = (sc.weight * weight_fac) / pick_prob;
       float denom = sqr(NdotH * NdotH * (a2 - 1.0) + 1.0);
       float D = a2 / max(M_PI_F * denom, 1e-7);
-      bsdf_pdf = (D * NdotH) / max(4.0 * VdotH, 1e-6);
+      bsdf_pdf = ((D * NdotH) / max(4.0 * VdotH, 1e-6)) * pick_prob;
       is_glossy = true;
     }
   }
@@ -203,23 +374,20 @@ void main()
       }
       bsdf_weight = sc.weight / pick_prob;
       bsdf_pdf = 1.0;
-      is_glossy = (alpha > 1e-3);
-      is_singular = (alpha <= 1e-3);
+      is_singular = true;
     }
     else {
       vec3 refr = refract(-sd.wi, H, 1.0 / eta);
       if (dot(refr, refr) < 1e-6) {
         wo = reflect(-sd.wi, H);
-        is_glossy = true;
       }
       else {
         wo = normalize(refr);
         is_transmit = true;
-        is_glossy = (alpha > 1e-3);
-        is_singular = (alpha <= 1e-3);
       }
       bsdf_weight = sc.weight / pick_prob;
       bsdf_pdf = 1.0;
+      is_singular = true;
     }
   }
 
@@ -303,7 +471,8 @@ void main()
       path_flag |= PATH_RAY_SINGULAR | PATH_RAY_MIS_SKIP;
     }
 
-    if ((path_flag & PATH_RAY_ANY_PASS) == 0u && (path_flag & PATH_RAY_TRANSPARENT_BACKGROUND) == 0u)
+    if ((path_flag & PATH_RAY_ANY_PASS) == 0u &&
+        (path_flag & PATH_RAY_TRANSPARENT_BACKGROUND) == 0u)
     {
       path_flag |= PATH_RAY_SURFACE_PASS;
     }

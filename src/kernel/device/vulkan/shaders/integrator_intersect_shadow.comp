@@ -1,0 +1,55 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "bvh2.glsl"
+#include "state.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+  uint64_t path_index_ptr = arg_ptr(0);
+  int work_size = arg_int(1);
+
+  int global_index = int(gl_GlobalInvocationID.x);
+  if (global_index >= work_size) {
+    return;
+  }
+
+  int sh = (path_index_ptr != 0ul) ? I32Buf(path_index_ptr).v[global_index] : global_index;
+
+  vec3 ray_P = shadow_get_ray_P(sh);
+  vec3 ray_D = shadow_get_ray_D(sh);
+  float ray_tmin = shadow_get_ray_tmin(sh);
+  float ray_tmax = shadow_get_ray_tmax(sh);
+
+  int self_obj = I32Buf(params.state.shadow_isect_object[3]).v[sh];
+  int self_prim = I32Buf(params.state.shadow_isect_prim[3]).v[sh];
+  int light_obj = shadow_get_ray_self_light_object(sh);
+  int light_prim = shadow_get_ray_self_light_prim(sh);
+
+  BvhIntersection isect;
+  bool opaque_hit = bvh2_intersect(ray_P,
+                                   ray_D,
+                                   ray_tmin,
+                                   ray_tmax,
+                                   PATH_RAY_VISIBILITY_SHADOW_OPAQUE,
+                                   self_obj,
+                                   self_prim,
+                                   light_obj,
+                                   light_prim,
+                                   true,
+                                   isect);
+
+  if (opaque_hit) {
+    integrator_shadow_path_terminate(sh, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW);
+    return;
+  }
+
+  shadow_set_packed_num_hits(sh, 0u);
+  integrator_shadow_path_next(
+      sh, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW, DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
+}

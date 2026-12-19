@@ -1,0 +1,61 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "state.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+  uint64_t render_buffer = arg_ptr(0);
+  int sx = arg_int(1);
+  int sy = arg_int(2);
+  int sw = arg_int(3);
+  int sh = arg_int(4);
+  float threshold = arg_float(5);
+  int reset = arg_int(6);
+  int offset = arg_int(7);
+  int stride = arg_int(8);
+  uint64_t num_active_ptr = arg_ptr(9);
+
+  int work_index = int(gl_GlobalInvocationID.x);
+  int y = (sw > 0) ? (work_index / sw) : sh;
+  int x = (sw > 0) ? (work_index - y * sw) : sw;
+
+  bool converged = true;
+  if (x < sw && y < sh && params.data.film.pass_adaptive_aux_buffer != PASS_UNUSED &&
+      params.data.film.pass_sample_count != PASS_UNUSED)
+  {
+    uint pixel_index = uint(offset + (sx + x) + (sy + y) * stride);
+    uint64_t pbase = film_pixel_base_addr(render_buffer, pixel_index);
+
+    F32Buf aux = F32Buf(pbase + uint64_t(params.data.film.pass_adaptive_aux_buffer) * 4ul);
+    if (reset == 0 && aux.v[3] != 0.0) {
+      converged = true;
+    }
+    else {
+      F32Buf comb = F32Buf(pbase + uint64_t(params.data.film.pass_combined) * 4ul);
+      uint sc = U32Buf(pbase + uint64_t(params.data.film.pass_sample_count) * 4ul).v[0];
+      float fsample = max(float(sc), 1.0);
+      float scale = params.data.film.exposure / fsample;
+
+      float err_diff = (abs(comb.v[0] - aux.v[0]) + abs(comb.v[1] - aux.v[1]) +
+                        abs(comb.v[2] - aux.v[2])) *
+                       scale;
+      float intensity = (comb.v[0] + comb.v[1] + comb.v[2]) * scale;
+      float err_norm = (intensity < 1.0) ? safe_sqrtf(intensity) : intensity;
+      float err = err_diff / (0.0001 + err_norm);
+
+      converged = (err < threshold);
+      aux.v[3] = converged ? 1.0 : 0.0;
+    }
+  }
+
+  uint sg_active = subgroupAdd(converged ? 0u : 1u);
+  if (subgroupElect() && sg_active > 0u) {
+    atomicAdd(U32Buf(num_active_ptr).v[0], sg_active);
+  }
+}

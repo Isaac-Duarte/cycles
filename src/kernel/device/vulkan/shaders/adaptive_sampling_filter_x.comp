@@ -1,0 +1,49 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "state.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+  uint64_t render_buffer = arg_ptr(0);
+  int sx = arg_int(1);
+  int sy = arg_int(2);
+  int sw = arg_int(3);
+  int sh = arg_int(4);
+  int offset = arg_int(5);
+  int stride = arg_int(6);
+
+  int y = int(gl_GlobalInvocationID.x);
+  if (y >= sh || params.data.film.pass_adaptive_aux_buffer == PASS_UNUSED) {
+    return;
+  }
+
+  int aux_w = params.data.film.pass_adaptive_aux_buffer + 3;
+  int row_y = sy + y;
+  bool prev = false;
+
+  for (int x = sx; x < sx + sw; ++x) {
+    uint idx = uint(offset + x + row_y * stride);
+    uint64_t pbase = film_pixel_base_addr(render_buffer, idx);
+    F32Buf aux_flag = F32Buf(pbase + uint64_t(aux_w) * 4ul);
+
+    if (aux_flag.v[0] == 0.0) {
+      if (x > sx && !prev) {
+        uint64_t pprev = film_pixel_base_addr(render_buffer, idx - 1u);
+        F32Buf(pprev + uint64_t(aux_w) * 4ul).v[0] = 0.0;
+      }
+      prev = true;
+    }
+    else {
+      if (prev) {
+        aux_flag.v[0] = 0.0;
+      }
+      prev = false;
+    }
+  }
+}

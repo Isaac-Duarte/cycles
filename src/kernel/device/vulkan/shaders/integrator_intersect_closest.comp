@@ -5,6 +5,7 @@
 #version 460
 
 #include "bvh2.glsl"
+#include "light.glsl"
 #include "state.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -55,17 +56,39 @@ void main()
   float ray_tmax = state_get_ray_tmax(state);
 
   uint visibility = path_ray_visibility(state);
+  uint path_visibility = state_get_visibility(state);
   int last_object = state_get_isect_object(state);
   int last_prim = state_get_isect_prim(state);
+  int last_type = state_get_isect_type(state);
 
   BvhIntersection isect;
-  bool hit = bvh2_intersect(
-      ray_P, ray_D, ray_tmin, ray_tmax, visibility, last_object, last_prim, OBJECT_NONE, PRIM_NONE, false, isect);
+  bool hit = bvh2_intersect(ray_P,
+                            ray_D,
+                            ray_tmin,
+                            ray_tmax,
+                            visibility,
+                            last_object,
+                            last_prim,
+                            OBJECT_NONE,
+                            PRIM_NONE,
+                            false,
+                            isect);
 
   if (!hit) {
     isect.prim = PRIM_NONE;
     isect.object = OBJECT_NONE;
     isect.type = PRIMITIVE_NONE;
+  }
+
+  /* Direct lamp intersection for MIS */
+  int bounce = int(state_get_bounce(state));
+  bool skip_lights = ((params.data.integrator.filter_closures & FILTER_CLOSURE_DIRECT_LIGHT) != 0) &&
+                     (bounce == 1);
+  if (params.data.integrator.use_light_mis != 0 && !skip_lights) {
+    if (lights_intersect(ray_P, ray_D, ray_tmin, path_visibility, last_prim, last_object, last_type, isect))
+    {
+      hit = true;
+    }
   }
 
   state_set_isect_t(state, isect.t);
@@ -76,6 +99,13 @@ void main()
   state_set_isect_type(state, isect.type);
 
   if (hit) {
+    if ((isect.type & PRIMITIVE_LAMP) != 0) {
+      integrator_path_next(state,
+                           DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST,
+                           DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_FORWARD);
+      return;
+    }
+
     int raw_shader = int(U32Buf(params.arrays.tri_shader).v[isect.prim]);
     int shader_id = raw_shader & int(SHADER_MASK);
     int shader_flags = ShaderBuf(params.arrays.shaders).v[shader_id].flags;
@@ -120,8 +150,7 @@ void main()
                                 uint(shader_id));
   }
   else {
-    int bounce = int(state_get_bounce(state));
-    if ((params.data.integrator.filter_closures & FILTER_CLOSURE_DIRECT_LIGHT) != 0 && bounce == 1) {
+    if (skip_lights) {
       integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
     }
     else {

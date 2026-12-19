@@ -1,0 +1,47 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "light.glsl"
+#include "svm.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+  uint64_t input_ptr = arg_ptr(0);
+  uint64_t output_ptr = arg_ptr(1);
+  /* uint64_t cache_miss_ptr = arg_ptr(2); */
+  int offset = arg_int(3);
+  int work_size = arg_int(4);
+
+  int i = int(gl_GlobalInvocationID.x);
+  if (i >= work_size) {
+    return;
+  }
+
+  int idx = offset + i;
+  KernelShaderEvalInput inp = ShaderEvalInputBuf(input_ptr).v[idx];
+  vec3 ray_D = equirectangular_to_direction(inp.u, inp.v);
+
+  vec3 color = vec3(0.0);
+  int bg_shader = params.data.background.surface_shader;
+  if (bg_shader != SHADER_NONE) {
+    if (!shader_constant_emission(bg_shader, color)) {
+      VkShaderData sd;
+      shader_setup_from_background(ray_D, sd);
+      VkSvmResult svm_res;
+      svm_eval_surface(
+          sd, PATH_RAY_VISIBILITY_NONE, PATH_RAY_EMISSION | PATH_RAY_IMPORTANCE_BAKE, svm_res);
+      color = svm_res.background;
+    }
+  }
+  color = ensure_finite_v3(color);
+
+  F32Buf out_buf = F32Buf(output_ptr);
+  out_buf.v[idx * 3 + 0] = color.x;
+  out_buf.v[idx * 3 + 1] = color.y;
+  out_buf.v[idx * 3 + 2] = color.z;
+}

@@ -14,20 +14,34 @@ set(VULKAN_SHADER_HEADERS
   ${VULKAN_SHADER_DIR}/state.glsl
   ${VULKAN_SHADER_DIR}/bvh2.glsl
   ${VULKAN_SHADER_DIR}/svm.glsl
+  ${VULKAN_SHADER_DIR}/light.glsl
 )
 
 set(VULKAN_COMPUTE_SHADERS
   integrator_reset
   integrator_init_from_camera
   integrator_intersect_closest
+  integrator_intersect_shadow
   integrator_shade_background
   integrator_shade_surface
+  integrator_shade_shadow
+  integrator_shade_light_nee
+  integrator_shade_light_forward
   integrator_queued_paths_array
+  integrator_queued_shadow_paths_array
+  integrator_active_paths_array
   integrator_sorted_paths_array
   integrator_terminated_paths_array
+  integrator_terminated_shadow_paths_array
   integrator_compact_paths_array
+  integrator_compact_shadow_paths_array
   integrator_compact_states
+  integrator_compact_shadow_states
   prefix_sum
+  adaptive_sampling_convergence_check
+  adaptive_sampling_filter_x
+  adaptive_sampling_filter_y
+  shader_eval_background
 )
 
 set(VULKAN_SPV_OUTPUTS "")
