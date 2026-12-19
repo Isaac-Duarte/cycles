@@ -1008,6 +1008,18 @@ if(WITH_CYCLES_DEVICE_METAL)
 endif()
 
 ###########################################################################
+# Vulkan
+###########################################################################
+
+if(WITH_CYCLES_DEVICE_VULKAN)
+  find_package(Vulkan)
+  set_and_warn_library_found("Vulkan" VULKAN_FOUND WITH_CYCLES_DEVICE_VULKAN)
+  if(VULKAN_FOUND)
+    message(STATUS "Found Vulkan: ${VULKAN_LIBRARIES} (${VULKAN_INCLUDE_DIRS})")
+  endif()
+endif()
+
+###########################################################################
 # Bundled shared libraries
 ###########################################################################
 

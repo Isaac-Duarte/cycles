@@ -276,6 +276,10 @@ if(WITH_CYCLES_DEVICE_METAL)
   add_definitions(-DWITH_METAL)
 endif()
 
+if(WITH_CYCLES_DEVICE_VULKAN)
+  add_definitions(-DWITH_VULKAN)
+endif()
+
 if(WITH_CYCLES_DEVICE_ONEAPI)
   add_definitions(-DWITH_ONEAPI)
   if(WITH_CYCLES_ONEAPI_SOFTWARE_TEXTURING)

@@ -1,0 +1,220 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#pragma once
+
+#ifdef WITH_VULKAN
+
+#  include <vulkan/vulkan.h>
+
+#  include <cstring>
+
+#  include "util/string.h"
+#  include "util/vector.h"
+
+CCL_NAMESPACE_BEGIN
+
+inline const char *vk_result_string(const VkResult result)
+{
+  switch (result) {
+    case VK_SUCCESS:
+      return "VK_SUCCESS";
+    case VK_NOT_READY:
+      return "VK_NOT_READY";
+    case VK_TIMEOUT:
+      return "VK_TIMEOUT";
+    case VK_EVENT_SET:
+      return "VK_EVENT_SET";
+    case VK_EVENT_RESET:
+      return "VK_EVENT_RESET";
+    case VK_INCOMPLETE:
+      return "VK_INCOMPLETE";
+    case VK_ERROR_OUT_OF_HOST_MEMORY:
+      return "VK_ERROR_OUT_OF_HOST_MEMORY";
+    case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+      return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+    case VK_ERROR_INITIALIZATION_FAILED:
+      return "VK_ERROR_INITIALIZATION_FAILED";
+    case VK_ERROR_DEVICE_LOST:
+      return "VK_ERROR_DEVICE_LOST";
+    case VK_ERROR_MEMORY_MAP_FAILED:
+      return "VK_ERROR_MEMORY_MAP_FAILED";
+    case VK_ERROR_LAYER_NOT_PRESENT:
+      return "VK_ERROR_LAYER_NOT_PRESENT";
+    case VK_ERROR_EXTENSION_NOT_PRESENT:
+      return "VK_ERROR_EXTENSION_NOT_PRESENT";
+    case VK_ERROR_FEATURE_NOT_PRESENT:
+      return "VK_ERROR_FEATURE_NOT_PRESENT";
+    case VK_ERROR_INCOMPATIBLE_DRIVER:
+      return "VK_ERROR_INCOMPATIBLE_DRIVER";
+    case VK_ERROR_TOO_MANY_OBJECTS:
+      return "VK_ERROR_TOO_MANY_OBJECTS";
+    case VK_ERROR_FORMAT_NOT_SUPPORTED:
+      return "VK_ERROR_FORMAT_NOT_SUPPORTED";
+    case VK_ERROR_FRAGMENTED_POOL:
+      return "VK_ERROR_FRAGMENTED_POOL";
+    case VK_ERROR_OUT_OF_POOL_MEMORY:
+      return "VK_ERROR_OUT_OF_POOL_MEMORY";
+    default:
+      return "VK_ERROR_UNKNOWN";
+  }
+}
+
+inline VkResult vulkan_create_instance(VkInstance &out_instance)
+{
+  uint32_t loader_version = VK_API_VERSION_1_0;
+  if (vkEnumerateInstanceVersion(&loader_version) != VK_SUCCESS) {
+    loader_version = VK_API_VERSION_1_0;
+  }
+
+  /* Request Vulkan 1.3 (or 1.4 if loader supports it, capped at 1.4). */
+  uint32_t api_version = VK_API_VERSION_1_3;
+  if (loader_version >= VK_API_VERSION_1_4) {
+    api_version = VK_API_VERSION_1_4;
+  }
+  else if (loader_version < VK_API_VERSION_1_3) {
+    api_version = loader_version;
+  }
+
+  VkApplicationInfo app_info{};
+  app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+  app_info.pApplicationName = "Cycles";
+  app_info.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
+  app_info.pEngineName = "Cycles";
+  app_info.engineVersion = VK_MAKE_VERSION(1, 0, 0);
+  app_info.apiVersion = api_version;
+
+  VkInstanceCreateInfo create_info{};
+  create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+  create_info.pApplicationInfo = &app_info;
+
+  return vkCreateInstance(&create_info, nullptr, &out_instance);
+}
+
+inline bool vulkan_device_has_extension(const vector<VkExtensionProperties> &exts,
+                                        const char *name)
+{
+  for (const VkExtensionProperties &ext : exts) {
+    if (strcmp(ext.extensionName, name) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct VulkanPhysicalDeviceSupport {
+  bool supported = false;
+  uint32_t compute_queue_family = UINT32_MAX;
+  bool has_atomic_float_add = false;
+  bool has_synchronization2 = false;
+  uint32_t subgroup_size = 32;
+  string unsupported_reason;
+};
+
+inline VulkanPhysicalDeviceSupport vulkan_check_physical_device(VkPhysicalDevice phys)
+{
+  VulkanPhysicalDeviceSupport out;
+
+  VkPhysicalDeviceProperties props{};
+  vkGetPhysicalDeviceProperties(phys, &props);
+
+  if (props.apiVersion < VK_API_VERSION_1_3) {
+    out.unsupported_reason = "Vulkan API < 1.3";
+    return out;
+  }
+
+  /* Skip software CPU Vulkan implementations (e.g. lavapipe) unless explicitly requested. */
+  if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU &&
+      getenv("CYCLES_VULKAN_ALLOW_CPU") == nullptr)
+  {
+    out.unsupported_reason = "CPU Vulkan implementation skipped";
+    return out;
+  }
+
+  /* Find a compute-capable queue family (prefer general/graphics+compute or async compute). */
+  uint32_t queue_family_count = 0;
+  vkGetPhysicalDeviceQueueFamilyProperties(phys, &queue_family_count, nullptr);
+  vector<VkQueueFamilyProperties> queue_families(queue_family_count);
+  vkGetPhysicalDeviceQueueFamilyProperties(phys, &queue_family_count, queue_families.data());
+
+  for (uint32_t i = 0; i < queue_family_count; i++) {
+    if ((queue_families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && queue_families[i].queueCount > 0) {
+      out.compute_queue_family = i;
+      break;
+    }
+  }
+  if (out.compute_queue_family == UINT32_MAX) {
+    out.unsupported_reason = "No compute queue family";
+    return out;
+  }
+
+  /* Query device extensions. */
+  uint32_t ext_count = 0;
+  vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_count, nullptr);
+  vector<VkExtensionProperties> exts(ext_count);
+  vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_count, exts.data());
+
+  const bool has_atomic_float_ext = vulkan_device_has_extension(
+      exts, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
+
+  /* Query features2 chain. */
+  VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atomic_float_feats{};
+  atomic_float_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+
+  VkPhysicalDeviceVulkan13Features vk13_feats{};
+  vk13_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+  vk13_feats.pNext = has_atomic_float_ext ? &atomic_float_feats : nullptr;
+
+  VkPhysicalDeviceVulkan12Features vk12_feats{};
+  vk12_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+  vk12_feats.pNext = &vk13_feats;
+
+  VkPhysicalDeviceVulkan11Features vk11_feats{};
+  vk11_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+  vk11_feats.pNext = &vk12_feats;
+
+  VkPhysicalDeviceFeatures2 feats2{};
+  feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+  feats2.pNext = &vk11_feats;
+
+  vkGetPhysicalDeviceFeatures2(phys, &feats2);
+
+  if (!vk12_feats.bufferDeviceAddress) {
+    out.unsupported_reason = "Missing bufferDeviceAddress";
+    return out;
+  }
+  if (!vk12_feats.scalarBlockLayout) {
+    out.unsupported_reason = "Missing scalarBlockLayout";
+    return out;
+  }
+  if (!feats2.features.shaderInt64 || !feats2.features.shaderInt16) {
+    out.unsupported_reason = "Missing shaderInt64 or shaderInt16";
+    return out;
+  }
+  if (!vk12_feats.shaderInt8 || !vk12_feats.storageBuffer8BitAccess ||
+      !vk11_feats.storageBuffer16BitAccess)
+  {
+    out.unsupported_reason = "Missing 8-bit/16-bit storage buffer access";
+    return out;
+  }
+
+  /* Query subgroup size. */
+  VkPhysicalDeviceSubgroupProperties subgroup_props{};
+  subgroup_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+  VkPhysicalDeviceProperties2 props2{};
+  props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+  props2.pNext = &subgroup_props;
+  vkGetPhysicalDeviceProperties2(phys, &props2);
+  out.subgroup_size = subgroup_props.subgroupSize ? subgroup_props.subgroupSize : 32;
+
+  out.has_synchronization2 = (vk13_feats.synchronization2 == VK_TRUE);
+  out.has_atomic_float_add = has_atomic_float_ext &&
+                             (atomic_float_feats.shaderBufferFloat32AtomicAdd == VK_TRUE);
+  out.supported = true;
+  return out;
+}
+
+CCL_NAMESPACE_END
+
+#endif /* WITH_VULKAN */

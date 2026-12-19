@@ -201,6 +201,9 @@ if(APPLE)
   option(WITH_CYCLES_DEVICE_METAL "Enable Cycles Apple Metal compute support" ON)
 endif()
 
+# Vulkan
+option(WITH_CYCLES_DEVICE_VULKAN "Enable Cycles Vulkan compute support" OFF)
+
 # oneAPI
 if(NOT APPLE AND NOT (WIN32 AND CMAKE_SYSTEM_PROCESSOR STREQUAL "ARM64"))
   option(WITH_CYCLES_DEVICE_ONEAPI "Enable Cycles oneAPI compute support" OFF)

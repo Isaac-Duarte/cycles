@@ -249,7 +249,7 @@ endif()
 add_library(bf_deps_optional_vulkan INTERFACE)
 add_library(bf::dependencies::optional::vulkan ALIAS bf_deps_optional_vulkan)
 
-if(WITH_VULKAN_BACKEND)
+if(WITH_VULKAN_BACKEND OR WITH_CYCLES_DEVICE_VULKAN)
   target_include_directories(bf_deps_optional_vulkan SYSTEM INTERFACE ${VULKAN_INCLUDE_DIRS})
   target_link_libraries(bf_deps_optional_vulkan INTERFACE ${VULKAN_LIBRARIES})
 endif()

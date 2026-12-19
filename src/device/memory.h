@@ -24,6 +24,7 @@ class HIPDevice;
 class HIPRTDevice;
 class MetalDevice;
 class OneapiDevice;
+class VulkanDevice;
 
 enum MemoryType {
   MEM_READ_ONLY,
@@ -309,6 +310,7 @@ class device_memory {
   friend class HIPRTDevice;
   friend class MetalDevice;
   friend class OneapiDevice;
+  friend class VulkanDevice;
 
   /* Only create through subclasses. */
   device_memory(Device *device, const char *name, MemoryType type, uint32_t flags = 0);

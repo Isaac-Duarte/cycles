@@ -19,6 +19,7 @@
 #include "device/multi/device.h"
 #include "device/oneapi/device.h"
 #include "device/optix/device.h"
+#include "device/vulkan/device.h"
 
 #include "util/log.h"
 #include "util/math.h"
@@ -67,6 +68,12 @@ vector<DeviceInfo> &Device::metal_devices()
 }
 
 vector<DeviceInfo> &Device::oneapi_devices()
+{
+  static vector<DeviceInfo> devices_;
+  return devices_;
+}
+
+vector<DeviceInfo> &Device::vulkan_devices()
 {
   static vector<DeviceInfo> devices_;
   return devices_;
@@ -153,6 +160,14 @@ unique_ptr<Device> Device::create(const DeviceInfo &info,
       break;
 #endif
 
+#ifdef WITH_VULKAN
+    case DEVICE_VULKAN:
+      if (device_vulkan_init()) {
+        device = device_vulkan_create(info, stats, profiler, headless);
+      }
+      break;
+#endif
+
     default:
       break;
   }
@@ -190,6 +205,9 @@ DeviceType Device::type_from_string(const char *name)
   if (strcmp(name, "HIPRT") == 0) {
     return DEVICE_HIPRT;
   }
+  if (strcmp(name, "VULKAN") == 0) {
+    return DEVICE_VULKAN;
+  }
 
   return DEVICE_NONE;
 }
@@ -220,6 +238,9 @@ string Device::string_from_type(DeviceType type)
   if (type == DEVICE_HIPRT) {
     return "HIPRT";
   }
+  if (type == DEVICE_VULKAN) {
+    return "VULKAN";
+  }
 
   return "";
 }
@@ -245,6 +266,9 @@ vector<DeviceType> Device::available_types()
 #endif
 #ifdef WITH_HIPRT
   types.push_back(DEVICE_HIPRT);
+#endif
+#ifdef WITH_VULKAN
+  types.push_back(DEVICE_VULKAN);
 #endif
   return types;
 }
@@ -369,6 +393,20 @@ vector<DeviceInfo> Device::available_devices(const uint mask)
   }
 #endif
 
+#ifdef WITH_VULKAN
+  if (mask & DEVICE_MASK_VULKAN) {
+    if (!(devices_initialized_mask & DEVICE_MASK_VULKAN)) {
+      if (device_vulkan_init()) {
+        device_vulkan_info(vulkan_devices());
+      }
+      devices_initialized_mask |= DEVICE_MASK_VULKAN;
+    }
+    for (const DeviceInfo &info : vulkan_devices()) {
+      devices.push_back(info);
+    }
+  }
+#endif
+
   return devices;
 }
 
@@ -432,6 +470,18 @@ string Device::device_capabilities(const uint mask)
       const string device_capabilities = device_metal_capabilities();
       if (!device_capabilities.empty()) {
         capabilities += "\nMetal device capabilities:\n";
+        capabilities += device_capabilities;
+      }
+    }
+  }
+#endif
+
+#ifdef WITH_VULKAN
+  if (mask & DEVICE_MASK_VULKAN) {
+    if (device_vulkan_init()) {
+      const string device_capabilities = device_vulkan_capabilities();
+      if (!device_capabilities.empty()) {
+        capabilities += "\nVulkan device capabilities:\n";
         capabilities += device_capabilities;
       }
     }
@@ -534,6 +584,7 @@ void Device::free_memory()
   oneapi_devices().free_memory();
   cpu_devices().free_memory();
   metal_devices().free_memory();
+  vulkan_devices().free_memory();
 }
 
 unique_ptr<DeviceQueue> Device::gpu_queue_create()

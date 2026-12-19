@@ -121,6 +121,12 @@ set(SRC_OPTIX
   optix/util.h
 )
 
+set(SRC_VULKAN
+  vulkan/device.cpp
+  vulkan/device.h
+  vulkan/util.h
+)
+
 set(SRC_HEADERS
   device.h
   denoise.h
@@ -177,6 +183,15 @@ if(WITH_CYCLES_DEVICE_METAL)
   )
   list(APPEND SRC
     ${SRC_METAL}
+  )
+endif()
+
+if(WITH_CYCLES_DEVICE_VULKAN)
+  list(APPEND LIB
+    PRIVATE bf::dependencies::optional::vulkan
+  )
+  list(APPEND SRC
+    ${SRC_VULKAN}
   )
 endif()
 
@@ -248,6 +263,7 @@ source_group("hip" FILES ${SRC_HIP})
 source_group("hiprt" FILES ${SRC_HIPRT})
 source_group("multi" FILES ${SRC_MULTI})
 source_group("metal" FILES ${SRC_METAL})
+source_group("vulkan" FILES ${SRC_VULKAN})
 source_group("optix" FILES ${SRC_OPTIX})
 source_group("oneapi" FILES ${SRC_ONEAPI})
 source_group("common" FILES ${SRC_BASE} ${SRC_HEADERS})
