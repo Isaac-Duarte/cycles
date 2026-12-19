@@ -91,6 +91,9 @@ inline uint32_t vulkan_kernel_local_size(const DeviceKernel kernel)
  *              PARTIALLY_BOUND | UPDATE_AFTER_BIND; indexed by uint(KernelImageInfo.data))
  *   binding 3: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER[] -> bindless 3D textures (up to 512,
  *              PARTIALLY_BOUND | UPDATE_AFTER_BIND)
+ *   binding 4: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR[] -> bindless per-object
+ *              1-instance world-space TLASes (up to 4096, PARTIALLY_BOUND | UPDATE_AFTER_BIND;
+ *              indexed by Cycles object index; guarded by VulkanKernelParams::has_bindless_blas)
  *
  * Push constants (VK_SHADER_STAGE_COMPUTE_BIT, offset 0, size 112 bytes):
  *   VulkanPushArgs
@@ -105,6 +108,7 @@ inline uint32_t vulkan_kernel_local_size(const DeviceKernel kernel)
 static constexpr uint32_t VULKAN_MAX_PUSH_ARGS = 12;
 static constexpr uint32_t VULKAN_MAX_BINDLESS_IMAGES_2D = 4096;
 static constexpr uint32_t VULKAN_MAX_BINDLESS_IMAGES_3D = 512;
+static constexpr uint32_t VULKAN_MAX_BINDLESS_BLAS = 4096;
 
 struct VulkanPushArgs {
   uint64_t params_bda;
@@ -791,6 +795,10 @@ struct VulkanKernelParams {
   /* Appended volume guiding denoised pass offsets (4456 / 4460; preserves all prior offsets). */
   int32_t pass_volume_scatter_denoised;
   int32_t pass_volume_transmit_denoised;
+
+  /* Appended bindless per-object acceleration structure array flag (offset 4464). */
+  uint32_t has_bindless_blas;
+  uint32_t pad_bindless_blas;
 };
 static_assert(offsetof(VulkanKernelParams, data) == 0);
 static_assert(offsetof(VulkanKernelParams, arrays) == 832);
@@ -800,7 +808,9 @@ static_assert(offsetof(VulkanKernelParams, state_ext) == 3200);
 static_assert(offsetof(VulkanKernelParams, film_convert) == 4360);
 static_assert(offsetof(VulkanKernelParams, pass_volume_scatter_denoised) == 4456);
 static_assert(offsetof(VulkanKernelParams, pass_volume_transmit_denoised) == 4460);
-static_assert(sizeof(VulkanKernelParams) == 4464);
+static_assert(offsetof(VulkanKernelParams, has_bindless_blas) == 4464);
+static_assert(offsetof(VulkanKernelParams, pad_bindless_blas) == 4468);
+static_assert(sizeof(VulkanKernelParams) == 4472);
 
 /* --------------------------------------------------------------------
  * Host Cycles Struct Layout Assertions (for GLSL scalar-layout mirrors).

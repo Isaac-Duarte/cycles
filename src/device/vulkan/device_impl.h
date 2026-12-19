@@ -78,6 +78,8 @@ struct VulkanRTFuncs {
   PFN_vkGetAccelerationStructureBuildSizesKHR get_as_build_sizes = nullptr;
   PFN_vkCmdBuildAccelerationStructuresKHR cmd_build_as = nullptr;
   PFN_vkGetAccelerationStructureDeviceAddressKHR get_as_device_address = nullptr;
+  PFN_vkCmdWriteAccelerationStructuresPropertiesKHR cmd_write_as_props = nullptr;
+  PFN_vkCmdCopyAccelerationStructureKHR cmd_copy_as = nullptr;
 };
 
 struct VulkanImage {
@@ -212,10 +214,21 @@ class VulkanDevice : public Device {
   bool flush_pending_blas_builds(Progress &progress);
   void discard_pending_blas_builds();
   void flush_deferred_free_as();
-  bool build_tlas(BVHVulkan *bvh_vk, VulkanAS &out_as);
+  bool build_tlas(BVHVulkan *bvh_vk,
+                  VulkanAS &out_as,
+                  VulkanMem &out_local_buf,
+                  vector<VkAccelerationStructureKHR> &out_local_handles,
+                  vector<VkAccelerationStructureKHR> &out_slot_handles);
+  bool build_local_tlas_array(const vector<VkAccelerationStructureInstanceKHR> &instances,
+                              const VulkanMem &inst_buf,
+                              VulkanMem &out_buf,
+                              vector<VkAccelerationStructureKHR> &out_handles,
+                              vector<VkAccelerationStructureKHR> &out_slot_handles);
+  void destroy_local_tlas();
   bool build_empty_tlas(VulkanAS &out_as);
   void destroy_as(VulkanAS &as);
   void update_tlas_descriptor(VkAccelerationStructureKHR tlas);
+  void update_bindless_blas_descriptors(const vector<VkAccelerationStructureKHR> &slot_handles);
 
   void generic_alloc(device_memory &mem);
   void generic_copy_to(device_memory &mem);
@@ -282,6 +295,9 @@ class VulkanDevice : public Device {
   bool use_hwrt_ = false;
   VulkanRTFuncs rt_funcs_{};
   VulkanAS dummy_tlas_{};
+  VulkanMem local_tlas_buf_{};
+  vector<VkAccelerationStructureKHR> local_tlas_handles_;
+  uint32_t bound_bindless_blas_count_ = 0;
   VkAccelerationStructureKHR active_tlas_ = VK_NULL_HANDLE;
   BVH *active_tlas_bvh_ = nullptr;
   mutable thread_mutex bvh_mutex_;

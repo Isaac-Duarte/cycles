@@ -111,6 +111,21 @@ bool VulkanDeviceKernels::init_layouts(VulkanDevice *device)
     tex3d_binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     bindings.push_back(tex3d_binding);
     binding_flags.push_back(bindless_flags);
+
+    /* binding 4: bindless per-object acceleration structures (1-instance world-space TLASes).
+     * Keep a 1-slot partially-bound placeholder when UPDATE_AFTER_BIND for AS is unavailable so
+     * shaders declaring `vk_blas[]` still match the unified pipeline layout and fall back cleanly. */
+    if (hwrt) {
+      const bool bindless_blas = device->support().has_bindless_blas;
+      VkDescriptorSetLayoutBinding blas_binding{};
+      blas_binding.binding = 4;
+      blas_binding.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+      blas_binding.descriptorCount = bindless_blas ? VULKAN_MAX_BINDLESS_BLAS : 1u;
+      blas_binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+      bindings.push_back(blas_binding);
+      binding_flags.push_back(bindless_blas ? bindless_flags :
+                                              VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
+    }
   }
 
   VkDescriptorSetLayoutBindingFlagsCreateInfo flags_info{};

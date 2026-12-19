@@ -10,6 +10,7 @@
 
 #  include <cstring>
 
+#  include "kernel/device/vulkan/params.h"
 #  include "util/string.h"
 #  include "util/vector.h"
 
@@ -115,6 +116,7 @@ struct VulkanPhysicalDeviceSupport {
   bool has_timeline_semaphore = false;
   bool has_bindless_textures = false;
   bool has_hwrt = false;
+  bool has_bindless_blas = false;
   uint32_t subgroup_size = 32;
   uint32_t min_as_scratch_alignment = 256;
   string unsupported_reason;
@@ -288,6 +290,13 @@ inline VulkanPhysicalDeviceSupport vulkan_check_physical_device(VkPhysicalDevice
                               (vk12_feats.runtimeDescriptorArray == VK_TRUE);
   out.has_hwrt = has_hwrt_exts && (accel_struct_feats.accelerationStructure == VK_TRUE) &&
                  (ray_query_feats.rayQuery == VK_TRUE);
+  out.has_bindless_blas =
+      out.has_hwrt && out.has_bindless_textures &&
+      (accel_struct_feats.descriptorBindingAccelerationStructureUpdateAfterBind == VK_TRUE) &&
+      (accel_props.maxPerStageDescriptorUpdateAfterBindAccelerationStructures >=
+       1u + VULKAN_MAX_BINDLESS_BLAS) &&
+      (accel_props.maxDescriptorSetUpdateAfterBindAccelerationStructures >=
+       1u + VULKAN_MAX_BINDLESS_BLAS);
 
   /* Core precompiled SPIR-V shaders unconditionally require atomic float add,
    * bindless sampled image arrays, and VK_KHR_ray_query / VK_KHR_acceleration_structure. */

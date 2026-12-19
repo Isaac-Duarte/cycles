@@ -292,6 +292,8 @@ bool VulkanDevice::init_vulkan()
     ray_query_feats.rayQuery = VK_TRUE;
     ray_query_feats.pNext = dev_feat_tail;
     accel_struct_feats.accelerationStructure = VK_TRUE;
+    accel_struct_feats.descriptorBindingAccelerationStructureUpdateAfterBind =
+        support_.has_bindless_blas ? VK_TRUE : VK_FALSE;
     accel_struct_feats.pNext = &ray_query_feats;
     dev_feat_tail = &accel_struct_feats;
   }
@@ -374,7 +376,9 @@ bool VulkanDevice::init_vulkan()
   if (support_.has_hwrt) {
     VkDescriptorPoolSize as_pool{};
     as_pool.type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-    as_pool.descriptorCount = 1;
+    as_pool.descriptorCount = 1u + (support_.has_bindless_textures ?
+                                        (support_.has_bindless_blas ? VULKAN_MAX_BINDLESS_BLAS : 1u) :
+                                        0u);
     pool_sizes.push_back(as_pool);
   }
 
@@ -446,6 +450,7 @@ bool VulkanDevice::init_vulkan()
            << ", subgroup=" << support_.subgroup_size
            << ", atomic_float=" << (support_.has_atomic_float_add ? "yes" : "no")
            << ", bindless_tex=" << (support_.has_bindless_textures ? "yes" : "no")
+           << ", bindless_blas=" << (support_.has_bindless_blas ? "yes" : "no")
            << ", hwrt=" << (support_.has_hwrt ? (use_hwrt_ ? "active" : "available") : "no")
            << ").";
   return true;
