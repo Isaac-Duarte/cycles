@@ -4,6 +4,7 @@
 
 #version 460
 
+#define SVM_NO_SURFACE_BSDF
 #include "light.glsl"
 #include "svm.glsl"
 
@@ -32,10 +33,9 @@ void main()
     if (!shader_constant_emission(bg_shader, color)) {
       VkShaderData sd;
       shader_setup_from_background(ray_D, sd);
-      VkSvmResult svm_res;
       svm_eval_surface(
-          sd, PATH_RAY_VISIBILITY_NONE, PATH_RAY_EMISSION | PATH_RAY_IMPORTANCE_BAKE, svm_res);
-      color = svm_res.background;
+          sd, PATH_RAY_VISIBILITY_NONE, PATH_RAY_EMISSION | PATH_RAY_IMPORTANCE_BAKE);
+      color = g_svm_background;
     }
   }
   color = ensure_finite_v3(color);

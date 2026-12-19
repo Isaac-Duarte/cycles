@@ -4,6 +4,7 @@
 
 #version 460
 
+#define SVM_NO_SURFACE_BSDF
 #include "state.glsl"
 #include "svm.glsl"
 
@@ -68,9 +69,8 @@ void main()
       if (!shader_constant_emission(bg_shader, L)) {
         VkShaderData sd;
         shader_setup_from_background(state_get_ray_D(state), sd);
-        VkSvmResult svm_res;
-        svm_eval_surface(sd, path_visibility, path_flag | PATH_RAY_EMISSION, svm_res);
-        L = svm_res.background;
+        svm_eval_surface(sd, path_visibility, path_flag | PATH_RAY_EMISSION);
+        L = g_svm_background;
       }
     }
   }

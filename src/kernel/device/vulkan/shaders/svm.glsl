@@ -12,9 +12,14 @@
  * and src/kernel/svm/types.h)
  */
 
-const uint SVM_STACK_SIZE = 255u;
+const uint SVM_STACK_SIZE = 64u;
 const uint SVM_STACK_INVALID = 255u;
 const uint SVM_INPUT_STACK_OFFSET_MASK = 0x7FC00000u;
+
+/* Workgroup shared SVM stack: 64 threads * 64 floats = 16 KiB (<= 32 KiB limit).
+ * Eliminates per-thread private scratch frame bloat and GLSL array copy-in/copy-out.
+ * All shaders including svm.glsl must use local_size_x = 64. */
+shared float s_svm_stack[64][SVM_STACK_SIZE];
 
 const uint NODE_END = 0u;
 const uint NODE_SHADER_JUMP = 1u;
@@ -124,12 +129,9 @@ const uint ATTR_ELEMENT_NONE = 0u;
 const uint ATTR_ELEMENT_FACE = (1u << 2u);
 const uint ATTR_ELEMENT_VERTEX = (1u << 3u);
 const uint ATTR_ELEMENT_CORNER = (1u << 4u);
-const uint ATTR_ELEMENT_IS_NORMAL = (1u << 9u);
 const uint NODE_ATTR_FLOAT = 0u;
 const uint NODE_ATTR_FLOAT2 = 1u;
 const uint NODE_ATTR_FLOAT3 = 2u;
-const uint NODE_ATTR_FLOAT4 = 3u;
-const uint NODE_ATTR_RGBA = 4u;
 
 /* Simplified Vulkan BSDF Closure Types */
 const uint VK_BSDF_NONE = 0u;
@@ -164,14 +166,15 @@ struct VkShaderData {
   bool backfacing;
 };
 
-struct VkSvmResult {
-  vec3 emission;
-  vec3 background;
-  vec3 transparent_weight;
-  bool has_holdout;
-  int num_closures;
-  VkClosure closures[VK_MAX_CLOSURES];
-};
+/* Module-scope SVM outputs (avoids pass-by-value struct copies in GLSL) */
+vec3 g_svm_emission;
+vec3 g_svm_background;
+vec3 g_svm_transparent_weight;
+bool g_svm_has_holdout;
+#ifndef SVM_NO_SURFACE_BSDF
+int g_svm_num_closures;
+VkClosure g_svm_closures[VK_MAX_CLOSURES];
+#endif
 
 /* --------------------------------------------------------------------
  * Shader Data & Attribute Setup
@@ -277,36 +280,36 @@ void shader_setup_from_background(vec3 ray_D, out VkShaderData sd)
   sd.backfacing = false;
 }
 
-vec3 object_inverse_pos(VkShaderData sd, vec3 P)
+vec3 object_inverse_pos(int obj, vec3 P)
 {
-  if (sd.object == OBJECT_NONE) {
+  if (obj == OBJECT_NONE) {
     return P;
   }
-  KernelObject kobj = ObjectBuf(params.arrays.objects).v[sd.object];
+  KernelObject kobj = ObjectBuf(params.arrays.objects).v[obj];
   return transform_point(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], P);
 }
 
-vec3 object_inverse_norm(VkShaderData sd, vec3 N)
+vec3 object_inverse_norm(int obj, vec3 N)
 {
-  if (sd.object == OBJECT_NONE) {
+  if (obj == OBJECT_NONE) {
     return N;
   }
-  KernelObject kobj = ObjectBuf(params.arrays.objects).v[sd.object];
+  KernelObject kobj = ObjectBuf(params.arrays.objects).v[obj];
   return safe_normalize(transform_direction_transposed(kobj.tfm[0], kobj.tfm[1], kobj.tfm[2], N));
 }
 
-bool find_triangle_attribute(VkShaderData sd, int attr_id, out vec3 val)
+bool find_triangle_attribute(int obj, int prim, float su, float sv, int attr_id, out vec3 val)
 {
   val = vec3(0.0);
-  if (sd.object == OBJECT_NONE || params.arrays.attributes_map == 0ul) {
+  if (obj == OBJECT_NONE || params.arrays.attributes_map == 0ul) {
     return false;
   }
-  uint attr_off = ObjectBuf(params.arrays.objects).v[sd.object].attribute_map_offset;
+  uint attr_off = ObjectBuf(params.arrays.objects).v[obj].attribute_map_offset;
   AttributeMapBuf amap = AttributeMapBuf(params.arrays.attributes_map);
   uint64_t target_id = uint64_t(uint(attr_id));
   AttributeMap entry = amap.v[attr_off];
   int guard = 0;
-  while (entry.id != target_id && guard < 256) {
+  while (entry.id != target_id && guard < 128) {
     ++guard;
     if (entry.id == 0ul) {
       if (uint(entry.element) == 0u) {
@@ -329,36 +332,36 @@ bool find_triangle_attribute(VkShaderData sd, int attr_id, out vec3 val)
 
   int i0 = 0, i1 = 0, i2 = 0;
   bool is_tri_interp = false;
-  if ((elem & ATTR_ELEMENT_VERTEX) != 0u && sd.prim != PRIM_NONE) {
-    uvec3 vidx = Uvec3Buf(params.arrays.tri_vindex).v[sd.prim];
+  if ((elem & ATTR_ELEMENT_VERTEX) != 0u && prim != PRIM_NONE) {
+    uvec3 vidx = Uvec3Buf(params.arrays.tri_vindex).v[prim];
     i0 = int(vidx.x);
     i1 = int(vidx.y);
     i2 = int(vidx.z);
     is_tri_interp = true;
   }
-  else if ((elem & ATTR_ELEMENT_CORNER) != 0u && sd.prim != PRIM_NONE) {
-    i0 = sd.prim * 3 + 0;
-    i1 = sd.prim * 3 + 1;
-    i2 = sd.prim * 3 + 2;
+  else if ((elem & ATTR_ELEMENT_CORNER) != 0u && prim != PRIM_NONE) {
+    i0 = prim * 3 + 0;
+    i1 = prim * 3 + 1;
+    i2 = prim * 3 + 2;
     is_tri_interp = true;
   }
 
-  float w = 1.0 - sd.u - sd.v;
+  float w = 1.0 - su - sv;
   if (atype == NODE_ATTR_FLOAT3 && params.arrays.attributes_float3 != 0ul) {
     Vec3Buf buf = Vec3Buf(params.arrays.attributes_float3);
     if (is_tri_interp) {
-      val = w * buf.v[base + i0] + sd.u * buf.v[base + i1] + sd.v * buf.v[base + i2];
+      val = w * buf.v[base + i0] + su * buf.v[base + i1] + sv * buf.v[base + i2];
       return true;
     }
-    else if ((elem & ATTR_ELEMENT_FACE) != 0u && sd.prim != PRIM_NONE) {
-      val = buf.v[base + sd.prim];
+    else if ((elem & ATTR_ELEMENT_FACE) != 0u && prim != PRIM_NONE) {
+      val = buf.v[base + prim];
       return true;
     }
   }
   else if (atype == NODE_ATTR_FLOAT2 && params.arrays.attributes_float2 != 0ul) {
     Vec2Buf buf = Vec2Buf(params.arrays.attributes_float2);
     if (is_tri_interp) {
-      vec2 v2 = w * buf.v[base + i0] + sd.u * buf.v[base + i1] + sd.v * buf.v[base + i2];
+      vec2 v2 = w * buf.v[base + i0] + su * buf.v[base + i1] + sv * buf.v[base + i2];
       val = vec3(v2, 0.0);
       return true;
     }
@@ -366,7 +369,7 @@ bool find_triangle_attribute(VkShaderData sd, int attr_id, out vec3 val)
   else if (atype == NODE_ATTR_FLOAT && params.arrays.attributes_float != 0ul) {
     F32Buf buf = F32Buf(params.arrays.attributes_float);
     if (is_tri_interp) {
-      float f = w * buf.v[base + i0] + sd.u * buf.v[base + i1] + sd.v * buf.v[base + i2];
+      float f = w * buf.v[base + i0] + su * buf.v[base + i1] + sv * buf.v[base + i2];
       val = vec3(f);
       return true;
     }
@@ -406,17 +409,17 @@ float value_noise_3d(vec3 p)
   vec3 i = floor(p);
   vec3 f = fract(p);
   vec3 u = f * f * (3.0 - 2.0 * f);
-  float n000 = hash_vec3_f(i + vec3(0, 0, 0));
-  float n100 = hash_vec3_f(i + vec3(1, 0, 0));
-  float n010 = hash_vec3_f(i + vec3(0, 1, 0));
-  float n110 = hash_vec3_f(i + vec3(1, 1, 0));
-  float n001 = hash_vec3_f(i + vec3(0, 0, 1));
-  float n101 = hash_vec3_f(i + vec3(1, 0, 1));
-  float n011 = hash_vec3_f(i + vec3(0, 1, 1));
-  float n111 = hash_vec3_f(i + vec3(1, 1, 1));
-  return mix(mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
-             mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y),
-             u.z);
+  float res = 0.0;
+  for (int dz = 0; dz < 2; ++dz) {
+    float wz = (dz == 0) ? (1.0 - u.z) : u.z;
+    for (int dy = 0; dy < 2; ++dy) {
+      float wy = (dy == 0) ? (1.0 - u.y) : u.y;
+      float n0 = hash_vec3_f(i + vec3(0.0, float(dy), float(dz)));
+      float n1 = hash_vec3_f(i + vec3(1.0, float(dy), float(dz)));
+      res += mix(n0, n1, u.x) * wy * wz;
+    }
+  }
+  return res;
 }
 
 float fbm_noise_3d(vec3 p, float detail, float roughness, float lacunarity)
@@ -425,7 +428,7 @@ float fbm_noise_3d(vec3 p, float detail, float roughness, float lacunarity)
   float amp = 1.0;
   float sum = 0.0;
   float maxamp = 0.0;
-  int octaves = clamp(int(detail) + 1, 1, 8);
+  int octaves = clamp(int(detail) + 1, 1, 6);
   for (int i = 0; i < octaves; ++i) {
     sum += value_noise_3d(p * fscale) * amp;
     maxamp += amp;
@@ -473,188 +476,273 @@ vec3 xyz_to_rgb_clamped(vec3 xyz)
 }
 
 /* --------------------------------------------------------------------
- * SVM Stack Load/Store Helpers
+ * Shared-Memory SVM Stack Accessors (ZERO array copy overhead)
  */
 
-float svm_load_in_f(const float stack[SVM_STACK_SIZE], uint bits)
+float svm_stack_get(uint off)
+{
+  return (off < SVM_STACK_SIZE) ? s_svm_stack[gl_LocalInvocationID.x][off] : 0.0;
+}
+
+vec3 svm_stack_get3(uint off)
+{
+  if (off + 2u < SVM_STACK_SIZE) {
+    uint lid = gl_LocalInvocationID.x;
+    return vec3(s_svm_stack[lid][off + 0u],
+                s_svm_stack[lid][off + 1u],
+                s_svm_stack[lid][off + 2u]);
+  }
+  return vec3(0.0);
+}
+
+void svm_stack_set(uint off, float val)
+{
+  if (off < SVM_STACK_SIZE) {
+    s_svm_stack[gl_LocalInvocationID.x][off] = val;
+  }
+}
+
+void svm_stack_set3(uint off, vec3 val)
+{
+  if (off + 2u < SVM_STACK_SIZE) {
+    uint lid = gl_LocalInvocationID.x;
+    s_svm_stack[lid][off + 0u] = val.x;
+    s_svm_stack[lid][off + 1u] = val.y;
+    s_svm_stack[lid][off + 2u] = val.z;
+  }
+}
+
+float svm_load_in_f(uint bits)
 {
   if ((bits >> 8u) == (SVM_INPUT_STACK_OFFSET_MASK >> 8u)) {
-    return stack[bits & 0xFFu];
+    return svm_stack_get(bits & 0xFFu);
   }
   return uintBitsToFloat(bits);
 }
 
-vec3 svm_load_in_v3(const float stack[SVM_STACK_SIZE], U32Buf nodes, int off)
+vec3 svm_load_in_v3(U32Buf nodes, int off)
 {
   uint bx = nodes.v[off + 0];
   if ((bx >> 8u) == (SVM_INPUT_STACK_OFFSET_MASK >> 8u)) {
-    uint s = bx & 0xFFu;
-    return vec3(stack[s], stack[s + 1u], stack[s + 2u]);
+    return svm_stack_get3(bx & 0xFFu);
   }
   return vec3(uintBitsToFloat(bx),
               uintBitsToFloat(nodes.v[off + 1]),
               uintBitsToFloat(nodes.v[off + 2]));
 }
 
-vec3 svm_load_v3(const float stack[SVM_STACK_SIZE], uint off)
-{
-  return vec3(stack[off], stack[off + 1u], stack[off + 2u]);
-}
-
-void svm_store_f(inout float stack[SVM_STACK_SIZE], uint off, float val)
-{
-  if (off < SVM_STACK_SIZE) {
-    stack[off] = val;
-  }
-}
-
-void svm_store_v3(inout float stack[SVM_STACK_SIZE], uint off, vec3 val)
-{
-  if (off + 2u < SVM_STACK_SIZE) {
-    stack[off + 0u] = val.x;
-    stack[off + 1u] = val.y;
-    stack[off + 2u] = val.z;
-  }
-}
-
-void svm_add_closure(inout VkSvmResult res, uint type, vec3 weight, vec3 N, float roughness, float ior)
+#ifndef SVM_NO_SURFACE_BSDF
+void svm_add_closure(uint type, vec3 weight, vec3 N, float roughness, float ior)
 {
   if (reduce_max_v3(weight) <= 1e-5) {
     return;
   }
-  if (res.num_closures < VK_MAX_CLOSURES) {
-    int idx = res.num_closures++;
-    res.closures[idx].type = type;
-    res.closures[idx].weight = weight;
-    res.closures[idx].N = N;
-    res.closures[idx].roughness = roughness;
-    res.closures[idx].ior = ior;
+  if (g_svm_num_closures < VK_MAX_CLOSURES) {
+    int idx = g_svm_num_closures++;
+    g_svm_closures[idx].type = type;
+    g_svm_closures[idx].weight = weight;
+    g_svm_closures[idx].N = N;
+    g_svm_closures[idx].roughness = roughness;
+    g_svm_closures[idx].ior = ior;
   }
+}
+#endif
+
+int svm_bsdf_payload_uints(uint ctype)
+{
+  if (ctype == CLOSURE_BSDF_DIFFUSE_ID || ctype == CLOSURE_BSDF_OREN_NAYAR_ID ||
+      ctype == CLOSURE_BSDF_BURLEY_ID)
+  {
+    return 5;
+  }
+  if (ctype == CLOSURE_BSDF_MICROFACET_GGX_ID || ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_ID ||
+      ctype == CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID ||
+      ctype == CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID)
+  {
+    return 7;
+  }
+  if (ctype == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID ||
+      ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID ||
+      ctype == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID)
+  {
+    return 10;
+  }
+  if (ctype == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID ||
+      ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID ||
+      ctype == CLOSURE_BSDF_DIFFUSE_TOON_ID || ctype == CLOSURE_BSDF_GLOSSY_TOON_ID)
+  {
+    return 3;
+  }
+  if (ctype == CLOSURE_BSDF_PRINCIPLED_ID) {
+    return 46;
+  }
+  if (ctype == CLOSURE_BSDF_PHYSICAL_CONDUCTOR || ctype == CLOSURE_BSDF_F82_CONDUCTOR) {
+    return 13;
+  }
+  if (ctype == CLOSURE_BSDF_HAIR_CHIANG_ID || ctype == CLOSURE_BSDF_HAIR_HUANG_ID) {
+    return 26;
+  }
+  if (ctype == CLOSURE_BSDF_RAY_PORTAL_ID || ctype == CLOSURE_BSDF_HAIR_REFLECTION_ID ||
+      ctype == CLOSURE_BSDF_HAIR_TRANSMISSION_ID)
+  {
+    return 4;
+  }
+  if (ctype == CLOSURE_BSSRDF_BURLEY_ID || ctype == CLOSURE_BSSRDF_RANDOM_WALK_ID ||
+      ctype == CLOSURE_BSSRDF_RANDOM_WALK_LEGACY_ID ||
+      ctype == CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID)
+  {
+    return 8;
+  }
+  return 2;
 }
 
 /* --------------------------------------------------------------------
- * Main SVM Bytecode Evaluator
+ * Main SVM Bytecode Evaluator (writes results to g_svm_* globals)
  */
 
-void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag, out VkSvmResult res)
+void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag)
 {
-  res.emission = vec3(0.0);
-  res.background = vec3(0.0);
-  res.transparent_weight = vec3(0.0);
-  res.has_holdout = false;
-  res.num_closures = 0;
+  g_svm_emission = vec3(0.0);
+  g_svm_background = vec3(0.0);
+  g_svm_transparent_weight = vec3(0.0);
+  g_svm_has_holdout = false;
+#ifndef SVM_NO_SURFACE_BSDF
+  g_svm_num_closures = 0;
+#endif
 
   if (params.arrays.svm_nodes == 0ul || sd.shader == SHADER_NONE) {
     return;
   }
 
   U32Buf nodes = U32Buf(params.arrays.svm_nodes);
-  float stack[SVM_STACK_SIZE];
   vec3 closure_weight = vec3(0.0);
 
   /* Entry jump table: 1 uint opcode + 3 uints SVMNodeShaderJump = 4 uints per shader */
   int offset = (sd.shader & int(SHADER_MASK)) * 4;
 
-  for (int iter = 0; iter < 1024; ++iter) {
+  for (int iter = 0; iter < 512; ++iter) {
     uint node_type = nodes.v[offset++];
 
-    if (node_type == NODE_END) {
+    switch (node_type) {
+    case NODE_END:
       return;
-    }
-    else if (node_type == NODE_SHADER_JUMP) {
+    case NODE_SHADER_JUMP: {
       int off_surface = int(nodes.v[offset + 0]);
       if (off_surface <= 0) {
         return;
       }
       offset = off_surface;
+      break;
     }
-    else if (node_type == NODE_PAD1 || node_type == NODE_NONE) {
-      continue;
-    }
-    else if (node_type == NODE_CLOSURE_SET_WEIGHT) {
+    case NODE_PAD1:
+    case NODE_NONE:
+      break;
+    case NODE_CLOSURE_SET_WEIGHT:
       closure_weight = vec3(uintBitsToFloat(nodes.v[offset + 0]),
                             uintBitsToFloat(nodes.v[offset + 1]),
                             uintBitsToFloat(nodes.v[offset + 2]));
       offset += 3;
-    }
-    else if (node_type == NODE_CLOSURE_WEIGHT) {
+      break;
+    case NODE_CLOSURE_WEIGHT: {
       uint w_off = nodes.v[offset + 0] & 0xFFu;
-      closure_weight = svm_load_v3(stack, w_off);
+      closure_weight = svm_stack_get3(w_off);
       offset += 1;
+      break;
     }
-    else if (node_type == NODE_EMISSION_WEIGHT) {
-      vec3 col = svm_load_in_v3(stack, nodes, offset + 0);
-      float strength = svm_load_in_f(stack, nodes.v[offset + 3]);
+    case NODE_EMISSION_WEIGHT: {
+      vec3 col = svm_load_in_v3(nodes, offset + 0);
+      float strength = svm_load_in_f(nodes.v[offset + 3]);
       closure_weight = col * strength;
       offset += 4;
+      break;
     }
-    else if (node_type == NODE_CLOSURE_EMISSION) {
+    case NODE_CLOSURE_EMISSION: {
       uint mw_off = nodes.v[offset + 0] & 0xFFu;
       offset += 1;
-      float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : stack[mw_off];
+      float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : svm_stack_get(mw_off);
       if (mw > 0.0) {
-        res.emission += closure_weight * mw;
+        g_svm_emission += closure_weight * mw;
       }
+      break;
     }
-    else if (node_type == NODE_CLOSURE_BACKGROUND) {
+    case NODE_CLOSURE_BACKGROUND: {
       uint mw_off = nodes.v[offset + 0] & 0xFFu;
       offset += 1;
-      float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : stack[mw_off];
+      float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : svm_stack_get(mw_off);
       if (mw > 0.0) {
-        res.background += closure_weight * mw;
+        g_svm_background += closure_weight * mw;
       }
+      break;
     }
-    else if (node_type == NODE_CLOSURE_HOLDOUT) {
+    case NODE_CLOSURE_HOLDOUT: {
       uint mw_off = nodes.v[offset + 0] & 0xFFu;
       offset += 1;
-      float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : stack[mw_off];
+      float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : svm_stack_get(mw_off);
       if (mw > 0.0) {
-        res.has_holdout = true;
+        g_svm_has_holdout = true;
       }
+      break;
     }
-    else if (node_type == NODE_MIX_CLOSURE) {
-      float fac = clamp(svm_load_in_f(stack, nodes.v[offset + 0]), 0.0, 1.0);
+    case NODE_MIX_CLOSURE: {
+      float fac = clamp(svm_load_in_f(nodes.v[offset + 0]), 0.0, 1.0);
       uint packed = nodes.v[offset + 1];
       uint in_off = packed & 0xFFu;
       uint w1_off = (packed >> 8u) & 0xFFu;
       uint w2_off = (packed >> 16u) & 0xFFu;
       offset += 2;
-      float in_w = (in_off == SVM_STACK_INVALID) ? 1.0 : stack[in_off];
-      svm_store_f(stack, w1_off, in_w * (1.0 - fac));
-      svm_store_f(stack, w2_off, in_w * fac);
+      float in_w = (in_off == SVM_STACK_INVALID) ? 1.0 : svm_stack_get(in_off);
+      svm_stack_set(w1_off, in_w * (1.0 - fac));
+      svm_stack_set(w2_off, in_w * fac);
+      break;
     }
-    else if (node_type == NODE_JUMP_IF_ZERO) {
+    case NODE_JUMP_IF_ZERO: {
       int jump_off = int(nodes.v[offset + 0]);
       uint s_off = nodes.v[offset + 1] & 0xFFu;
       offset += 2;
-      if (s_off < SVM_STACK_SIZE && stack[s_off] <= 0.0) {
+      if (svm_stack_get(s_off) <= 0.0) {
         offset += jump_off;
       }
+      break;
     }
-    else if (node_type == NODE_JUMP_IF_ONE) {
+    case NODE_JUMP_IF_ONE: {
       int jump_off = int(nodes.v[offset + 0]);
       uint s_off = nodes.v[offset + 1] & 0xFFu;
       offset += 2;
-      if (s_off < SVM_STACK_SIZE && stack[s_off] >= 1.0) {
+      if (svm_stack_get(s_off) >= 1.0) {
         offset += jump_off;
       }
+      break;
     }
-    else if (node_type == NODE_CLOSURE_BSDF) {
+    case NODE_CLOSURE_BSDF: {
       uint ctype = nodes.v[offset + 0];
       uint mw_off = nodes.v[offset + 1] & 0xFFu;
       offset += 2;
-      float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : stack[mw_off];
+#ifdef SVM_NO_SURFACE_BSDF
+      if (ctype == CLOSURE_BSDF_PRINCIPLED_ID) {
+        float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : svm_stack_get(mw_off);
+        if (mw > 0.0) {
+          float alpha = saturatef(svm_load_in_f(nodes.v[offset + 11]));
+          vec3 emit_col = svm_load_in_v3(nodes, offset + 22);
+          float emit_str = svm_load_in_f(nodes.v[offset + 25]);
+          if (emit_str > 0.0) {
+            g_svm_emission += emit_col * (emit_str * mw * alpha);
+          }
+        }
+      }
+      offset += svm_bsdf_payload_uints(ctype);
+#else
+      float mw = (mw_off == SVM_STACK_INVALID) ? 1.0 : svm_stack_get(mw_off);
 
       if (ctype == CLOSURE_BSDF_DIFFUSE_ID || ctype == CLOSURE_BSDF_OREN_NAYAR_ID ||
           ctype == CLOSURE_BSDF_BURLEY_ID)
       {
-        float rough = svm_load_in_f(stack, nodes.v[offset + 3]);
+        float rough = svm_load_in_f(nodes.v[offset + 3]);
         uint n_off = nodes.v[offset + 4] & 0xFFu;
         offset += 5;
         if (mw > 0.0) {
-          vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_load_v3(stack, n_off));
+          vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
           if (is_zero_v3(N)) N = sd.N;
-          svm_add_closure(res, VK_BSDF_DIFFUSE, max(closure_weight * mw, vec3(0.0)), N, rough, 1.0);
+          svm_add_closure(VK_BSDF_DIFFUSE, max(closure_weight * mw, vec3(0.0)), N, rough, 1.0);
         }
       }
       else if (ctype == CLOSURE_BSDF_MICROFACET_GGX_ID ||
@@ -662,49 +750,49 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag, out
                ctype == CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID ||
                ctype == CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID)
       {
-        float rough = saturatef(svm_load_in_f(stack, nodes.v[offset + 3]));
+        float rough = saturatef(svm_load_in_f(nodes.v[offset + 3]));
         uint n_off = nodes.v[offset + 6] & 0xFFu;
         offset += 7;
         if (mw > 0.0) {
-          vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_load_v3(stack, n_off));
+          vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
           if (is_zero_v3(N)) N = sd.N;
-          svm_add_closure(res, VK_BSDF_GLOSSY, max(closure_weight * mw, vec3(0.0)), N, rough, 1.0);
+          svm_add_closure(VK_BSDF_GLOSSY, max(closure_weight * mw, vec3(0.0)), N, rough, 1.0);
         }
       }
       else if (ctype == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID ||
                ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID ||
                ctype == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID)
       {
-        vec3 col = max(svm_load_in_v3(stack, nodes, offset + 0), vec3(0.0));
-        float rough = saturatef(svm_load_in_f(stack, nodes.v[offset + 3]));
-        float ior = max(svm_load_in_f(stack, nodes.v[offset + 6]), 1e-4);
+        vec3 col = max(svm_load_in_v3(nodes, offset + 0), vec3(0.0));
+        float rough = saturatef(svm_load_in_f(nodes.v[offset + 3]));
+        float ior = max(svm_load_in_f(nodes.v[offset + 6]), 1e-4);
         uint n_off = nodes.v[offset + 9] & 0xFFu;
         offset += 10;
         if (mw > 0.0) {
-          vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_load_v3(stack, n_off));
+          vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
           if (is_zero_v3(N)) N = sd.N;
-          svm_add_closure(res, VK_BSDF_GLASS, col * mw, N, rough, ior);
+          svm_add_closure(VK_BSDF_GLASS, col * mw, N, rough, ior);
         }
       }
       else if (ctype == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID ||
                ctype == CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID)
       {
-        float rough = saturatef(svm_load_in_f(stack, nodes.v[offset + 0]));
-        float ior = max(svm_load_in_f(stack, nodes.v[offset + 1]), 1e-4);
+        float rough = saturatef(svm_load_in_f(nodes.v[offset + 0]));
+        float ior = max(svm_load_in_f(nodes.v[offset + 1]), 1e-4);
         uint n_off = nodes.v[offset + 2] & 0xFFu;
         offset += 3;
         if (mw > 0.0) {
-          vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_load_v3(stack, n_off));
+          vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
           if (is_zero_v3(N)) N = sd.N;
-          svm_add_closure(res, VK_BSDF_GLASS, max(closure_weight * mw, vec3(0.0)), N, rough, ior);
+          svm_add_closure(VK_BSDF_GLASS, max(closure_weight * mw, vec3(0.0)), N, rough, ior);
         }
       }
       else if (ctype == CLOSURE_BSDF_TRANSPARENT_ID) {
         offset += 2;
         if (mw > 0.0) {
           vec3 tw = max(closure_weight * mw, vec3(0.0));
-          res.transparent_weight += tw;
-          svm_add_closure(res, VK_BSDF_TRANSPARENT, tw, sd.N, 0.0, 1.0);
+          g_svm_transparent_weight += tw;
+          svm_add_closure(VK_BSDF_TRANSPARENT, tw, sd.N, 0.0, 1.0);
         }
       }
       else if (ctype == CLOSURE_BSDF_TRANSLUCENT_ID || ctype == CLOSURE_BSDF_SHEEN_ID ||
@@ -713,121 +801,110 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag, out
         uint n_off = nodes.v[offset + 1] & 0xFFu;
         offset += 2;
         if (mw > 0.0) {
-          vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_load_v3(stack, n_off));
+          vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
           if (is_zero_v3(N)) N = sd.N;
-          svm_add_closure(res, VK_BSDF_DIFFUSE, max(closure_weight * mw, vec3(0.0)), N, 0.0, 1.0);
+          svm_add_closure(VK_BSDF_DIFFUSE, max(closure_weight * mw, vec3(0.0)), N, 0.0, 1.0);
         }
       }
       else if (ctype == CLOSURE_BSDF_PRINCIPLED_ID) {
-        /* Exact offsets in SVMNodePrincipledBsdfData (46 uints) */
-        float ior = max(svm_load_in_f(stack, nodes.v[offset + 1]), 1e-4);
-        float rough = saturatef(svm_load_in_f(stack, nodes.v[offset + 2]));
-        float metallic = saturatef(svm_load_in_f(stack, nodes.v[offset + 5]));
-        float trans_w = saturatef(svm_load_in_f(stack, nodes.v[offset + 6]));
-        vec3 base_col = max(svm_load_in_v3(stack, nodes, offset + 8), vec3(0.0));
-        float alpha = saturatef(svm_load_in_f(stack, nodes.v[offset + 11]));
+        float ior = max(svm_load_in_f(nodes.v[offset + 1]), 1e-4);
+        float rough = saturatef(svm_load_in_f(nodes.v[offset + 2]));
+        float metallic = saturatef(svm_load_in_f(nodes.v[offset + 5]));
+        float trans_w = saturatef(svm_load_in_f(nodes.v[offset + 6]));
+        vec3 base_col = max(svm_load_in_v3(nodes, offset + 8), vec3(0.0));
+        float alpha = saturatef(svm_load_in_f(nodes.v[offset + 11]));
         uint n_off = nodes.v[offset + 13] & 0xFFu;
-        vec3 emit_col = svm_load_in_v3(stack, nodes, offset + 22);
-        float emit_str = svm_load_in_f(stack, nodes.v[offset + 25]);
+        vec3 emit_col = svm_load_in_v3(nodes, offset + 22);
+        float emit_str = svm_load_in_f(nodes.v[offset + 25]);
         offset += 46;
 
         if (mw > 0.0) {
-          vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_load_v3(stack, n_off));
+          vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
           if (is_zero_v3(N)) N = sd.N;
           float w = mw;
           if (alpha < 1.0) {
             vec3 tw = vec3(w * (1.0 - alpha));
-            res.transparent_weight += tw;
-            svm_add_closure(res, VK_BSDF_TRANSPARENT, tw, N, 0.0, 1.0);
+            g_svm_transparent_weight += tw;
+            svm_add_closure(VK_BSDF_TRANSPARENT, tw, N, 0.0, 1.0);
             w *= alpha;
           }
           if (emit_str > 0.0) {
-            res.emission += emit_col * emit_str * w;
+            g_svm_emission += emit_col * emit_str * w;
           }
           if (metallic > 1e-5) {
-            svm_add_closure(res, VK_BSDF_GLOSSY, base_col * (metallic * w), N, rough, 1.0);
+            svm_add_closure(VK_BSDF_GLOSSY, base_col * (metallic * w), N, rough, 1.0);
             w *= (1.0 - metallic);
           }
           if (trans_w > 1e-5) {
-            svm_add_closure(res, VK_BSDF_GLASS, base_col * (trans_w * w), N, rough, ior);
+            svm_add_closure(VK_BSDF_GLASS, base_col * (trans_w * w), N, rough, ior);
             w *= (1.0 - trans_w);
           }
           if (w > 1e-5) {
-            svm_add_closure(res, VK_BSDF_DIFFUSE, base_col * w, N, 0.0, 1.0);
+            svm_add_closure(VK_BSDF_DIFFUSE, base_col * w, N, 0.0, 1.0);
           }
         }
       }
       else if (ctype == CLOSURE_BSDF_PHYSICAL_CONDUCTOR || ctype == CLOSURE_BSDF_F82_CONDUCTOR) {
-        vec3 col = clamp(svm_load_in_v3(stack, nodes, offset + 1), vec3(0.0), vec3(1.0));
-        float rough = saturatef(svm_load_in_f(stack, nodes.v[offset + 7]));
+        vec3 col = clamp(svm_load_in_v3(nodes, offset + 1), vec3(0.0), vec3(1.0));
+        float rough = saturatef(svm_load_in_f(nodes.v[offset + 7]));
         offset += 13;
         if (mw > 0.0) {
-          svm_add_closure(res, VK_BSDF_GLOSSY, col * mw, sd.N, rough, 1.0);
+          svm_add_closure(VK_BSDF_GLOSSY, col * mw, sd.N, rough, 1.0);
         }
       }
-      else if (ctype == CLOSURE_BSDF_HAIR_CHIANG_ID || ctype == CLOSURE_BSDF_HAIR_HUANG_ID) {
-        offset += 26;
-      }
-      else if (ctype == CLOSURE_BSDF_DIFFUSE_TOON_ID || ctype == CLOSURE_BSDF_GLOSSY_TOON_ID) {
-        offset += 3;
-      }
-      else if (ctype == CLOSURE_BSDF_RAY_PORTAL_ID || ctype == CLOSURE_BSDF_HAIR_REFLECTION_ID ||
-               ctype == CLOSURE_BSDF_HAIR_TRANSMISSION_ID)
-      {
-        offset += 4;
-      }
-      else if (ctype == CLOSURE_BSSRDF_BURLEY_ID || ctype == CLOSURE_BSSRDF_RANDOM_WALK_ID ||
-               ctype == CLOSURE_BSSRDF_RANDOM_WALK_LEGACY_ID ||
-               ctype == CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID)
-      {
-        offset += 8;
-      }
       else {
-        offset += 2;
+        offset += svm_bsdf_payload_uints(ctype);
       }
+#endif
+      break;
     }
-    else if (node_type == NODE_VALUE_F || node_type == NODE_VALUE_F_DERIVATIVE) {
+    case NODE_VALUE_F:
+    case NODE_VALUE_F_DERIVATIVE: {
       float val = uintBitsToFloat(nodes.v[offset + 0]);
       uint out_off = nodes.v[offset + 1] & 0xFFu;
       offset += 2;
-      svm_store_f(stack, out_off, val);
+      svm_stack_set(out_off, val);
+      break;
     }
-    else if (node_type == NODE_VALUE_V || node_type == NODE_VALUE_V_DERIVATIVE) {
+    case NODE_VALUE_V:
+    case NODE_VALUE_V_DERIVATIVE: {
       uint out_off = nodes.v[offset + 0] & 0xFFu;
       vec3 val = vec3(uintBitsToFloat(nodes.v[offset + 1]),
                       uintBitsToFloat(nodes.v[offset + 2]),
                       uintBitsToFloat(nodes.v[offset + 3]));
       offset += 4;
-      svm_store_v3(stack, out_off, val);
+      svm_stack_set3(out_off, val);
+      break;
     }
-    else if (node_type == NODE_GEOMETRY || node_type == NODE_GEOMETRY_DERIVATIVE) {
+    case NODE_GEOMETRY:
+    case NODE_GEOMETRY_DERIVATIVE: {
       uint u0 = nodes.v[offset + 0];
       uint gtype = u0 & 0xFFu;
       uint out_off = (u0 >> 24u) & 0xFFu;
       offset += 2;
-      vec3 data = vec3(0.0);
-      if (gtype == 0u) data = sd.P;
-      else if (gtype == 1u) data = sd.N;
+      vec3 data = sd.P;
+      if (gtype == 1u) data = sd.N;
       else if (gtype == 2u) { vec3 T, B; make_orthonormals(sd.N, T, B); data = T; }
       else if (gtype == 3u) data = sd.wi;
       else if (gtype == 4u) data = sd.Ng;
       else if (gtype == 5u) data = vec3(sd.u, sd.v, 0.0);
-      svm_store_v3(stack, out_off, data);
+      svm_stack_set3(out_off, data);
+      break;
     }
-    else if (node_type == NODE_TEX_COORD || node_type == NODE_TEX_COORD_DERIVATIVE) {
+    case NODE_TEX_COORD:
+    case NODE_TEX_COORD_DERIVATIVE: {
       uint u0 = nodes.v[offset + 0];
       uint ttype = u0 & 0xFFu;
       uint out_off = (u0 >> 24u) & 0xFFu;
       offset += 2;
-      vec3 data = vec3(0.0);
+      vec3 data = sd.P;
       if (ttype == 0u) {
-        data = object_inverse_norm(sd, sd.N);
+        data = object_inverse_norm(sd.object, sd.N);
       }
       else if (ttype == 1u) {
-        data = object_inverse_pos(sd, sd.P);
+        data = object_inverse_pos(sd.object, sd.P);
       }
       else if (ttype == 2u) {
-        /* NODE_TEXCO_OBJECT_WITH_TRANSFORM: followed by 12-uint PackedTransform */
         vec4 r0 = vec4(uintBitsToFloat(nodes.v[offset + 0]), uintBitsToFloat(nodes.v[offset + 1]),
                        uintBitsToFloat(nodes.v[offset + 2]), uintBitsToFloat(nodes.v[offset + 3]));
         vec4 r1 = vec4(uintBitsToFloat(nodes.v[offset + 4]), uintBitsToFloat(nodes.v[offset + 5]),
@@ -852,25 +929,24 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag, out
       else if (ttype == 5u) {
         data = (sd.object != OBJECT_NONE) ? -reflect(sd.wi, sd.N) : sd.wi;
       }
-      else {
-        data = sd.P;
-      }
-      svm_store_v3(stack, out_off, data);
+      svm_stack_set3(out_off, data);
+      break;
     }
-    else if (node_type == NODE_ATTR || node_type == NODE_ATTR_DERIVATIVE) {
+    case NODE_ATTR:
+    case NODE_ATTR_DERIVATIVE: {
       int attr_id = int(nodes.v[offset + 0]);
-      vec3 missing = svm_load_in_v3(stack, nodes, offset + 1);
-      float missing_a = svm_load_in_f(stack, nodes.v[offset + 4]);
+      vec3 missing = svm_load_in_v3(nodes, offset + 1);
+      float missing_a = svm_load_in_f(nodes.v[offset + 4]);
       uint u5 = nodes.v[offset + 5];
       uint out_off = u5 & 0xFFu;
       uint out_type = (u5 >> 8u) & 0xFFu;
       offset += 7;
 
       vec3 aval;
-      bool found = find_triangle_attribute(sd, attr_id, aval);
+      bool found = find_triangle_attribute(sd.object, sd.prim, sd.u, sd.v, attr_id, aval);
       if (!found) {
         if (attr_id == ATTR_STD_GENERATED) {
-          aval = object_inverse_pos(sd, sd.P);
+          aval = object_inverse_pos(sd.object, sd.P);
         }
         else if (out_type == 2u) {
           aval = vec3(missing_a);
@@ -880,63 +956,72 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag, out
         }
       }
       if (out_type == 0u) {
-        svm_store_v3(stack, out_off, aval);
+        svm_stack_set3(out_off, aval);
       }
       else {
-        svm_store_f(stack, out_off, average_v3(aval));
+        svm_stack_set(out_off, average_v3(aval));
       }
+      break;
     }
-    else if (node_type == NODE_TEX_CHECKER) {
-      vec3 col1 = svm_load_in_v3(stack, nodes, offset + 0);
-      vec3 col2 = svm_load_in_v3(stack, nodes, offset + 3);
-      float scale = svm_load_in_f(stack, nodes.v[offset + 6]);
+    case NODE_TEX_CHECKER: {
+      vec3 col1 = svm_load_in_v3(nodes, offset + 0);
+      vec3 col2 = svm_load_in_v3(nodes, offset + 3);
+      float scale = svm_load_in_f(nodes.v[offset + 6]);
       uint u7 = nodes.v[offset + 7];
       uint co_off = u7 & 0xFFu;
       uint col_off = (u7 >> 8u) & 0xFFu;
       uint fac_off = (u7 >> 16u) & 0xFFu;
       offset += 8;
 
-      vec3 co = (co_off < SVM_STACK_SIZE) ? svm_load_v3(stack, co_off) : sd.P;
+      vec3 co = (co_off < SVM_STACK_SIZE) ? svm_stack_get3(co_off) : sd.P;
       float f = svm_checker(co * scale);
       if (col_off != SVM_STACK_INVALID) {
-        svm_store_v3(stack, col_off, (f == 1.0) ? col1 : col2);
+        svm_stack_set3(col_off, (f == 1.0) ? col1 : col2);
       }
       if (fac_off != SVM_STACK_INVALID) {
-        svm_store_f(stack, fac_off, f);
+        svm_stack_set(fac_off, f);
       }
+      break;
     }
-    else if (node_type == NODE_TEX_NOISE) {
-      float scale = svm_load_in_f(stack, nodes.v[offset + 4]);
-      float detail = svm_load_in_f(stack, nodes.v[offset + 5]);
-      float rough = svm_load_in_f(stack, nodes.v[offset + 6]);
-      float lac = svm_load_in_f(stack, nodes.v[offset + 7]);
+    case NODE_TEX_NOISE: {
+      float scale = svm_load_in_f(nodes.v[offset + 4]);
+      float detail = svm_load_in_f(nodes.v[offset + 5]);
+      float rough = svm_load_in_f(nodes.v[offset + 6]);
+      float lac = svm_load_in_f(nodes.v[offset + 7]);
       uint u11 = nodes.v[offset + 11];
       uint vec_off = u11 & 0xFFu;
       uint val_off = (u11 >> 8u) & 0xFFu;
       uint col_off = (u11 >> 16u) & 0xFFu;
       offset += 12;
 
-      vec3 p = ((vec_off < SVM_STACK_SIZE) ? svm_load_v3(stack, vec_off) : sd.P) * scale;
-      float v0 = fbm_noise_3d(p, detail, rough, lac);
+      vec3 p = ((vec_off < SVM_STACK_SIZE) ? svm_stack_get3(vec_off) : sd.P) * scale;
+      int nch = (col_off != SVM_STACK_INVALID) ? 3 : 1;
+      vec3 nres = vec3(0.0);
+      for (int ch = 0; ch < nch; ++ch) {
+        vec3 sp = (ch == 0) ? p : ((ch == 1) ? (p + vec3(13.7, -7.3, 5.1)) :
+                                               (p + vec3(-4.9, 19.3, -11.7)));
+        float nv = fbm_noise_3d(sp, detail, rough, lac);
+        if (ch == 0) nres.x = nv;
+        else if (ch == 1) nres.y = nv;
+        else nres.z = nv;
+      }
       if (val_off != SVM_STACK_INVALID) {
-        svm_store_f(stack, val_off, v0);
+        svm_stack_set(val_off, nres.x);
       }
       if (col_off != SVM_STACK_INVALID) {
-        float v1 = fbm_noise_3d(p + vec3(13.7, -7.3, 5.1), detail, rough, lac);
-        float v2 = fbm_noise_3d(p + vec3(-4.9, 19.3, -11.7), detail, rough, lac);
-        svm_store_v3(stack, col_off, vec3(v0, v1, v2));
+        svm_stack_set3(col_off, nres);
       }
+      break;
     }
-    else if (node_type == NODE_TEX_SKY) {
+    case NODE_TEX_SKY: {
       uint sky_type = nodes.v[offset + 0];
       uint u1 = nodes.v[offset + 1];
       uint dir_off = u1 & 0xFFu;
       uint out_off = (u1 >> 8u) & 0xFFu;
       offset += 2;
 
-      vec3 dir = (dir_off < SVM_STACK_SIZE) ? safe_normalize(svm_load_v3(stack, dir_off)) : sd.P;
+      vec3 dir = (dir_off < SVM_STACK_SIZE) ? safe_normalize(svm_stack_get3(dir_off)) : sd.P;
       if (sky_type == 0u || sky_type == 1u) {
-        /* Preetham or Hosek-Wilkie (32 uints payload) */
         float sunphi = uintBitsToFloat(nodes.v[offset + 0]);
         float suntheta = uintBitsToFloat(nodes.v[offset + 1]);
         float rad_x = uintBitsToFloat(nodes.v[offset + 2]);
@@ -948,13 +1033,11 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag, out
         vec3 xyz = vec3(rad_x * sky_hosek_channel(nodes, offset + 5, theta, gamma),
                         rad_y * sky_hosek_channel(nodes, offset + 14, theta, gamma),
                         rad_z * sky_hosek_channel(nodes, offset + 23, theta, gamma));
-        /* Hosek uses CIE XYZ directly, scaled by 2*pi/683 in Cycles */
         vec3 rgb = xyz_to_rgb_clamped(xyz * (M_2PI_F / 683.0));
         offset += 32;
-        svm_store_v3(stack, out_off, rgb);
+        svm_stack_set3(out_off, rgb);
       }
       else {
-        /* Nishita sky (12 uints payload) */
         vec3 bottom = vec3(uintBitsToFloat(nodes.v[offset + 0]),
                            uintBitsToFloat(nodes.v[offset + 1]),
                            uintBitsToFloat(nodes.v[offset + 2]));
@@ -962,40 +1045,37 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag, out
                         uintBitsToFloat(nodes.v[offset + 4]),
                         uintBitsToFloat(nodes.v[offset + 5]));
         offset += 12;
-        svm_store_v3(stack, out_off, mix(bottom, top, saturatef(dir.z)));
+        svm_stack_set3(out_off, mix(bottom, top, saturatef(dir.z)));
       }
+      break;
     }
-    else if (node_type == NODE_CONVERT || node_type == NODE_CONVERT_DERIVATIVE) {
+    case NODE_CONVERT:
+    case NODE_CONVERT_DERIVATIVE: {
       uint ctype = nodes.v[offset + 0];
       uint u1 = nodes.v[offset + 1];
       uint from_off = u1 & 0xFFu;
       uint to_off = (u1 >> 8u) & 0xFFu;
       offset += 2;
-      if (ctype == 0u || ctype == 6u) {
-        /* FV / IF */
-        float f = stack[from_off];
-        if (ctype == 0u) svm_store_v3(stack, to_off, vec3(f));
-        else svm_store_f(stack, to_off, float(floatBitsToInt(f)));
+      if (ctype == 0u) {
+        svm_stack_set3(to_off, vec3(svm_stack_get(from_off)));
       }
       else if (ctype == 2u) {
-        /* CF: color to float luminance */
-        vec3 c = svm_load_v3(stack, from_off);
-        svm_store_f(stack, to_off, dot(params.data.film.rgb_to_y.xyz, c));
+        svm_stack_set(to_off, dot(params.data.film.rgb_to_y.xyz, svm_stack_get3(from_off)));
       }
       else if (ctype == 4u) {
-        /* VF: vector to float average */
-        vec3 c = svm_load_v3(stack, from_off);
-        svm_store_f(stack, to_off, average_v3(c));
+        svm_stack_set(to_off, average_v3(svm_stack_get3(from_off)));
       }
       else {
-        svm_store_f(stack, to_off, stack[from_off]);
+        svm_stack_set(to_off, svm_stack_get(from_off));
       }
+      break;
     }
-    else if (node_type == NODE_MIX || node_type == NODE_MIX_COLOR) {
+    case NODE_MIX:
+    case NODE_MIX_COLOR: {
       uint mtype = nodes.v[offset + 0];
-      vec3 c1 = svm_load_in_v3(stack, nodes, offset + 1);
-      vec3 c2 = svm_load_in_v3(stack, nodes, offset + 4);
-      float fac = svm_load_in_f(stack, nodes.v[offset + 7]);
+      vec3 c1 = svm_load_in_v3(nodes, offset + 1);
+      vec3 c2 = svm_load_in_v3(nodes, offset + 4);
+      float fac = svm_load_in_f(nodes.v[offset + 7]);
       uint u8 = nodes.v[offset + 8];
       offset += 9;
       uint out_off = (node_type == NODE_MIX) ? (u8 & 0xFFu) : ((u8 >> 16u) & 0xFFu);
@@ -1004,35 +1084,38 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag, out
       if (mtype == 1u) out_c = c1 + c2 * t;
       else if (mtype == 2u) out_c = mix(c1, c1 * c2, t);
       else if (mtype == 3u) out_c = c1 - c2 * t;
-      svm_store_v3(stack, out_off, out_c);
+      svm_stack_set3(out_off, out_c);
+      break;
     }
-    else if (node_type == NODE_MIX_FLOAT) {
-      float fac = svm_load_in_f(stack, nodes.v[offset + 0]);
-      float a = svm_load_in_f(stack, nodes.v[offset + 1]);
-      float b = svm_load_in_f(stack, nodes.v[offset + 2]);
+    case NODE_MIX_FLOAT: {
+      float fac = svm_load_in_f(nodes.v[offset + 0]);
+      float a = svm_load_in_f(nodes.v[offset + 1]);
+      float b = svm_load_in_f(nodes.v[offset + 2]);
       uint u3 = nodes.v[offset + 3];
       uint use_clamp = u3 & 0xFFu;
       uint out_off = (u3 >> 8u) & 0xFFu;
       offset += 4;
       float t = (use_clamp != 0u) ? clamp(fac, 0.0, 1.0) : fac;
-      svm_store_f(stack, out_off, mix(a, b, t));
+      svm_stack_set(out_off, mix(a, b, t));
+      break;
     }
-    else if (node_type == NODE_MIX_VECTOR) {
-      vec3 a = svm_load_in_v3(stack, nodes, offset + 0);
-      vec3 b = svm_load_in_v3(stack, nodes, offset + 3);
-      float fac = svm_load_in_f(stack, nodes.v[offset + 6]);
+    case NODE_MIX_VECTOR: {
+      vec3 a = svm_load_in_v3(nodes, offset + 0);
+      vec3 b = svm_load_in_v3(nodes, offset + 3);
+      float fac = svm_load_in_f(nodes.v[offset + 6]);
       uint u7 = nodes.v[offset + 7];
       uint use_clamp = u7 & 0xFFu;
       uint out_off = (u7 >> 8u) & 0xFFu;
       offset += 8;
       float t = (use_clamp != 0u) ? clamp(fac, 0.0, 1.0) : fac;
-      svm_store_v3(stack, out_off, mix(a, b, t));
+      svm_stack_set3(out_off, mix(a, b, t));
+      break;
     }
-    else if (node_type == NODE_MATH) {
+    case NODE_MATH: {
       uint mtype = nodes.v[offset + 0];
-      float a = svm_load_in_f(stack, nodes.v[offset + 1]);
-      float b = svm_load_in_f(stack, nodes.v[offset + 2]);
-      float c = svm_load_in_f(stack, nodes.v[offset + 3]);
+      float a = svm_load_in_f(nodes.v[offset + 1]);
+      float b = svm_load_in_f(nodes.v[offset + 2]);
+      float c = svm_load_in_f(nodes.v[offset + 3]);
       uint out_off = nodes.v[offset + 4] & 0xFFu;
       offset += 5;
       float r = a;
@@ -1045,37 +1128,41 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag, out
       else if (mtype == 13u) r = max(a, b);
       else if (mtype == 18u) r = abs(a);
       else if (mtype == 36u) r = a * b + c;
-      svm_store_f(stack, out_off, r);
+      svm_stack_set(out_off, r);
+      break;
     }
-    else if (node_type == NODE_CLAMP) {
-      float mn = svm_load_in_f(stack, nodes.v[offset + 1]);
-      float mx = svm_load_in_f(stack, nodes.v[offset + 2]);
-      float val = svm_load_in_f(stack, nodes.v[offset + 3]);
+    case NODE_CLAMP: {
+      float mn = svm_load_in_f(nodes.v[offset + 1]);
+      float mx = svm_load_in_f(nodes.v[offset + 2]);
+      float val = svm_load_in_f(nodes.v[offset + 3]);
       uint out_off = nodes.v[offset + 4] & 0xFFu;
       offset += 5;
-      svm_store_f(stack, out_off, clamp(val, min(mn, mx), max(mn, mx)));
+      svm_stack_set(out_off, clamp(val, min(mn, mx), max(mn, mx)));
+      break;
     }
-    else if (node_type == NODE_INVERT) {
-      vec3 col = svm_load_in_v3(stack, nodes, offset + 0);
-      float fac = svm_load_in_f(stack, nodes.v[offset + 3]);
+    case NODE_INVERT: {
+      vec3 col = svm_load_in_v3(nodes, offset + 0);
+      float fac = svm_load_in_f(nodes.v[offset + 3]);
       uint out_off = nodes.v[offset + 4] & 0xFFu;
       offset += 5;
-      svm_store_v3(stack, out_off, mix(col, vec3(1.0) - col, fac));
+      svm_stack_set3(out_off, mix(col, vec3(1.0) - col, fac));
+      break;
     }
-    else if (node_type == NODE_GAMMA) {
-      vec3 col = svm_load_in_v3(stack, nodes, offset + 0);
-      float g = svm_load_in_f(stack, nodes.v[offset + 3]);
+    case NODE_GAMMA: {
+      vec3 col = svm_load_in_v3(nodes, offset + 0);
+      float g = svm_load_in_f(nodes.v[offset + 3]);
       uint out_off = nodes.v[offset + 4] & 0xFFu;
       offset += 5;
-      svm_store_v3(stack, out_off, pow(max(col, vec3(0.0)), vec3(g)));
+      svm_stack_set3(out_off, pow(max(col, vec3(0.0)), vec3(g)));
+      break;
     }
-    else if (node_type == NODE_FRESNEL) {
-      float ior = max(svm_load_in_f(stack, nodes.v[offset + 0]), 1e-5);
+    case NODE_FRESNEL: {
+      float ior = max(svm_load_in_f(nodes.v[offset + 0]), 1e-5);
       uint u1 = nodes.v[offset + 1];
       uint n_off = u1 & 0xFFu;
       uint out_off = (u1 >> 8u) & 0xFFu;
       offset += 2;
-      vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_load_v3(stack, n_off));
+      vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
       float eta = sd.backfacing ? (1.0 / ior) : ior;
       float c = abs(dot(sd.wi, N));
       float g2 = eta * eta - 1.0 + c * c;
@@ -1086,42 +1173,49 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag, out
         float B = (c * (g + c) - 1.0) / (c * (g - c) + 1.0);
         f = 0.5 * A * A * (1.0 + B * B);
       }
-      svm_store_f(stack, out_off, f);
+      svm_stack_set(out_off, f);
+      break;
     }
-    else if (node_type == NODE_SEPARATE_VECTOR || node_type == NODE_SEPARATE_VECTOR_DERIVATIVE) {
-      vec3 v = svm_load_in_v3(stack, nodes, offset + 0);
+    case NODE_SEPARATE_VECTOR:
+    case NODE_SEPARATE_VECTOR_DERIVATIVE: {
+      vec3 v = svm_load_in_v3(nodes, offset + 0);
       uint u3 = nodes.v[offset + 3];
       uint idx = u3 & 0xFFu;
       uint out_off = (u3 >> 8u) & 0xFFu;
       offset += 4;
       float comp = (idx == 0u) ? v.x : ((idx == 1u) ? v.y : v.z);
-      svm_store_f(stack, out_off, comp);
+      svm_stack_set(out_off, comp);
+      break;
     }
-    else if (node_type == NODE_COMBINE_VECTOR || node_type == NODE_COMBINE_VECTOR_DERIVATIVE) {
-      float val = svm_load_in_f(stack, nodes.v[offset + 0]);
+    case NODE_COMBINE_VECTOR:
+    case NODE_COMBINE_VECTOR_DERIVATIVE: {
+      float val = svm_load_in_f(nodes.v[offset + 0]);
       uint u1 = nodes.v[offset + 1];
       uint idx = u1 & 0xFFu;
       uint out_off = (u1 >> 8u) & 0xFFu;
       offset += 2;
-      svm_store_f(stack, out_off + idx, val);
+      svm_stack_set(out_off + idx, val);
+      break;
     }
-    else if (node_type == NODE_SEPARATE_COLOR) {
-      vec3 col = svm_load_in_v3(stack, nodes, offset + 1);
+    case NODE_SEPARATE_COLOR: {
+      vec3 col = svm_load_in_v3(nodes, offset + 1);
       uint u4 = nodes.v[offset + 4];
       offset += 5;
-      svm_store_f(stack, u4 & 0xFFu, col.r);
-      svm_store_f(stack, (u4 >> 8u) & 0xFFu, col.g);
-      svm_store_f(stack, (u4 >> 16u) & 0xFFu, col.b);
+      svm_stack_set(u4 & 0xFFu, col.r);
+      svm_stack_set((u4 >> 8u) & 0xFFu, col.g);
+      svm_stack_set((u4 >> 16u) & 0xFFu, col.b);
+      break;
     }
-    else if (node_type == NODE_COMBINE_COLOR) {
-      float r = svm_load_in_f(stack, nodes.v[offset + 1]);
-      float g = svm_load_in_f(stack, nodes.v[offset + 2]);
-      float b = svm_load_in_f(stack, nodes.v[offset + 3]);
+    case NODE_COMBINE_COLOR: {
+      float r = svm_load_in_f(nodes.v[offset + 1]);
+      float g = svm_load_in_f(nodes.v[offset + 2]);
+      float b = svm_load_in_f(nodes.v[offset + 3]);
       uint out_off = nodes.v[offset + 4] & 0xFFu;
       offset += 5;
-      svm_store_v3(stack, out_off, vec3(r, g, b));
+      svm_stack_set3(out_off, vec3(r, g, b));
+      break;
     }
-    else if (node_type == NODE_LIGHT_PATH) {
+    case NODE_LIGHT_PATH: {
       uint ptype = nodes.v[offset + 0];
       uint out_off = nodes.v[offset + 1] & 0xFFu;
       offset += 2;
@@ -1132,56 +1226,63 @@ void svm_eval_surface(VkShaderData sd, uint path_visibility, uint path_flag, out
       else if (ptype == 3u) val = ((path_visibility & PATH_RAY_VISIBILITY_GLOSSY) != 0u) ? 1.0 : 0.0;
       else if (ptype == 8u) val = sd.backfacing ? 1.0 : 0.0;
       else if (ptype == 9u) val = sd.ray_length;
-      svm_store_f(stack, out_off, val);
+      svm_stack_set(out_off, val);
+      break;
     }
-    else if (node_type == NODE_OBJECT_INFO) {
+    case NODE_OBJECT_INFO: {
       uint itype = nodes.v[offset + 0];
       uint out_off = nodes.v[offset + 1] & 0xFFu;
       offset += 2;
       if (sd.object != OBJECT_NONE) {
         KernelObject kobj = ObjectBuf(params.arrays.objects).v[sd.object];
-        if (itype == 0u) svm_store_v3(stack, out_off, vec3(kobj.tfm[0].w, kobj.tfm[1].w, kobj.tfm[2].w));
-        else if (itype == 1u) svm_store_v3(stack, out_off, kobj.color);
-        else if (itype == 2u) svm_store_f(stack, out_off, kobj.alpha);
-        else if (itype == 3u) svm_store_f(stack, out_off, kobj.pass_id);
-        else if (itype == 5u) svm_store_f(stack, out_off, kobj.random_number);
+        if (itype == 0u) svm_stack_set3(out_off, vec3(kobj.tfm[0].w, kobj.tfm[1].w, kobj.tfm[2].w));
+        else if (itype == 1u) svm_stack_set3(out_off, kobj.color);
+        else if (itype == 2u) svm_stack_set(out_off, kobj.alpha);
+        else if (itype == 3u) svm_stack_set(out_off, kobj.pass_id);
+        else if (itype == 5u) svm_stack_set(out_off, kobj.random_number);
       }
+      break;
     }
-    else if (node_type == NODE_CLOSURE_SET_NORMAL || node_type == NODE_ENTER_BUMP_EVAL ||
-             node_type == NODE_LEAVE_BUMP_EVAL || node_type == NODE_SET_DISPLACEMENT)
-    {
+    case NODE_CLOSURE_SET_NORMAL:
+    case NODE_ENTER_BUMP_EVAL:
+    case NODE_LEAVE_BUMP_EVAL:
+    case NODE_SET_DISPLACEMENT:
       offset += 1;
-    }
-    else if (node_type == NODE_LAYER_WEIGHT) {
+      break;
+    case NODE_LAYER_WEIGHT:
       offset += 3;
-    }
-    else if (node_type == NODE_SET_BUMP || node_type == NODE_DISPLACEMENT) {
+      break;
+    case NODE_SET_BUMP:
+    case NODE_DISPLACEMENT:
       offset += 5;
-    }
-    else if (node_type == NODE_BRIGHTCONTRAST) {
+      break;
+    case NODE_BRIGHTCONTRAST:
       offset += 6;
-    }
-    else if (node_type == NODE_TEX_IMAGE || node_type == NODE_TEX_IMAGE_DERIVATIVE ||
-             node_type == NODE_MIN_MAX)
-    {
+      break;
+    case NODE_TEX_IMAGE:
+    case NODE_TEX_IMAGE_DERIVATIVE:
+    case NODE_MIN_MAX:
       offset += 7;
-    }
-    else if (node_type == NODE_HSV || node_type == NODE_TEX_IMAGE_BOX ||
-             node_type == NODE_TEX_IMAGE_BOX_DERIVATIVE || node_type == NODE_VECTOR_DISPLACEMENT)
-    {
+      break;
+    case NODE_HSV:
+    case NODE_TEX_IMAGE_BOX:
+    case NODE_TEX_IMAGE_BOX_DERIVATIVE:
+    case NODE_VECTOR_DISPLACEMENT:
       offset += 8;
-    }
-    else if (node_type == NODE_VECTOR_MATH || node_type == NODE_VECTOR_MATH_DERIVATIVE) {
+      break;
+    case NODE_VECTOR_MATH:
+    case NODE_VECTOR_MATH_DERIVATIVE:
       offset += 12;
-    }
-    else if (node_type == NODE_TEXTURE_MAPPING || node_type == NODE_TEXTURE_MAPPING_DERIVATIVE) {
+      break;
+    case NODE_TEXTURE_MAPPING:
+    case NODE_TEXTURE_MAPPING_DERIVATIVE:
       offset += 13;
-    }
-    else if (node_type == NODE_MAPPING || node_type == NODE_MAPPING_DERIVATIVE) {
+      break;
+    case NODE_MAPPING:
+    case NODE_MAPPING_DERIVATIVE:
       offset += 14;
-    }
-    else {
-      /* Unknown opcode: stop safely to avoid corrupting offset */
+      break;
+    default:
       return;
     }
   }

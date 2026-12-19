@@ -4,6 +4,7 @@
 
 #version 460
 
+#define SVM_NO_SURFACE_BSDF
 #include "light.glsl"
 #include "state.glsl"
 #include "svm.glsl"
@@ -68,9 +69,8 @@ void main()
     }
   }
 
-  VkSvmResult svm_res;
-  svm_eval_surface(sd, PATH_RAY_VISIBILITY_NONE, PATH_RAY_EMISSION, svm_res);
-  vec3 eval = is_background ? svm_res.background : svm_res.emission;
+  svm_eval_surface(sd, PATH_RAY_VISIBILITY_NONE, PATH_RAY_EMISSION);
+  vec3 eval = is_background ? g_svm_background : g_svm_emission;
 
   if (reduce_max_v3(eval) <= 0.0) {
     integrator_shadow_path_terminate(sh, DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE);
