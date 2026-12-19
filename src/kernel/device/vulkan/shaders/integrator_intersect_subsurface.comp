@@ -1,0 +1,469 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+#extension GL_EXT_ray_query : require
+
+#include "bvh2.glsl"
+#include "rng.glsl"
+#include "state.glsl"
+
+layout(set = 0, binding = 1) uniform accelerationStructureEXT vk_tlas;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const int BSSRDF_MAX_BOUNCES = 256;
+const int SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL = 9;
+const float VOLUME_THROUGHPUT_EPSILON = 1e-6;
+
+void subsurface_random_walk_remap_legacy(
+    float albedo, float d, float g, out float sigma_t, out float alpha)
+{
+  float g2 = g * g;
+  float g3 = g2 * g;
+  float g4 = g3 * g;
+  float g5 = g4 * g;
+  float g6 = g5 * g;
+  float g7 = g6 * g;
+
+  float A = 1.8260523782 + -1.28451056436 * g + -1.79904629312 * g2 + 9.19393289202 * g3 +
+            -22.8215585862 * g4 + 32.0234874259 * g5 + -23.6264803333 * g6 + 7.21067002658 * g7;
+  float B = 4.98511194385 +
+            0.127355959438 * exp(31.1491581433 * g + -201.847017512 * g2 + 841.576016723 * g3 +
+                                 -2018.09288505 * g4 + 2731.71560286 * g5 + -1935.41424244 * g6 +
+                                 559.009054474 * g7);
+  float C = 1.09686102424 + -0.394704063468 * g + 1.05258115941 * g2 + -8.83963712726 * g3 +
+            28.8643230661 * g4 + -46.8802913581 * g5 + 38.5402837518 * g6 + -12.7181042538 * g7;
+  float D = 0.496310210422 + 0.360146581622 * g + -2.15139309747 * g2 + 17.8896899217 * g3 +
+            -55.2984010333 * g4 + 82.065982243 * g5 + -58.5106008578 * g6 + 15.8478295021 * g7;
+  float E = 4.23190299701 +
+            0.00310603949088 * exp(76.7316253952 * g + -594.356773233 * g2 + 2448.8834203 * g3 +
+                                   -5576.68528998 * g4 + 7116.60171912 * g5 +
+                                   -4763.54467887 * g6 + 1303.5318055 * g7);
+  float F = 2.40602999408 + -2.51814844609 * g + 9.18494908356 * g2 + -79.2191708682 * g3 +
+            259.082868209 * g4 + -403.613804597 * g5 + 302.85712436 * g6 + -87.4370473567 * g7;
+
+  float blend = pow(max(albedo, 0.0), 0.25);
+  alpha = (1.0 - blend) * A * pow(max(atan(B * albedo), 0.0), C) +
+          blend * D * pow(max(atan(E * albedo), 0.0), F);
+  alpha = clamp(alpha, 0.0, 0.999999);
+
+  float sigma_t_prime = 1.0 / max(d, 1e-16);
+  sigma_t = sigma_t_prime / max(1.0 - g, 1e-6);
+}
+
+void subsurface_random_walk_remap_vdh(
+    vec3 color, vec3 radius, float g, out vec3 sigma_t, out vec3 alpha)
+{
+  vec3 sq_inner = 4.20863 * color -
+                  sqrt(max(9.59217 + 41.6808 * color + 17.7126 * color * color, vec3(0.0))) +
+                  4.09712;
+  vec3 s_sq = sq_inner * sq_inner;
+  alpha = clamp((vec3(1.0) - s_sq) / max(vec3(1.0) - g * s_sq, vec3(1e-7)),
+                vec3(0.0),
+                vec3(0.999999));
+  sigma_t = 1.0 / max(radius, vec3(1e-16));
+}
+
+void subsurface_random_walk_coefficients(vec3 albedo,
+                                         vec3 radius,
+                                         float anisotropy,
+                                         bool van_de_hulst,
+                                         out vec3 sigma_t,
+                                         out vec3 alpha,
+                                         inout vec3 throughput)
+{
+  if (van_de_hulst) {
+    subsurface_random_walk_remap_vdh(albedo, radius, anisotropy, sigma_t, alpha);
+  }
+  else {
+    subsurface_random_walk_remap_legacy(albedo.x, radius.x, anisotropy, sigma_t.x, alpha.x);
+    subsurface_random_walk_remap_legacy(albedo.y, radius.y, anisotropy, sigma_t.y, alpha.y);
+    subsurface_random_walk_remap_legacy(albedo.z, radius.z, anisotropy, sigma_t.z, alpha.z);
+  }
+
+  throughput = vec3((albedo.x > 0.0) ? (throughput.x / albedo.x) : 0.0,
+                    (albedo.y > 0.0) ? (throughput.y / albedo.y) : 0.0,
+                    (albedo.z > 0.0) ? (throughput.z / albedo.z) : 0.0);
+
+  const float min_alpha = 0.2;
+  if (alpha.x < min_alpha) {
+    throughput.x *= alpha.x / min_alpha;
+    alpha.x = min_alpha;
+  }
+  if (alpha.y < min_alpha) {
+    throughput.y *= alpha.y / min_alpha;
+    alpha.y = min_alpha;
+  }
+  if (alpha.z < min_alpha) {
+    throughput.z *= alpha.z / min_alpha;
+    alpha.z = min_alpha;
+  }
+}
+
+float eval_phase_dwivedi(float v, float phase_log, float cos_theta)
+{
+  return 1.0 / max((v - cos_theta) * phase_log, 1e-12);
+}
+
+float sample_phase_dwivedi(float v, float phase_log, float rand_u)
+{
+  return v - (v + 1.0) * exp(-rand_u * phase_log);
+}
+
+float diffusion_length_dwivedi(float alpha)
+{
+  float expo = 2.44294 - 0.0215813 * alpha + 0.578637 / max(alpha, 1e-6);
+  float p = pow(clamp(alpha, 0.0, 0.999999), expo);
+  return 1.0 / max(sqrt(max(1.0 - p, 0.0)), 1e-6);
+}
+
+vec3 direction_from_cosine(vec3 D, float cos_theta, float randv)
+{
+  float phi = M_2PI_F * randv;
+  float sin_theta = sin_from_cos(cos_theta);
+  vec3 dir = vec3(sin_theta * cos(phi), sin_theta * sin(phi), cos_theta);
+  vec3 T, B;
+  make_orthonormals(D, T, B);
+  return normalize(dir.x * T + dir.y * B + dir.z * D);
+}
+
+float phase_henyey_greenstein(float cos_theta, float g)
+{
+  if (abs(g) < 1e-3) {
+    return 1.0 / M_4PI_F;
+  }
+  float fac = max(1.0 + g * (g - 2.0 * cos_theta), 1e-7);
+  return (1.0 - g * g) / (M_4PI_F * fac * sqrt(fac));
+}
+
+vec3 phase_henyey_greenstein_sample(vec3 D, float g, vec2 rand, out float pdf)
+{
+  float cos_theta = 1.0 - 2.0 * rand.x;
+  if (abs(g) >= 1e-3) {
+    float k = (1.0 - g * g) / max(1.0 - g * cos_theta, 1e-7);
+    cos_theta = clamp((1.0 + g * g - k * k) / (2.0 * g), -1.0, 1.0);
+  }
+  pdf = phase_henyey_greenstein(cos_theta, g);
+  return direction_from_cosine(D, cos_theta, rand.y);
+}
+
+int volume_sample_channel(vec3 albedo, vec3 throughput, inout float rand_u, out vec3 pdf)
+{
+  vec3 weights = abs(throughput * albedo);
+  float sum_w = reduce_add_v3(weights);
+  pdf = ((1.0 - sum_w) < 1.0) ? (weights / sum_w) : vec3(1.0 / 3.0);
+
+  if (rand_u < pdf.x) {
+    rand_u /= max(pdf.x, 1e-7);
+    return 0;
+  }
+  if (rand_u < pdf.x + pdf.y) {
+    rand_u = (rand_u - pdf.x) / max(pdf.y, 1e-7);
+    return 1;
+  }
+  return 2;
+}
+
+vec3 subsurface_random_walk_pdf(vec3 sigma_t, float t, bool hit, out vec3 transmittance)
+{
+  transmittance = exp(-sigma_t * t);
+  return hit ? transmittance : (sigma_t * transmittance);
+}
+
+bool sss_intersect_local(vec3 ray_P,
+                         vec3 ray_D,
+                         float ray_tmin,
+                         float ray_tmax,
+                         int local_object,
+                         int self_prim,
+                         out BvhIntersection isect)
+{
+  isect.t = ray_tmax;
+  isect.u = 0.0;
+  isect.v = 0.0;
+  isect.prim = PRIM_NONE;
+  isect.object = OBJECT_NONE;
+  isect.type = PRIMITIVE_NONE;
+
+  if (params.data_ext.integrator.bvh_use_hwrt != 0u) {
+    if (ray_tmin >= ray_tmax) {
+      return false;
+    }
+    U32Buf prim_off_buf = U32Buf(params.arrays.object_prim_offset);
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, vk_tlas, 0u, 0xFFu, ray_P, ray_tmin, ray_D, ray_tmax);
+    while (rayQueryProceedEXT(rq)) {
+      if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+        int cand_obj = rayQueryGetIntersectionInstanceIdEXT(rq, false);
+        if (cand_obj != local_object) {
+          continue;
+        }
+        int cand_prim = int(prim_off_buf.v[cand_obj]) +
+                        rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+        if (self_prim != PRIM_NONE && cand_prim == self_prim) {
+          continue;
+        }
+        rayQueryConfirmIntersectionEXT(rq);
+      }
+    }
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+      int hit_obj = rayQueryGetIntersectionInstanceIdEXT(rq, true);
+      int hit_prim = int(prim_off_buf.v[hit_obj]) +
+                     rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+      vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+      isect.t = rayQueryGetIntersectionTEXT(rq, true);
+      isect.u = bary.x;
+      isect.v = bary.y;
+      isect.object = hit_obj;
+      isect.prim = hit_prim;
+      isect.type = PRIMITIVE_TRIANGLE;
+      return true;
+    }
+    return false;
+  }
+
+  return bvh2_intersect_local(ray_P, ray_D, ray_tmin, ray_tmax, local_object, self_prim, isect);
+}
+
+void main()
+{
+  uint64_t path_index_ptr = arg_ptr(0);
+  int work_size = arg_int(1);
+
+  int global_index = int(gl_GlobalInvocationID.x);
+  if (global_index >= work_size) {
+    return;
+  }
+
+  int state = (path_index_ptr != 0ul) ? I32Buf(path_index_ptr).v[global_index] : global_index;
+
+  vec3 P = state_get_ray_P(state);
+  vec3 ray_P = P;
+  vec3 ray_D = state_get_ray_D(state);
+  vec3 N = state_get_subsurface_N(state);
+  int object = state_get_isect_object(state);
+  int self_prim = state_get_isect_prim(state);
+
+  vec3 albedo = state_get_subsurface_albedo(state);
+  vec3 radius = state_get_subsurface_radius(state);
+  float anisotropy = state_get_subsurface_anisotropy(state);
+
+  bool van_de_hulst = true;
+  if (anisotropy >= 1.0) {
+    anisotropy -= 2.0;
+    van_de_hulst = (anisotropy < 0.0);
+  }
+  anisotropy = clamp(anisotropy, -0.95, 0.95);
+
+  vec3 sigma_t_org, alpha;
+  vec3 throughput = state_get_throughput(state);
+  subsurface_random_walk_coefficients(
+      albedo, radius, anisotropy, van_de_hulst, sigma_t_org, alpha, throughput);
+  vec3 sigma_s_org = sigma_t_org * alpha;
+
+  float diffusion_length = diffusion_length_dwivedi(reduce_max_v3(alpha));
+  if (diffusion_length <= 1.00001 || reduce_max_v3(throughput) <= 0.0) {
+    integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE);
+    return;
+  }
+  float phase_log = log((diffusion_length + 1.0) / (diffusion_length - 1.0));
+
+  uint orig_rng_offset = state_get_rng_offset(state);
+  uint rng_pixel = state_get_rng_pixel(state) ^ 0xdeadbeefu;
+  uint sample_idx = state_get_sample(state);
+  uint rng_offset = orig_rng_offset;
+
+  vec3 sigma_s_star = sigma_s_org * (1.0 - anisotropy);
+  vec3 sigma_t_star = sigma_t_org - sigma_s_org + sigma_s_star;
+  float anisotropy_org = anisotropy;
+  float guided_fraction_org = 1.0 - max(0.5, pow(abs(anisotropy), 0.125));
+
+  bool hit = false;
+  bool have_opposite_interface = false;
+  float opposite_distance = 0.0;
+  float ray_tmax = FLT_MAX;
+  BvhIntersection ss_isect;
+
+  for (int bounce = 0; bounce < BSSRDF_MAX_BOUNCES; ++bounce) {
+    rng_offset += uint(PRNG_BOUNCE_NUM);
+
+    float cur_aniso = (bounce <= SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL) ? anisotropy_org : 0.0;
+    float cur_guided_frac = (bounce <= SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL) ?
+                                guided_fraction_org :
+                                0.75;
+    vec3 cur_sigma_t = (bounce <= SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL) ? sigma_t_org :
+                                                                             sigma_t_star;
+    vec3 cur_sigma_s = (bounce <= SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL) ? sigma_s_org :
+                                                                             sigma_s_star;
+
+    float rchannel = path_rng_1D(rng_pixel, sample_idx, rng_offset + uint(PRNG_SUBSURFACE_COLOR_CHANNEL));
+    vec3 channel_pdf;
+    int channel = volume_sample_channel(alpha, throughput, rchannel, channel_pdf);
+    float sample_sigma_t = (channel == 0) ? cur_sigma_t.x :
+                           ((channel == 1) ? cur_sigma_t.y : cur_sigma_t.z);
+    float randt = path_rng_1D(rng_pixel, sample_idx, rng_offset + uint(PRNG_SUBSURFACE_SCATTER_DISTANCE));
+
+    float backward_fraction = 0.0;
+    float forward_pdf_factor = 0.0;
+    float forward_stretching = 1.0;
+    float backward_pdf_factor = 0.0;
+    float backward_stretching = 1.0;
+
+    if (bounce > 0) {
+      bool guided = path_rng_1D(rng_pixel, sample_idx, rng_offset + uint(PRNG_SUBSURFACE_GUIDE_STRATEGY)) <
+                    cur_guided_frac;
+      bool guide_backward = false;
+      if (have_opposite_interface) {
+        float x = clamp(dot(ray_P - P, -N), 0.0, opposite_distance);
+        backward_fraction = 1.0 / (1.0 + exp((opposite_distance - 2.0 * x) / diffusion_length));
+        guide_backward = path_rng_1D(
+                             rng_pixel, sample_idx, rng_offset + uint(PRNG_SUBSURFACE_GUIDE_DIRECTION)) <
+                         backward_fraction;
+      }
+
+      vec2 rand_scatter = path_rng_2D(rng_pixel, sample_idx, rng_offset + uint(PRNG_SUBSURFACE_BSDF));
+      float cos_theta;
+      float hg_pdf;
+      if (guided) {
+        cos_theta = sample_phase_dwivedi(diffusion_length, phase_log, rand_scatter.x);
+        if (guide_backward) {
+          cos_theta = -cos_theta;
+        }
+        vec3 newD = direction_from_cosine(N, cos_theta, rand_scatter.y);
+        hg_pdf = phase_henyey_greenstein(dot(ray_D, newD), cur_aniso);
+        ray_D = newD;
+      }
+      else {
+        vec3 newD = phase_henyey_greenstein_sample(ray_D, cur_aniso, rand_scatter, hg_pdf);
+        cos_theta = dot(newD, N);
+        ray_D = newD;
+      }
+
+      forward_pdf_factor = M_1_2PI_F * eval_phase_dwivedi(diffusion_length, phase_log, cos_theta) /
+                           max(hg_pdf, 1e-12);
+      backward_pdf_factor = M_1_2PI_F *
+                            eval_phase_dwivedi(diffusion_length, phase_log, -cos_theta) /
+                            max(hg_pdf, 1e-12);
+      forward_stretching = 1.0 - cos_theta / diffusion_length;
+      backward_stretching = 1.0 + cos_theta / diffusion_length;
+      if (guided) {
+        sample_sigma_t *= guide_backward ? backward_stretching : forward_stretching;
+      }
+    }
+
+    float t = -log(max(1.0 - randt, 1e-7)) / max(sample_sigma_t, 1e-12);
+    if (bounce == 0) {
+      float min_st = min(cur_sigma_t.x, min(cur_sigma_t.y, cur_sigma_t.z));
+      ray_tmax = max(t, 10.0 / max(min_st, 1e-12));
+    }
+    else {
+      ray_tmax = t;
+      self_prim = PRIM_NONE;
+    }
+
+    hit = sss_intersect_local(ray_P, ray_D, 0.0, ray_tmax, object, self_prim, ss_isect);
+    if (hit) {
+      ray_tmax = ss_isect.t;
+    }
+
+    if (bounce == 0) {
+      if (hit) {
+        have_opposite_interface = true;
+        opposite_distance = max(dot(ray_P + ray_tmax * ray_D - P, -N), 0.0);
+      }
+      hit = hit && (ray_tmax < t);
+    }
+
+    if (hit) {
+      t = ray_tmax;
+    }
+
+    ray_P += t * ray_D;
+
+    vec3 transmittance;
+    vec3 pdf = subsurface_random_walk_pdf(cur_sigma_t, t, hit, transmittance);
+    if (bounce > 0) {
+      vec3 dummy_tr;
+      vec3 guided_pdf = subsurface_random_walk_pdf(
+          forward_stretching * cur_sigma_t, t, hit, dummy_tr);
+      if (have_opposite_interface) {
+        vec3 back_pdf = subsurface_random_walk_pdf(
+            backward_stretching * cur_sigma_t, t, hit, dummy_tr);
+        guided_pdf = mix(
+            guided_pdf * forward_pdf_factor, back_pdf * backward_pdf_factor, backward_fraction);
+      }
+      else {
+        guided_pdf *= forward_pdf_factor;
+      }
+      pdf = mix(pdf, guided_pdf, cur_guided_frac);
+    }
+
+    float denom = dot(channel_pdf, pdf);
+    if (denom <= 0.0 || isnan(denom) || isinf(denom)) {
+      hit = false;
+      break;
+    }
+    throughput *= (hit ? transmittance : (cur_sigma_s * transmittance)) / denom;
+
+    if (hit) {
+      break;
+    }
+    if (reduce_max_v3(throughput) < VOLUME_THROUGHPUT_EPSILON) {
+      break;
+    }
+  }
+
+  if (!hit || reduce_max_v3(throughput) <= 0.0 || any(isnan(throughput)) || any(isinf(throughput)))
+  {
+    integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE);
+    return;
+  }
+
+  state_set_throughput(state, throughput);
+
+  /* Flip ray to approach exit point from outside (subsurface.h:204) */
+  ray_P += ray_D * ray_tmax * 2.0;
+  ray_D = -ray_D;
+
+  state_set_ray_P(state, ray_P);
+  state_set_ray_D(state, ray_D);
+  state_set_ray_tmin(state, 0.0);
+  state_set_ray_tmax(state, ray_tmax);
+  state_set_ray_dD(state, 0.0);
+
+  state_set_isect_t(state, ss_isect.t);
+  state_set_isect_u(state, ss_isect.u);
+  state_set_isect_v(state, ss_isect.v);
+  state_set_isect_prim(state, ss_isect.prim);
+  state_set_isect_object(state, ss_isect.object);
+  state_set_isect_type(state, ss_isect.type);
+
+  state_set_rng_offset(state, orig_rng_offset + uint(PRNG_BOUNCE_NUM));
+
+  int shader_id = int(I32Buf(params.arrays.tri_shader).v[ss_isect.prim] & SHADER_MASK);
+  int shader_flags = ShaderBuf(params.arrays.shaders).v[shader_id].flags;
+  uint obj_flags = U32Buf(params.arrays.object_flag).v[ss_isect.object];
+  bool use_caustics = (params.data_ext.integrator.use_caustics != 0) &&
+                      ((obj_flags & SD_OBJECT_CAUSTICS_RECEIVER) != 0u);
+  bool use_raytrace = ((shader_flags & SD_HAS_RAYTRACE) != 0);
+
+  if (use_caustics && !use_raytrace) {
+    integrator_path_next(state,
+                         DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE,
+                         DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE);
+  }
+  else if (use_raytrace) {
+    integrator_path_next_sorted(state,
+                                DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE,
+                                DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE,
+                                uint(shader_id));
+  }
+  else {
+    integrator_path_next_sorted(state,
+                                DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE,
+                                DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE,
+                                uint(shader_id));
+  }
+}

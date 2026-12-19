@@ -1646,4 +1646,67 @@ void light_eval_from_intersection(KernelLight kl,
   }
 }
 
+/* Update light sample with new shading point position for MNEE (src/kernel/light/sample.h:428) */
+void light_sample_update(inout VkLightSample ls, vec3 P, vec3 N, uint path_flag)
+{
+  if (ls.prim < 0 || params.arrays.lights == 0ul) {
+    return;
+  }
+  KernelLight kl = LightBuf(params.arrays.lights).v[ls.prim];
+
+  if (ls.type == LIGHT_POINT || ls.type == LIGHT_SPOT) {
+    ls.D = safe_normalize_len(ls.P - P, ls.t);
+    ls.eval_fac = kl.u[4];
+    float radius = kl.u[3];
+    bool is_sphere = (floatBitsToInt(kl.u[8]) != 0) && (radius > 0.0);
+    bool use_atten = (ls.type == LIGHT_SPOT);
+
+    if (is_sphere) {
+      vec3 dvec = P - kl.co;
+      float d_sq = dot(dvec, dvec);
+      float r_sq = radius * radius;
+      float t_sq = ls.t * ls.t;
+      float jac = 0.5 * abs(d_sq - r_sq - t_sq) / max(radius * ls.t * t_sq, 1e-12);
+
+      float spdf;
+      if (d_sq > r_sq) {
+        float cone = sin_sqr_to_one_minus_cos(r_sq / d_sq);
+        if (ls.type == LIGHT_SPOT) {
+          cone = min(cone, 1.0 - kl.u[9]);
+        }
+        spdf = (cone > 0.0) ? (M_1_2PI_F / cone) : 0.0;
+      }
+      else {
+        bool has_trans = (path_flag & PATH_RAY_MIS_HAD_TRANSMISSION) != 0u;
+        spdf = has_trans ? (M_1_2PI_F * 0.5) : (max(dot(N, ls.D), 0.0) * M_1_PI_F);
+        use_atten = false;
+      }
+      ls.pdf = spdf * jac;
+      ls.Ng = safe_normalize(ls.P - kl.co);
+    }
+    else {
+      ls.pdf = ls.eval_fac * M_4PI_F;
+      ls.Ng = -ls.D;
+    }
+
+    if (use_atten) {
+      ls.eval_fac *= spot_light_attenuation(kl, spot_light_to_local(kl, -ls.D));
+    }
+    ls.pdf *= ls.pdf_selection;
+  }
+  else if (ls.type == LIGHT_AREA) {
+    vec3 lp = kl.co;
+    if (kl.u[12] == 0.0) {
+      area_light_eval_common(kl, P, lp, ls, vec2(0.0), true);
+      ls.P = lp;
+    }
+    else {
+      ls.D = safe_normalize_len(ls.P - P, ls.t);
+      area_light_eval_common(kl, P, lp, ls, vec2(0.0), false);
+      ls.pdf /= max(light_pdf_area_to_solid_angle(ls.Ng, -ls.D, ls.t), 1e-12);
+    }
+    ls.pdf *= ls.pdf_selection;
+  }
+}
+
 #endif /* VULKAN_SHADERS_LIGHT_GLSL */

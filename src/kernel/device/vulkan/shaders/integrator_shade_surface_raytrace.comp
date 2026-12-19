@@ -1,0 +1,13 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+#extension GL_EXT_ray_query : require
+
+#define SVM_SHADER_RAYTRACE
+#define CURRENT_SURFACE_KERNEL DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE
+
+layout(set = 0, binding = 1) uniform accelerationStructureEXT vk_tlas;
+
+#include "shade_surface_common.glsl"

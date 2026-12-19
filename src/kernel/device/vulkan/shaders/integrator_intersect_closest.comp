@@ -189,10 +189,28 @@ void main()
       }
     }
 
-    integrator_path_next_sorted(state,
-                                DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST,
-                                DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE,
-                                uint(shader_id));
+    uint obj_flag = U32Buf(params.arrays.object_flag).v[isect.object];
+    bool use_caustics = (params.data_ext.integrator.use_caustics != 0) &&
+                        ((obj_flag & SD_OBJECT_CAUSTICS_RECEIVER) != 0u);
+    bool use_raytrace = (shader_flags & SD_HAS_RAYTRACE) != 0;
+
+    if (use_caustics && !use_raytrace) {
+      integrator_path_next(state,
+                           DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST,
+                           DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE);
+    }
+    else if (use_raytrace) {
+      integrator_path_next_sorted(state,
+                                  DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST,
+                                  DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE,
+                                  uint(shader_id));
+    }
+    else {
+      integrator_path_next_sorted(state,
+                                  DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST,
+                                  DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE,
+                                  uint(shader_id));
+    }
   }
   else {
     if (skip_lights) {

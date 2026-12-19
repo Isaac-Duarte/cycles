@@ -603,6 +603,129 @@ bool bvh2_intersect_shadow_all(int sh,
   return false;
 }
 
+/* Single-object local BVH2 closest intersection (for SSS random walk, AO only_local, Bevel) */
+bool bvh2_intersect_local(vec3 ray_P,
+                          vec3 ray_D,
+                          float ray_tmin,
+                          float ray_tmax,
+                          int local_object,
+                          int self_prim,
+                          out BvhIntersection isect)
+{
+  isect.t = ray_tmax;
+  isect.u = 0.0;
+  isect.v = 0.0;
+  isect.prim = PRIM_NONE;
+  isect.object = OBJECT_NONE;
+  isect.type = PRIMITIVE_NONE;
+
+  if (params.arrays.bvh_nodes == 0ul || params.arrays.bvh_leaf_nodes == 0ul ||
+      local_object == OBJECT_NONE || ray_tmin >= ray_tmax)
+  {
+    return false;
+  }
+
+  int traversal_stack[BVH_STACK_SIZE];
+  traversal_stack[0] = ENTRYPOINT_SENTINEL;
+  int stack_ptr = 0;
+
+  Vec4Buf bvh_nodes_buf = Vec4Buf(params.arrays.bvh_nodes);
+  Vec4Buf bvh_leaf_buf = Vec4Buf(params.arrays.bvh_leaf_nodes);
+  U32Buf prim_idx_buf = U32Buf(params.arrays.prim_index);
+  U32Buf prim_object_buf = U32Buf(params.arrays.prim_object);
+  U32Buf object_node_buf = U32Buf(params.arrays.object_node);
+  ObjectBuf objects_buf = ObjectBuf(params.arrays.objects);
+  Uvec3Buf tri_vindex_buf = Uvec3Buf(params.arrays.tri_vindex);
+  Vec3Buf tri_verts_buf = Vec3Buf(params.arrays.tri_verts);
+
+  int node_addr = int(object_node_buf.v[local_object]);
+  uint obj_flag = U32Buf(params.arrays.object_flag).v[local_object];
+  bool is_instanced = (obj_flag & SD_OBJECT_TRANSFORM_APPLIED) == 0u;
+  vec3 P = ray_P;
+  vec3 dir = ray_D;
+  if (is_instanced) {
+    KernelObject kobj = objects_buf.v[local_object];
+    P = transform_point(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], ray_P);
+    dir = transform_direction(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], ray_D);
+  }
+  dir = bvh_clamp_direction(dir);
+  vec3 idir = 1.0 / dir;
+  int object = is_instanced ? local_object : OBJECT_NONE;
+
+  do {
+    while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
+      vec4 cnodes = bvh_nodes_buf.v[node_addr + 0];
+      float d0, d1;
+      int mask = bvh_aligned_node_intersect(
+          bvh_nodes_buf, P, idir, ray_tmin, isect.t, node_addr, 0xFFFFFFFFu, d0, d1);
+      int child0 = floatBitsToInt(cnodes.z);
+      int child1 = floatBitsToInt(cnodes.w);
+      if (mask == 3) {
+        if (d1 < d0) {
+          node_addr = child1;
+          ++stack_ptr;
+          if (stack_ptr < BVH_STACK_SIZE) traversal_stack[stack_ptr] = child0;
+        }
+        else {
+          node_addr = child0;
+          ++stack_ptr;
+          if (stack_ptr < BVH_STACK_SIZE) traversal_stack[stack_ptr] = child1;
+        }
+      }
+      else if (mask == 1) {
+        node_addr = child0;
+      }
+      else if (mask == 2) {
+        node_addr = child1;
+      }
+      else {
+        node_addr = traversal_stack[stack_ptr];
+        --stack_ptr;
+      }
+    }
+
+    if (node_addr < 0) {
+      vec4 leaf = bvh_leaf_buf.v[-node_addr - 1];
+      int prim_addr = floatBitsToInt(leaf.x);
+      node_addr = traversal_stack[stack_ptr];
+      --stack_ptr;
+
+      if (prim_addr >= 0) {
+        int prim_addr2 = floatBitsToInt(leaf.y);
+        uint leaf_type = uint(floatBitsToInt(leaf.w));
+        if ((leaf_type & uint(PRIMITIVE_TRIANGLE)) != 0u) {
+          for (; prim_addr < prim_addr2; ++prim_addr) {
+            int p_obj = (object == OBJECT_NONE) ? int(prim_object_buf.v[prim_addr]) : object;
+            if (p_obj != local_object) {
+              continue;
+            }
+            int p_idx = int(prim_idx_buf.v[prim_addr]);
+            if (p_idx == self_prim) {
+              continue;
+            }
+            int pos_off = objects_buf.v[p_obj].position_offset;
+            uvec3 vidx = tri_vindex_buf.v[p_idx];
+            vec3 va = tri_verts_buf.v[pos_off + int(vidx.x)];
+            vec3 vb = tri_verts_buf.v[pos_off + int(vidx.y)];
+            vec3 vc = tri_verts_buf.v[pos_off + int(vidx.z)];
+            float hu, hv, ht;
+            if (ray_triangle_intersect(P, dir, ray_tmin, isect.t, va, vb, vc, hu, hv, ht)) {
+              isect.t = ht;
+              isect.u = hu;
+              isect.v = hv;
+              isect.prim = p_idx;
+              isect.object = p_obj;
+              isect.type = PRIMITIVE_TRIANGLE;
+            }
+          }
+        }
+      }
+    }
+  } while (node_addr != ENTRYPOINT_SENTINEL);
+
+  return (isect.prim != PRIM_NONE);
+}
+
 /* Triangle geometry helpers for shading */
 void triangle_world_vertices(int object, int prim, out vec3 v0, out vec3 v1, out vec3 v2)
 {

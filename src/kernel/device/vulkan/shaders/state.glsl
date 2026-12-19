@@ -237,6 +237,10 @@ void shadow_set_bounce(int s, uint val) { U16Buf(params.state.shadow_path_bounce
 uint shadow_get_transparent_bounce(int s) { return uint(U16Buf(params.state.shadow_path_transparent_bounce).v[s]); }
 void shadow_set_transparent_bounce(int s, uint val) { U16Buf(params.state.shadow_path_transparent_bounce).v[s] = uint16_t(val); }
 
+void shadow_set_diffuse_bounce(int s, uint val) { if (params.state.shadow_path_diffuse_bounce != 0ul) U16Buf(params.state.shadow_path_diffuse_bounce).v[s] = uint16_t(val); }
+void shadow_set_glossy_bounce(int s, uint val) { if (params.state.shadow_path_glossy_bounce != 0ul) U16Buf(params.state.shadow_path_glossy_bounce).v[s] = uint16_t(val); }
+void shadow_set_transmission_bounce(int s, uint val) { if (params.state.shadow_path_transmission_bounce != 0ul) U16Buf(params.state.shadow_path_transmission_bounce).v[s] = uint16_t(val); }
+
 uint shadow_get_queued_kernel(int s) { return uint(U16Buf(params.state.shadow_path_queued_kernel).v[s]); }
 void shadow_set_queued_kernel(int s, uint val) { U16Buf(params.state.shadow_path_queued_kernel).v[s] = uint16_t(val) | 0us; }
 
@@ -359,6 +363,85 @@ void shadow_set_isect(int sh, int idx, float t, float u, float v, int prim, int 
   I32Buf(params.state.shadow_isect_type[idx]).v[sh] = type;
 }
 
+/* Extended MNEE & Subsurface state accessors */
+uint state_get_mnee(int s)
+{
+  return (params.state.path_mnee != 0ul) ? uint(U8Buf(params.state.path_mnee).v[s]) : 0u;
+}
+void state_set_mnee(int s, uint v)
+{
+  if (params.state.path_mnee != 0ul) U8Buf(params.state.path_mnee).v[s] = uint8_t(v);
+}
+
+int state_get_mnee_shadow_state(int s)
+{
+  return (params.state_ext.path_mnee_shadow_state != 0ul) ?
+             I32Buf(params.state_ext.path_mnee_shadow_state).v[s] :
+             -1;
+}
+void state_set_mnee_shadow_state(int s, int v)
+{
+  if (params.state_ext.path_mnee_shadow_state != 0ul) {
+    I32Buf(params.state_ext.path_mnee_shadow_state).v[s] = v;
+  }
+}
+
+vec3 state_get_subsurface_radius(int s)
+{
+  return (params.state_ext.subsurface_radius != 0ul) ?
+             Vec3Buf(params.state_ext.subsurface_radius).v[s] :
+             vec3(0.0);
+}
+void state_set_subsurface_radius(int s, vec3 v)
+{
+  if (params.state_ext.subsurface_radius != 0ul) {
+    Vec3Buf(params.state_ext.subsurface_radius).v[s] = v;
+  }
+}
+
+vec3 state_get_subsurface_N(int s)
+{
+  return (params.state_ext.subsurface_N != 0ul) ?
+             Vec3Buf(params.state_ext.subsurface_N).v[s] :
+             vec3(0.0, 0.0, 1.0);
+}
+void state_set_subsurface_N(int s, vec3 v)
+{
+  if (params.state_ext.subsurface_N != 0ul) {
+    Vec3Buf(params.state_ext.subsurface_N).v[s] = v;
+  }
+}
+
+vec3 state_get_subsurface_albedo(int s)
+{
+  if (params.state_ext.subsurface_albedo == 0ul) return vec3(0.0);
+  U16Buf b = U16Buf(params.state_ext.subsurface_albedo);
+  vec2 xy = unpackHalf2x16(uint(b.v[s * 3 + 0]) | (uint(b.v[s * 3 + 1]) << 16u));
+  vec2 zw = unpackHalf2x16(uint(b.v[s * 3 + 2]));
+  return vec3(xy.x, xy.y, zw.x);
+}
+void state_set_subsurface_albedo(int s, vec3 v)
+{
+  if (params.state_ext.subsurface_albedo == 0ul) return;
+  U16Buf b = U16Buf(params.state_ext.subsurface_albedo);
+  uint p01 = packHalf2x16(v.xy);
+  uint p2 = packHalf2x16(vec2(v.z, 0.0));
+  b.v[s * 3 + 0] = uint16_t(p01 & 0xFFFFu);
+  b.v[s * 3 + 1] = uint16_t(p01 >> 16u);
+  b.v[s * 3 + 2] = uint16_t(p2 & 0xFFFFu);
+}
+
+float state_get_subsurface_anisotropy(int s)
+{
+  if (params.state_ext.subsurface_anisotropy == 0ul) return 0.0;
+  return unpackHalf2x16(uint(U16Buf(params.state_ext.subsurface_anisotropy).v[s])).x;
+}
+void state_set_subsurface_anisotropy(int s, float v)
+{
+  if (params.state_ext.subsurface_anisotropy == 0ul) return;
+  U16Buf(params.state_ext.subsurface_anisotropy).v[s] = uint16_t(packHalf2x16(vec2(v, 0.0)) & 0xFFFFu);
+}
+
 /* --------------------------------------------------------------------
  * State Compaction Copy Helpers (matches src/kernel/integrator/state_util.h)
  */
@@ -438,6 +521,13 @@ void integrator_state_move(int to_s, int from_s)
   }
 
   state_set_queued_kernel(from_s, 0u);
+
+  if ((state_get_mnee(to_s) & PATH_MNEE_SAMPLED) != 0u) {
+    int slot = state_get_mnee_shadow_state(to_s);
+    if (slot >= 0) {
+      I32Buf(params.state.shadow_isect_prim[2]).v[slot] = to_s;
+    }
+  }
 }
 
 void integrator_shadow_state_move(int to_s, int from_s)
@@ -493,6 +583,13 @@ void integrator_shadow_state_move(int to_s, int from_s)
   }
 
   shadow_set_queued_kernel(from_s, 0u);
+
+  if (shadow_get_queued_kernel(to_s) == DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING) {
+    int main_s = I32Buf(params.state.shadow_isect_prim[2]).v[to_s];
+    if (main_s >= 0) {
+      state_set_mnee_shadow_state(main_s, to_s);
+    }
+  }
 }
 
 /* --------------------------------------------------------------------

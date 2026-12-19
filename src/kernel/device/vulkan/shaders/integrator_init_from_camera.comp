@@ -265,6 +265,8 @@ void main()
   state_set_rng_offset(state, uint(PRNG_BOUNCE_NUM));
   state_set_visibility(state, PATH_RAY_VISIBILITY_CAMERA);
   state_set_flag(state, PATH_RAY_MIS_SKIP | PATH_RAY_TRANSPARENT_BACKGROUND);
+  state_set_mnee(state, 0u);
+  state_set_mnee_shadow_state(state, -1);
   state_set_mis_ray_pdf(state, 0.0);
   state_set_mis_origin_n(state, vec3(0.0));
   state_set_min_ray_pdf(state, FLT_MAX);

@@ -102,11 +102,22 @@ const uint PATH_RAY_TERMINATE_ON_NEXT_SURFACE = (1u << 10u);
 const uint PATH_RAY_TERMINATE_IN_NEXT_VOLUME = (1u << 11u);
 const uint PATH_RAY_TERMINATE_AFTER_TRANSPARENT = (1u << 12u);
 const uint PATH_RAY_TERMINATE_AFTER_VOLUME = (1u << 13u);
+const uint PATH_RAY_SUBSURFACE_RANDOM_WALK = (1u << 14u);
+const uint PATH_RAY_SUBSURFACE_DISK = (1u << 15u);
+const uint PATH_RAY_SUBSURFACE_BACKFACING = (1u << 16u);
+const uint PATH_RAY_SUBSURFACE = (PATH_RAY_SUBSURFACE_RANDOM_WALK | PATH_RAY_SUBSURFACE_DISK |
+                                  PATH_RAY_SUBSURFACE_BACKFACING);
 const uint PATH_RAY_SURFACE_PASS = (1u << 18u);
 const uint PATH_RAY_VOLUME_PASS = (1u << 19u);
 const uint PATH_RAY_ANY_PASS = (PATH_RAY_SURFACE_PASS | PATH_RAY_VOLUME_PASS);
 const uint PATH_RAY_SHADOW_FOR_AO = (1u << 20u);
 const uint PATH_RAY_SHADOW_CATCHER_PASS = (1u << 22u);
+
+const uint PATH_MNEE_NONE = 0u;
+const uint PATH_MNEE_VALID = (1u << 0u);
+const uint PATH_MNEE_RECEIVER_ANCESTOR = (1u << 1u);
+const uint PATH_MNEE_CULL_LIGHT_CONNECTION = (1u << 2u);
+const uint PATH_MNEE_SAMPLED = (1u << 3u);
 
 /* --------------------------------------------------------------------
  * Primitive, Shader, Object, Pass, Light, Camera Constants
@@ -139,6 +150,7 @@ const int SD_HAS_TRANSPARENT_SHADOW = (1 << 17);
 const int SD_HAS_ONLY_VOLUME = (1 << 19);
 const int SD_HAS_CONSTANT_EMISSION = (1 << 27);
 const int SD_HAS_EMISSION = (1 << 29);
+const int SD_HAS_BSSRDF_BUMP = (1 << 21);
 const int SD_HAS_RAYTRACE = (1 << 30);
 const int SD_MIS_BACK = (1 << 31);
 
@@ -146,7 +158,21 @@ const uint SD_OBJECT_HOLDOUT_MASK = (1u << 0u);
 const uint SD_OBJECT_MOTION = (1u << 1u);
 const uint SD_OBJECT_TRANSFORM_APPLIED = (1u << 2u);
 const uint SD_OBJECT_NEGATIVE_SCALE = (1u << 3u);
+const uint SD_OBJECT_CAUSTICS_CASTER = (1u << 9u);
+const uint SD_OBJECT_CAUSTICS_RECEIVER = (1u << 10u);
 const uint SD_OBJECT_HAS_CORNER_NORMALS = (1u << 12u);
+
+const uint NODE_AO_ONLY_LOCAL = (1u << 0u);
+const uint NODE_AO_INSIDE = (1u << 1u);
+const uint NODE_AO_GLOBAL_RADIUS = (1u << 2u);
+
+const uint PRNG_SURFACE_AO = 4u;
+const uint PRNG_SURFACE_BEVEL = 5u;
+const uint PRNG_SUBSURFACE_BSDF = 0u;
+const uint PRNG_SUBSURFACE_COLOR_CHANNEL = 1u;
+const uint PRNG_SUBSURFACE_SCATTER_DISTANCE = 2u;
+const uint PRNG_SUBSURFACE_GUIDE_STRATEGY = 3u;
+const uint PRNG_SUBSURFACE_GUIDE_DIRECTION = 4u;
 
 const int PASSMASK_COMBINED = (1 << 1);
 const int PASSMASK_EMISSION = (1 << 2);

@@ -203,6 +203,7 @@ const uint VK_BSDF_REFRACTION_BECKMANN = 8u;
 const uint VK_BSDF_TRANSPARENT = 9u;
 const uint VK_BSDF_TRANSLUCENT = 10u;
 const uint VK_BSDF_SHEEN = 11u;
+const uint VK_BSDF_BSSRDF = 12u;
 
 /* Microfacet Fresnel Modes */
 const uint VK_FRESNEL_NONE = 0u;
@@ -242,6 +243,7 @@ struct VkShaderData {
   uint object_flag;
   bool backfacing;
   uvec4 ray_bounces; /* x=bounce, y=diffuse, z=glossy, w=(transparent | (transmission << 16)) */
+  uvec3 rng_info;    /* x=rng_pixel, y=sample_idx, z=rng_offset (for shader raytrace AO/Bevel) */
 };
 
 /* Module-scope SVM outputs (avoids pass-by-value struct copies in GLSL) */
@@ -291,6 +293,7 @@ void shader_setup_from_triangle_diff(int object,
   sd.shader = int(U32Buf(params.arrays.tri_shader).v[prim]);
   sd.shader_flag = ShaderBuf(params.arrays.shaders).v[sd.shader & int(SHADER_MASK)].flags;
   sd.ray_bounces = uvec4(0u);
+  sd.rng_info = uvec3(0u);
 
   KernelObject kobj = ObjectBuf(params.arrays.objects).v[object];
   uvec3 vidx = Uvec3Buf(params.arrays.tri_vindex).v[prim];
@@ -373,6 +376,7 @@ void shader_setup_from_background(vec3 ray_D, out VkShaderData sd)
   sd.object_flag = 0u;
   sd.backfacing = false;
   sd.ray_bounces = uvec4(0u);
+  sd.rng_info = uvec3(0u);
 }
 
 vec3 object_inverse_pos(int obj, vec3 P)
@@ -1969,6 +1973,45 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
           svm_setup_sheen(sd, max(closure_weight * mw, vec3(0.0)), N, rough);
         }
       }
+      else if (ctype == CLOSURE_BSSRDF_BURLEY_ID || ctype == CLOSURE_BSSRDF_RANDOM_WALK_ID ||
+               ctype == CLOSURE_BSSRDF_RANDOM_WALK_LEGACY_ID ||
+               ctype == CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID)
+      {
+        vec3 rad = max(svm_load_in_v3(nodes, offset + 0), vec3(0.0));
+        float scale = max(svm_load_in_f(nodes.v[offset + 3]), 0.0);
+        float ior_in = clamp(svm_load_in_f(nodes.v[offset + 4]), 1.01, 3.8);
+        float aniso = clamp(svm_load_in_f(nodes.v[offset + 5]), -0.9, 0.9);
+        float rough = saturatef(svm_load_in_f(nodes.v[offset + 6]));
+        uint n_off = nodes.v[offset + 7] & 0xFFu;
+        offset += 8;
+        if (mw > 0.0) {
+          vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
+          if (is_zero_v3(N)) N = sd.N;
+          vec3 w_sss = max(closure_weight * mw, vec3(0.0));
+          vec3 eff_rad = rad * scale;
+          if (reduce_max_v3(eff_rad) <= 1e-6 || (path_flag & PATH_RAY_DIFFUSE_ANCESTOR) != 0u) {
+            svm_add_closure(VK_BSDF_DIFFUSE, w_sss, clamp(w_sss, vec3(0.0), vec3(1.0)), N, 0.0, 1.0);
+          }
+          else {
+            vec3 alb = clamp(closure_weight, vec3(1e-4), vec3(1.0));
+            float enc_aniso = (ctype == CLOSURE_BSSRDF_RANDOM_WALK_ID ||
+                               ctype == CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID) ?
+                                  aniso :
+                                  (aniso + 2.0);
+            svm_add_closure_ext(VK_BSDF_BSSRDF,
+                                ctype,
+                                w_sss,
+                                alb,
+                                eff_rad,
+                                maybe_ensure_valid_specular_reflection(sd, N),
+                                vec3(0.0),
+                                sqr(rough),
+                                enc_aniso,
+                                ior_in,
+                                average_v3(w_sss));
+          }
+        }
+      }
       else if (ctype == CLOSURE_BSDF_PRINCIPLED_ID) {
         /* Exact Principled BSDF v2 layering (matches src/kernel/svm/closure.h:100-460) */
         uint dist = nodes.v[offset + 0];
@@ -1978,7 +2021,7 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
         float coat_w = max(svm_load_in_f(nodes.v[offset + 4]), 0.0);
         float metallic = saturatef(svm_load_in_f(nodes.v[offset + 5]));
         float trans_w = saturatef(svm_load_in_f(nodes.v[offset + 6]));
-        /* float sss_w = saturatef(svm_load_in_f(nodes.v[offset + 7])); */
+        float sss_w = saturatef(svm_load_in_f(nodes.v[offset + 7]));
         vec3 base_col = max(svm_load_in_v3(nodes, offset + 8), vec3(0.0));
         vec3 clamped_base = min(base_col, vec3(1.0));
         float opacity = saturatef(svm_load_in_f(nodes.v[offset + 11]));
@@ -1998,6 +2041,11 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
         vec3 coat_tint = max(svm_load_in_v3(nodes, offset + 30), vec3(0.0));
         float coat_rough = saturatef(svm_load_in_f(nodes.v[offset + 33]));
         float coat_ior = max(svm_load_in_f(nodes.v[offset + 34]), 1.0);
+        uint sss_method = nodes.v[offset + 35];
+        vec3 sss_rad = max(svm_load_in_v3(nodes, offset + 36), vec3(0.0));
+        float sss_scale = max(svm_load_in_f(nodes.v[offset + 39]), 0.0);
+        float sss_ior = svm_load_in_f(nodes.v[offset + 40]);
+        float sss_aniso = clamp(svm_load_in_f(nodes.v[offset + 41]), -0.9, 0.9);
         offset += 46;
 
         if (mw > 0.0) {
@@ -2171,7 +2219,35 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
             weight *= max(1.0 - layer_alb, 0.0);
           }
 
-          /* 8. Diffuse / Oren-Nayar base */
+          /* 8. Subsurface / Diffuse / Oren-Nayar base */
+          if (sss_w > 1e-5 && reduce_max_v3(weight) > 1e-5) {
+            vec3 eff_rad = sss_rad * sss_scale;
+            vec3 sss_cw = clamped_base * (sss_w * weight);
+            if (reduce_max_v3(eff_rad) > 1e-6 && (path_flag & PATH_RAY_DIFFUSE_ANCESTOR) == 0u) {
+              float use_ior = clamp(
+                  (sss_method == CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID) ? sss_ior : eta_s, 1.01, 3.8);
+              float enc_aniso = (sss_method == CLOSURE_BSSRDF_RANDOM_WALK_ID ||
+                                 sss_method == CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID) ?
+                                    sss_aniso :
+                                    (sss_aniso + 2.0);
+              svm_add_closure_ext(VK_BSDF_BSSRDF,
+                                  sss_method,
+                                  sss_cw,
+                                  clamped_base,
+                                  eff_rad,
+                                  N_spec,
+                                  vec3(0.0),
+                                  sqr(rough),
+                                  enc_aniso,
+                                  use_ior,
+                                  average_v3(sss_cw));
+            }
+            else {
+              uint dbtype = (diff_rough < 1e-5) ? VK_BSDF_DIFFUSE : VK_BSDF_OREN_NAYAR;
+              svm_add_closure(dbtype, sss_cw, clamped_base, N, diff_rough, 1.0);
+            }
+            weight *= (1.0 - sss_w);
+          }
           if (reduce_max_v3(weight) > 1e-5) {
             uint dbtype = (diff_rough < 1e-5) ? VK_BSDF_DIFFUSE : VK_BSDF_OREN_NAYAR;
             svm_add_closure(dbtype, clamped_base * weight, clamped_base, N, diff_rough, 1.0);
@@ -3525,6 +3601,205 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
       }
       svm_stack_set3(out_off, normal_out);
 #endif
+      break;
+    }
+    case NODE_AMBIENT_OCCLUSION: {
+      vec3 ao_col = svm_load_in_v3(nodes, offset + 0);
+      float ao_dist = svm_load_in_f(nodes.v[offset + 3]);
+      uint u4 = nodes.v[offset + 4];
+      uint u5 = nodes.v[offset + 5];
+      uint ao_flags = u4 & 0xFFu;
+      int ao_samples = int((u4 >> 8u) & 0xFFu);
+      uint n_off = (u4 >> 16u) & 0xFFu;
+      uint out_ao_off = (u4 >> 24u) & 0xFFu;
+      uint out_col_off = u5 & 0xFFu;
+      offset += 6;
+
+      float ao = 1.0;
+#ifdef SVM_SHADER_RAYTRACE
+      if ((ao_flags & NODE_AO_GLOBAL_RADIUS) != 0u) {
+        ao_dist = params.data_ext.integrator.ao_bounces_distance;
+      }
+      if (ao_dist > 0.0 && ao_samples >= 1 && sd.object != OBJECT_NONE) {
+        vec3 N = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
+        if (is_zero_v3(N)) N = sd.N;
+        if ((ao_flags & NODE_AO_INSIDE) != 0u) {
+          N = -N;
+        }
+        vec3 T, B;
+        make_orthonormals(N, T, B);
+        bool only_local = (ao_flags & NODE_AO_ONLY_LOCAL) != 0u;
+        bool use_hwrt = (params.data_ext.integrator.bvh_use_hwrt != 0u);
+        int unoccluded = 0;
+
+        for (int s = 0; s < ao_samples; ++s) {
+          vec2 rand_disk = path_rng_2D(
+              sd.rng_info.x,
+              sd.rng_info.y * uint(ao_samples) + uint(s),
+              sd.rng_info.z + PRNG_SURFACE_AO);
+          vec2 d = sample_uniform_disk(rand_disk);
+          vec3 D = normalize(d.x * T + d.y * B + safe_sqrtf(1.0 - dot(d, d)) * N);
+          vec3 ao_P = ray_offset(sd.P, (dot(D, sd.Ng) >= 0.0) ? sd.Ng : -sd.Ng);
+          bool occluded = false;
+
+          if (use_hwrt) {
+            U32Buf prim_off_buf = U32Buf(params.arrays.object_prim_offset);
+            uint mask = only_local ? 0xFFu : (PATH_RAY_VISIBILITY_SHADOW_OPAQUE & 0xFFu);
+            rayQueryEXT rq;
+            rayQueryInitializeEXT(rq,
+                                  vk_tlas,
+                                  gl_RayFlagsTerminateOnFirstHitEXT,
+                                  mask,
+                                  ao_P,
+                                  0.0,
+                                  D,
+                                  ao_dist);
+            while (rayQueryProceedEXT(rq)) {
+              if (rayQueryGetIntersectionTypeEXT(rq, false) ==
+                  gl_RayQueryCandidateIntersectionTriangleEXT)
+              {
+                int c_obj = rayQueryGetIntersectionInstanceIdEXT(rq, false);
+                if (only_local && c_obj != sd.object) {
+                  continue;
+                }
+                int c_prim = int(prim_off_buf.v[c_obj]) +
+                             rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+                if (c_obj == sd.object && c_prim == sd.prim) {
+                  continue;
+                }
+                rayQueryConfirmIntersectionEXT(rq);
+              }
+            }
+            occluded = (rayQueryGetIntersectionTypeEXT(rq, true) !=
+                        gl_RayQueryCommittedIntersectionNoneEXT);
+          }
+          else {
+            BvhIntersection ao_isect;
+            if (only_local) {
+              occluded = bvh2_intersect_local(ao_P, D, 0.0, ao_dist, sd.object, sd.prim, ao_isect);
+            }
+            else {
+              occluded = bvh2_intersect(ao_P,
+                                        D,
+                                        0.0,
+                                        ao_dist,
+                                        PATH_RAY_VISIBILITY_SHADOW_OPAQUE,
+                                        sd.object,
+                                        sd.prim,
+                                        OBJECT_NONE,
+                                        PRIM_NONE,
+                                        true,
+                                        ao_isect);
+            }
+          }
+          if (!occluded) {
+            ++unoccluded;
+          }
+        }
+        ao = float(unoccluded) / float(ao_samples);
+      }
+#endif
+      if (out_ao_off != SVM_STACK_INVALID) svm_stack_set(out_ao_off, ao);
+      if (out_col_off != SVM_STACK_INVALID) svm_stack_set3(out_col_off, ao * ao_col);
+      break;
+    }
+    case NODE_BEVEL: {
+      float radius = svm_load_in_f(nodes.v[offset + 0]);
+      uint u1 = nodes.v[offset + 1];
+      int num_samples = int(u1 & 0xFFu);
+      uint n_off = (u1 >> 8u) & 0xFFu;
+      uint out_off = (u1 >> 16u) & 0xFFu;
+      offset += 2;
+
+      vec3 N_in = (n_off == SVM_STACK_INVALID) ? sd.N : safe_normalize(svm_stack_get3(n_off));
+      if (is_zero_v3(N_in)) N_in = sd.N;
+      vec3 N_out = N_in;
+#ifdef SVM_SHADER_RAYTRACE
+      if (radius > 0.0 && num_samples >= 1 && sd.object != OBJECT_NONE) {
+        vec3 sum_N = vec3(0.0);
+        bool use_hwrt = (params.data_ext.integrator.bvh_use_hwrt != 0u);
+        for (int s = 0; s < num_samples; ++s) {
+          vec3 rnd = path_rng_3D(
+              sd.rng_info.x,
+              sd.rng_info.y * uint(num_samples) + uint(s),
+              sd.rng_info.z + PRNG_SURFACE_BEVEL);
+          /* Pick projection axis (50% N, 25% T, 25% B) */
+          vec3 T, B;
+          make_orthonormals(sd.Ng, T, B);
+          vec3 d_axis, u_ax, v_ax;
+          if (rnd.x < 0.5) {
+            d_axis = sd.Ng; u_ax = T; v_ax = B; rnd.x *= 2.0;
+          }
+          else if (rnd.x < 0.75) {
+            d_axis = T; u_ax = B; v_ax = sd.Ng; rnd.x = (rnd.x - 0.5) * 4.0;
+          }
+          else {
+            d_axis = B; u_ax = sd.Ng; v_ax = T; rnd.x = (rnd.x - 0.75) * 4.0;
+          }
+          /* Cubic sample r = radius * (1 - cbrt(1 - xi)) approximation */
+          float r = radius * (1.0 - pow(max(1.0 - rnd.x, 1e-6), 0.25));
+          float h = safe_sqrtf(radius * radius - r * r);
+          float phi = M_2PI_F * rnd.y;
+          vec3 disk_off = r * (cos(phi) * u_ax + sin(phi) * v_ax);
+          vec3 ray_P = sd.P + disk_off + h * d_axis;
+          vec3 ray_D = -d_axis;
+          float ray_tmax = 2.0 * h;
+
+          BvhIntersection hit_i;
+          bool got_hit = false;
+          if (use_hwrt) {
+            U32Buf prim_off_buf = U32Buf(params.arrays.object_prim_offset);
+            rayQueryEXT rq;
+            rayQueryInitializeEXT(rq, vk_tlas, 0u, 0xFFu, ray_P, 0.0, ray_D, ray_tmax);
+            while (rayQueryProceedEXT(rq)) {
+              if (rayQueryGetIntersectionTypeEXT(rq, false) ==
+                  gl_RayQueryCandidateIntersectionTriangleEXT)
+              {
+                int c_obj = rayQueryGetIntersectionInstanceIdEXT(rq, false);
+                if (c_obj == sd.object) {
+                  rayQueryConfirmIntersectionEXT(rq);
+                }
+              }
+            }
+            if (rayQueryGetIntersectionTypeEXT(rq, true) ==
+                gl_RayQueryCommittedIntersectionTriangleEXT)
+            {
+              int h_obj = rayQueryGetIntersectionInstanceIdEXT(rq, true);
+              hit_i.object = h_obj;
+              hit_i.prim = int(prim_off_buf.v[h_obj]) +
+                           rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+              vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+              hit_i.u = bary.x;
+              hit_i.v = bary.y;
+              hit_i.t = rayQueryGetIntersectionTEXT(rq, true);
+              got_hit = true;
+            }
+          }
+          else {
+            got_hit = bvh2_intersect_local(ray_P, ray_D, 0.0, ray_tmax, sd.object, PRIM_NONE, hit_i);
+          }
+
+          if (got_hit) {
+            VkShaderData hsd;
+            shader_setup_from_triangle_diff(
+                hit_i.object, hit_i.prim, hit_i.u, hit_i.v, hit_i.t, ray_D, 0.0, 0.0, hsd);
+            float dist_p = length(hsd.P - sd.P);
+            if (dist_p < radius) {
+              float w = pow(1.0 - dist_p / radius, 3.0);
+              vec3 hN = hsd.N;
+              if (dot(hN, sd.Ng) < 0.0) hN = -hN;
+              sum_N += hN * w;
+            }
+          }
+        }
+        vec3 avg_N = safe_normalize(sum_N);
+        if (!is_zero_v3(avg_N)) {
+          N_out = safe_normalize(N_in + (avg_N - sd.N));
+          if (is_zero_v3(N_out)) N_out = N_in;
+        }
+      }
+#endif
+      svm_stack_set3(out_off, N_out);
       break;
     }
     case NODE_SET_DISPLACEMENT:

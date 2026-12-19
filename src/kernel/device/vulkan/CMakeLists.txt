@@ -18,6 +18,7 @@ set(VULKAN_SHADER_HEADERS
   ${VULKAN_SHADER_DIR}/light.glsl
   ${VULKAN_SHADER_DIR}/volume.glsl
   ${VULKAN_SHADER_DIR}/film_convert_common.glsl
+  ${VULKAN_SHADER_DIR}/shade_surface_common.glsl
 )
 
 set(VULKAN_COMPUTE_SHADERS
@@ -27,8 +28,11 @@ set(VULKAN_COMPUTE_SHADERS
   integrator_intersect_shadow
   integrator_intersect_volume_stack
   integrator_intersect_dedicated_light
+  integrator_intersect_subsurface
+  integrator_intersect_mnee
   integrator_shade_background
   integrator_shade_surface
+  integrator_shade_surface_raytrace
   integrator_shade_shadow
   integrator_shade_light_nee
   integrator_shade_light_forward

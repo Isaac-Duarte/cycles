@@ -1,0 +1,994 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+#extension GL_EXT_ray_query : require
+
+#include "light.glsl"
+#include "state.glsl"
+#include "svm.glsl"
+
+layout(set = 0, binding = 1) uniform accelerationStructureEXT vk_tlas;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const int MNEE_MAX_ITERATIONS = 64;
+const int MNEE_MAX_INTERSECTION_COUNT = 10;
+const int MNEE_MAX_CAUSTIC_CASTERS = 4;
+const float MNEE_SOLVER_THRESHOLD = 0.001;
+const float MNEE_MINIMUM_STEP_SIZE = 0.0001;
+const float MNEE_MIN_DISTANCE = 0.001;
+const float MNEE_MIN_PROGRESS_DISTANCE = 0.0001;
+const float MNEE_MIN_DETERMINANT = 0.0001;
+const float MNEE_PROJECTION_DISTANCE_MULTIPLIER = 2.0;
+
+struct ManifoldVertexGeom {
+  vec3 p;
+  vec3 dp_du;
+  vec3 dp_dv;
+  vec3 n;
+  vec3 ng;
+  vec3 dn_du;
+  vec3 dn_dv;
+  vec2 uv;
+  vec2 n_offset;
+  int object;
+  int prim;
+  int shader;
+  float eta;
+};
+
+struct ManifoldVertex {
+  ManifoldVertexGeom g;
+  vec2 constraint;
+  vec4 a;
+  vec4 b;
+  vec4 c;
+};
+
+/* Shader-private fixed-size arrays kept well under Borealis AGX3c 4 KiB TPS scratch limit */
+ManifoldVertex g_mnee_v[MNEE_MAX_CAUSTIC_CASTERS];
+ManifoldVertexGeom g_mnee_t[MNEE_MAX_CAUSTIC_CASTERS];
+
+/* 2x2 row-major matrix helpers encoded in vec4(m00, m01, m10, m11) */
+vec2 mat22_mult_v2(vec4 a, vec2 b)
+{
+  return vec2(a.x * b.x + a.y * b.y, a.z * b.x + a.w * b.y);
+}
+
+vec4 mat22_mult_m2(vec4 a, vec4 b)
+{
+  return vec4(
+      a.x * b.x + a.y * b.z, a.x * b.y + a.y * b.w, a.z * b.x + a.w * b.z, a.z * b.y + a.w * b.w);
+}
+
+float mat22_determinant(vec4 m)
+{
+  return m.x * m.w - m.y * m.z;
+}
+
+float mat22_inverse(vec4 m, out vec4 m_inv)
+{
+  float det = mat22_determinant(m);
+  if (abs(det) < MNEE_MIN_DETERMINANT) {
+    m_inv = vec4(0.0);
+    return 0.0;
+  }
+  m_inv = vec4(m.w, -m.y, -m.z, m.x) / det;
+  return det;
+}
+
+bool mnee_scene_intersect(vec3 ray_P,
+                          vec3 ray_D,
+                          float ray_tmin,
+                          float ray_tmax,
+                          int self_obj,
+                          int self_prim,
+                          int light_obj,
+                          int light_prim,
+                          out BvhIntersection isect)
+{
+  isect.t = ray_tmax;
+  isect.u = 0.0;
+  isect.v = 0.0;
+  isect.prim = PRIM_NONE;
+  isect.object = OBJECT_NONE;
+  isect.type = PRIMITIVE_NONE;
+
+  if (params.data_ext.integrator.bvh_use_hwrt != 0u) {
+    if (ray_tmin >= ray_tmax) {
+      return false;
+    }
+    U32Buf prim_off_buf = U32Buf(params.arrays.object_prim_offset);
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq, vk_tlas, 0u, PATH_RAY_VISIBILITY_TRANSMIT & 0xFFu, ray_P, ray_tmin, ray_D, ray_tmax);
+    while (rayQueryProceedEXT(rq)) {
+      if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+        int cand_obj = rayQueryGetIntersectionInstanceIdEXT(rq, false);
+        int cand_prim = int(prim_off_buf.v[cand_obj]) +
+                        rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+        if ((cand_obj == self_obj && cand_prim == self_prim) ||
+            (cand_obj == light_obj && cand_prim == light_prim))
+        {
+          continue;
+        }
+        rayQueryConfirmIntersectionEXT(rq);
+      }
+    }
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+      int hit_obj = rayQueryGetIntersectionInstanceIdEXT(rq, true);
+      int hit_prim = int(prim_off_buf.v[hit_obj]) +
+                     rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+      vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+      isect.t = rayQueryGetIntersectionTEXT(rq, true);
+      isect.u = bary.x;
+      isect.v = bary.y;
+      isect.object = hit_obj;
+      isect.prim = hit_prim;
+      isect.type = PRIMITIVE_TRIANGLE;
+      return true;
+    }
+    return false;
+  }
+
+  return bvh2_intersect(ray_P,
+                        ray_D,
+                        ray_tmin,
+                        ray_tmax,
+                        PATH_RAY_VISIBILITY_TRANSMIT,
+                        self_obj,
+                        self_prim,
+                        light_obj,
+                        light_prim,
+                        false,
+                        isect);
+}
+
+void mnee_setup_manifold_vertex_geom(out ManifoldVertexGeom vtx,
+                                     float eta,
+                                     vec2 n_offset,
+                                     BvhIntersection isect)
+{
+  int object = isect.object;
+  int prim = isect.prim;
+  float u = isect.u;
+  float v = isect.v;
+  uint obj_flag = U32Buf(params.arrays.object_flag).v[object];
+  int shader = int(U32Buf(params.arrays.tri_shader).v[prim]);
+
+  KernelObject kobj = ObjectBuf(params.arrays.objects).v[object];
+  uvec3 vidx = Uvec3Buf(params.arrays.tri_vindex).v[prim];
+  Vec3Buf verts = Vec3Buf(params.arrays.tri_verts);
+  vec3 v0 = verts.v[kobj.position_offset + int(vidx.x)];
+  vec3 v1 = verts.v[kobj.position_offset + int(vidx.y)];
+  vec3 v2 = verts.v[kobj.position_offset + int(vidx.z)];
+
+  vec3 P = v0 + u * (v1 - v0) + v * (v2 - v0);
+
+  vec3 n0, n1, n2;
+  if (params.arrays.attributes_normal != 0ul) {
+    int i0, i1, i2;
+    if ((obj_flag & SD_OBJECT_HAS_CORNER_NORMALS) != 0u) {
+      i0 = prim * 3 + 0;
+      i1 = prim * 3 + 1;
+      i2 = prim * 3 + 2;
+    }
+    else {
+      i0 = int(vidx.x);
+      i1 = int(vidx.y);
+      i2 = int(vidx.z);
+    }
+    U32Buf norms = U32Buf(params.arrays.attributes_normal);
+    n0 = decode_packed_normal(norms.v[kobj.normal_offset + i0]);
+    n1 = decode_packed_normal(norms.v[kobj.normal_offset + i1]);
+    n2 = decode_packed_normal(norms.v[kobj.normal_offset + i2]);
+  }
+  else {
+    vec3 gn = safe_normalize(cross(v1 - v0, v2 - v0));
+    n0 = gn;
+    n1 = gn;
+    n2 = gn;
+  }
+
+  if ((obj_flag & SD_OBJECT_TRANSFORM_APPLIED) == 0u) {
+    P = transform_point(kobj.tfm[0], kobj.tfm[1], kobj.tfm[2], P);
+    v0 = transform_point(kobj.tfm[0], kobj.tfm[1], kobj.tfm[2], v0);
+    v1 = transform_point(kobj.tfm[0], kobj.tfm[1], kobj.tfm[2], v1);
+    v2 = transform_point(kobj.tfm[0], kobj.tfm[1], kobj.tfm[2], v2);
+    n0 = safe_normalize(transform_direction_transposed(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], n0));
+    n1 = safe_normalize(transform_direction_transposed(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], n1));
+    n2 = safe_normalize(transform_direction_transposed(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], n2));
+  }
+
+  vec3 dp_du = v1 - v0;
+  vec3 dp_dv = v2 - v0;
+
+  vec3 ng = safe_normalize(cross(dp_du, dp_dv));
+  if ((obj_flag & SD_OBJECT_NEGATIVE_SCALE) != 0u) {
+    ng = -ng;
+  }
+  vtx.ng = ng;
+
+  vec3 raw_n = n0 * (1.0 - u - v) + n1 * u + n2 * v;
+  float n_len = max(length(raw_n), 1e-7);
+  vtx.n = raw_n / n_len;
+
+  float inv_n_len = 1.0 / n_len;
+  vec3 dn_du = inv_n_len * (n1 - n0);
+  vec3 dn_dv = inv_n_len * (n2 - n0);
+  dn_du -= vtx.n * dot(vtx.n, dn_du);
+  dn_dv -= vtx.n * dot(vtx.n, dn_dv);
+
+  float inv_len_du = 1.0 / max(length(dp_du), 1e-7);
+  dp_du *= inv_len_du;
+  dn_du *= inv_len_du;
+
+  float du_dot_dv = dot(dp_du, dp_dv);
+  dp_dv -= du_dot_dv * dp_du;
+  dn_dv -= du_dot_dv * dn_du;
+
+  float inv_len_dv = 1.0 / max(length(dp_dv), 1e-7);
+  dp_dv *= inv_len_dv;
+  dn_dv *= inv_len_dv;
+
+  make_orthonormals(vtx.ng, vtx.dp_du, vtx.dp_dv);
+  float cos_th = dot(dp_du, vtx.dp_du);
+  float sin_th = -dot(dp_dv, vtx.dp_du);
+  vtx.dn_du = cos_th * dn_du - sin_th * dn_dv;
+  vtx.dn_dv = sin_th * dn_du + cos_th * dn_dv;
+
+  vtx.p = P;
+  vtx.uv = vec2(u, v);
+  vtx.n_offset = n_offset;
+  vtx.object = object;
+  vtx.prim = prim;
+  vtx.shader = shader;
+  vtx.eta = eta;
+}
+
+bool mnee_compute_constraint_derivatives(
+    int vertex_count, vec3 surface_pos, bool light_fixed_direction, vec3 light_sample)
+{
+  for (int vi = 0; vi < vertex_count; ++vi) {
+    ManifoldVertexGeom v = g_mnee_v[vi].g;
+
+    vec3 wi = (vi == 0) ? (surface_pos - v.p) : (g_mnee_v[vi - 1].g.p - v.p);
+    float ili = length(wi);
+    if (ili < MNEE_MIN_DISTANCE) {
+      return false;
+    }
+    ili = 1.0 / ili;
+    wi *= ili;
+
+    vec3 wo = (vi == vertex_count - 1) ?
+                  (light_fixed_direction ? light_sample : (light_sample - v.p)) :
+                  (g_mnee_v[vi + 1].g.p - v.p);
+    float ilo = length(wo);
+    if (ilo < MNEE_MIN_DISTANCE) {
+      return false;
+    }
+    ilo = 1.0 / ilo;
+    wo *= ilo;
+
+    float eta = (dot(wi, v.ng) < 0.0) ? (1.0 / v.eta) : v.eta;
+
+    vec3 H = -(wi + eta * wo);
+    float h_len = length(H);
+    if (h_len < 1e-7) {
+      return false;
+    }
+    float ilh = 1.0 / h_len;
+    H *= ilh;
+
+    ilo *= eta * ilh;
+    ili *= ilh;
+
+    float dp_du_dot_n = dot(v.dp_du, v.n);
+    vec3 s = v.dp_du - dp_du_dot_n * v.n;
+    float s_len = length(s);
+    if (s_len < 1e-7) {
+      return false;
+    }
+    float inv_len_s = 1.0 / s_len;
+    s *= inv_len_s;
+    vec3 t = cross(v.n, s);
+
+    vec3 dH_du, dH_dv;
+
+    if (vi > 0) {
+      vec3 prev_du = g_mnee_v[vi - 1].g.dp_du;
+      vec3 prev_dv = g_mnee_v[vi - 1].g.dp_dv;
+      dH_du = (prev_du - wi * dot(wi, prev_du)) * ili;
+      dH_dv = (prev_dv - wi * dot(wi, prev_dv)) * ili;
+      dH_du -= H * dot(dH_du, H);
+      dH_dv -= H * dot(dH_dv, H);
+      dH_du = -dH_du;
+      dH_dv = -dH_dv;
+      g_mnee_v[vi].a = vec4(dot(dH_du, s), dot(dH_dv, s), dot(dH_du, t), dot(dH_dv, t));
+    }
+
+    if (vi == vertex_count - 1 && light_fixed_direction) {
+      dH_du = ili * (-v.dp_du + wi * dot(wi, v.dp_du));
+      dH_dv = ili * (-v.dp_dv + wi * dot(wi, v.dp_dv));
+    }
+    else {
+      dH_du = -v.dp_du * (ili + ilo) + wi * (dot(wi, v.dp_du) * ili) +
+              wo * (dot(wo, v.dp_du) * ilo);
+      dH_dv = -v.dp_dv * (ili + ilo) + wi * (dot(wi, v.dp_dv) * ili) +
+              wo * (dot(wo, v.dp_dv) * ilo);
+    }
+    dH_du -= H * dot(dH_du, H);
+    dH_dv -= H * dot(dH_dv, H);
+    dH_du = -dH_du;
+    dH_dv = -dH_dv;
+
+    vec3 ds_du = -inv_len_s * (dot(v.dp_du, v.dn_du) * v.n + dp_du_dot_n * v.dn_du);
+    vec3 ds_dv = -inv_len_s * (dot(v.dp_du, v.dn_dv) * v.n + dp_du_dot_n * v.dn_dv);
+    ds_du -= s * dot(s, ds_du);
+    ds_dv -= s * dot(s, ds_dv);
+    vec3 dt_du = cross(v.dn_du, s) + cross(v.n, ds_du);
+    vec3 dt_dv = cross(v.dn_dv, s) + cross(v.n, ds_dv);
+
+    g_mnee_v[vi].b = vec4(dot(dH_du, s) + dot(H, ds_du),
+                          dot(dH_dv, s) + dot(H, ds_dv),
+                          dot(dH_du, t) + dot(H, dt_du),
+                          dot(dH_dv, t) + dot(H, dt_dv));
+
+    if (vi < vertex_count - 1) {
+      vec3 next_du = g_mnee_v[vi + 1].g.dp_du;
+      vec3 next_dv = g_mnee_v[vi + 1].g.dp_dv;
+      dH_du = (next_du - wo * dot(wo, next_du)) * ilo;
+      dH_dv = (next_dv - wo * dot(wo, next_dv)) * ilo;
+      dH_du -= H * dot(dH_du, H);
+      dH_dv -= H * dot(dH_dv, H);
+      dH_du = -dH_du;
+      dH_dv = -dH_dv;
+      g_mnee_v[vi].c = vec4(dot(dH_du, s), dot(dH_dv, s), dot(dH_du, t), dot(dH_dv, t));
+    }
+
+    g_mnee_v[vi].constraint = vec2(dot(s, H), dot(t, H)) - v.n_offset;
+  }
+  return true;
+}
+
+bool mnee_solve_matrix_h_to_x(int vertex_count, out vec2 dx[MNEE_MAX_CAUSTIC_CASTERS])
+{
+  vec4 Li[MNEE_MAX_CAUSTIC_CASTERS];
+  vec2 C[MNEE_MAX_CAUSTIC_CASTERS];
+
+  vec4 Lk = g_mnee_v[0].b;
+  if (mat22_inverse(Lk, Li[0]) == 0.0) {
+    return false;
+  }
+  C[0] = g_mnee_v[0].constraint;
+
+  for (int k = 1; k < vertex_count; ++k) {
+    vec4 A = mat22_mult_m2(g_mnee_v[k].a, Li[k - 1]);
+    Lk = g_mnee_v[k].b - mat22_mult_m2(A, g_mnee_v[k - 1].c);
+    if (mat22_inverse(Lk, Li[k]) == 0.0) {
+      return false;
+    }
+    C[k] = g_mnee_v[k].constraint - mat22_mult_v2(A, C[k - 1]);
+  }
+
+  dx[vertex_count - 1] = mat22_mult_v2(Li[vertex_count - 1], C[vertex_count - 1]);
+  for (int k = vertex_count - 2; k >= 0; --k) {
+    dx[k] = mat22_mult_v2(Li[k], C[k] - mat22_mult_v2(g_mnee_v[k].c, dx[k + 1]));
+  }
+  return true;
+}
+
+bool mnee_newton_solver(VkShaderData sd,
+                        VkLightSample ls,
+                        bool light_fixed_direction,
+                        int vertex_count)
+{
+  vec2 dx[MNEE_MAX_CAUSTIC_CASTERS];
+  vec3 light_sample = light_fixed_direction ? ls.D : ls.P;
+
+  float beta = 0.1;
+  bool reduce_stepsize = false;
+  bool resolve_constraint = true;
+
+  for (int iteration = 0; iteration < MNEE_MAX_ITERATIONS; ++iteration) {
+    if (resolve_constraint) {
+      if (!mnee_compute_constraint_derivatives(
+              vertex_count, sd.P, light_fixed_direction, light_sample))
+      {
+        return false;
+      }
+
+      float constraint_norm = 0.0;
+      for (int vi = 0; vi < vertex_count; ++vi) {
+        constraint_norm = max(constraint_norm, length(g_mnee_v[vi].constraint));
+      }
+      if (constraint_norm < MNEE_SOLVER_THRESHOLD) {
+        return true;
+      }
+      if (!mnee_solve_matrix_h_to_x(vertex_count, dx)) {
+        return false;
+      }
+    }
+
+    for (int vi = 0; vi < vertex_count; ++vi) {
+      ManifoldVertexGeom mv = g_mnee_v[vi].g;
+      vec3 tentative_p = mv.p - beta * (dx[vi].x * mv.dp_du + dx[vi].y * mv.dp_dv);
+
+      if (vi == 0 && dot(sd.Ng, tentative_p - sd.P) <= 0.0) {
+        tentative_p = mv.p + beta * (dx[vi].x * mv.dp_du + dx[vi].y * mv.dp_dv);
+      }
+
+      vec3 proj_P;
+      int proj_self_obj;
+      int proj_self_prim;
+      if (vi == 0) {
+        proj_P = sd.P;
+        proj_self_obj = sd.object;
+        proj_self_prim = sd.prim;
+      }
+      else {
+        proj_P = g_mnee_v[vi - 1].g.p;
+        proj_self_obj = g_mnee_v[vi - 1].g.object;
+        proj_self_prim = g_mnee_v[vi - 1].g.prim;
+      }
+
+      float proj_tmax;
+      vec3 proj_D = safe_normalize_len(tentative_p - proj_P, proj_tmax);
+      proj_tmax *= MNEE_PROJECTION_DISTANCE_MULTIPLIER;
+      float proj_tmin = 0.0;
+
+      BvhIntersection proj_isect;
+      bool proj_ok = false;
+      for (int ic = 0; ic < MNEE_MAX_INTERSECTION_COUNT; ++ic) {
+        if (!mnee_scene_intersect(proj_P,
+                                  proj_D,
+                                  proj_tmin,
+                                  proj_tmax,
+                                  proj_self_obj,
+                                  proj_self_prim,
+                                  OBJECT_NONE,
+                                  PRIM_NONE,
+                                  proj_isect))
+        {
+          break;
+        }
+        if (proj_isect.object == mv.object) {
+          proj_ok = true;
+          break;
+        }
+        proj_self_obj = proj_isect.object;
+        proj_self_prim = proj_isect.prim;
+        proj_tmin = intersection_t_offset(proj_isect.t);
+      }
+      if (!proj_ok) {
+        reduce_stepsize = true;
+        break;
+      }
+
+      mnee_setup_manifold_vertex_geom(g_mnee_t[vi], mv.eta, mv.n_offset, proj_isect);
+      if (length(g_mnee_t[vi].p - mv.p) < MNEE_MIN_PROGRESS_DISTANCE) {
+        return false;
+      }
+    }
+
+    if (!reduce_stepsize) {
+      for (int vi = 0; vi < vertex_count; ++vi) {
+        vec3 tv_p = g_mnee_t[vi].p;
+        vec3 tv_n = g_mnee_t[vi].n;
+        vec3 wi = ((vi == 0) ? sd.P : g_mnee_t[vi - 1].p) - tv_p;
+        vec3 wo = (vi == vertex_count - 1) ?
+                      (light_fixed_direction ? ls.D : (ls.P - tv_p)) :
+                      (g_mnee_t[vi + 1].p - tv_p);
+        if (dot(tv_n, wi) * dot(tv_n, wo) >= 0.0) {
+          reduce_stepsize = true;
+          break;
+        }
+      }
+    }
+
+    if (reduce_stepsize) {
+      reduce_stepsize = false;
+      resolve_constraint = false;
+      beta *= 0.5;
+      if (beta < MNEE_MINIMUM_STEP_SIZE) {
+        return false;
+      }
+      continue;
+    }
+
+    for (int vi = 0; vi < vertex_count; ++vi) {
+      g_mnee_v[vi].g = g_mnee_t[vi];
+    }
+    resolve_constraint = true;
+    beta = min(1.0, 2.0 * beta);
+  }
+
+  return false;
+}
+
+vec2 mnee_sample_bsdf_dh(uint btype, float ax, float ay, float u, float v)
+{
+  float alpha2;
+  float cos_phi, sin_phi;
+  if (ax == ay) {
+    float phi = v * M_2PI_F;
+    sin_phi = sin(phi);
+    cos_phi = cos(phi);
+    alpha2 = ax * ax;
+  }
+  else {
+    float phi = atan(ay / max(ax, 1e-6) * tan(M_2PI_F * v + M_PI_2_F));
+    if (v > 0.5) {
+      phi += M_PI_F;
+    }
+    sin_phi = sin(phi);
+    cos_phi = cos(phi);
+    alpha2 = 1.0 / max(cos_phi * cos_phi / max(ax * ax, 1e-12) +
+                           sin_phi * sin_phi / max(ay * ay, 1e-12),
+                       1e-12);
+  }
+
+  bool is_beckmann = (btype == VK_BSDF_GLASS_BECKMANN || btype == VK_BSDF_REFRACTION_BECKMANN);
+  float tan2_theta = alpha2 * (is_beckmann ? (-log(max(1.0 - u, 1e-7))) :
+                                             (u / max(1.0 - u, 1e-7)));
+  float cos2_theta = 1.0 / (1.0 + tan2_theta);
+  float sin_theta = safe_sqrtf(1.0 - cos2_theta);
+  return vec2(cos_phi * sin_theta, sin_phi * sin_theta);
+}
+
+float mnee_lambda(bool is_beckmann, float alpha2, float cos_N)
+{
+  float sqr_tan = alpha2 * max(1.0 / max(cos_N * cos_N, 1e-12) - 1.0, 0.0);
+  if (!is_beckmann) {
+    return 0.5 * (sqrt(1.0 + sqr_tan) - 1.0);
+  }
+  if (sqr_tan < 0.39) {
+    return 0.0;
+  }
+  float a = inversesqrt(sqr_tan);
+  return ((0.396 * a - 1.259) * a + 1.0) / ((2.181 * a + 3.535) * a);
+}
+
+float mnee_fresnel_dielectric(float cos_theta_i, float eta)
+{
+  float eta_cos_t_sq = eta * eta - (1.0 - cos_theta_i * cos_theta_i);
+  if (eta_cos_t_sq <= 0.0) {
+    return 1.0;
+  }
+  float ci = abs(cos_theta_i);
+  float ct = -safe_sqrtf(eta_cos_t_sq) / eta;
+  float r_s = (ci + eta * ct) / (ci - eta * ct);
+  float r_p = (ct + eta * ci) / (eta * ci - ct);
+  return 0.5 * (r_s * r_s + r_p * r_p);
+}
+
+vec3 mnee_eval_bsdf_contribution(VkClosure sc, vec3 wi, vec3 wo)
+{
+  float cosNI = dot(sc.N, wi);
+  float cosNO = dot(sc.N, wo);
+  if (abs(cosNI) < 1e-7) {
+    return vec3(0.0);
+  }
+
+  vec3 Ht = safe_normalize(-(sc.ior * wo + wi));
+  float cosHI = dot(Ht, wi);
+  float cosThetaM = dot(sc.N, Ht);
+  if (abs(cosThetaM) < 1e-7) {
+    return vec3(0.0);
+  }
+
+  float alpha2 = sc.roughness * sc.alpha_y;
+  bool is_beckmann = (sc.type == VK_BSDF_GLASS_BECKMANN || sc.type == VK_BSDF_REFRACTION_BECKMANN);
+  float G = 1.0 / (1.0 + mnee_lambda(is_beckmann, alpha2, cosNI) +
+                   mnee_lambda(is_beckmann, alpha2, cosNO));
+
+  vec3 trans_w = vec3(1.0);
+  if (sc.fresnel_type == VK_FRESNEL_GEN_SCHLICK) {
+    float F_d = mnee_fresnel_dielectric(cosHI, sc.ior);
+    float F0_ior = F0_from_ior(sc.ior);
+    float s = saturatef(inverse_lerp(F0_ior, 1.0, F_d));
+    vec3 F_col = mix(sc.color, vec3(1.0), s);
+    trans_w = (vec3(1.0) - F_col) * sc.f90_or_b;
+  }
+  else if (sc.fresnel_type == VK_FRESNEL_DIELECTRIC) {
+    float F = mnee_fresnel_dielectric(cosHI, sc.ior);
+    trans_w = vec3(1.0 - F);
+  }
+  else {
+    if (mnee_fresnel_dielectric(cosHI, sc.ior) >= 1.0) {
+      trans_w = vec3(0.0);
+    }
+  }
+
+  return sc.weight * trans_w * (G * abs(cosHI / (cosNI * cosThetaM * cosThetaM)));
+}
+
+bool mnee_compute_transfer_matrix(VkShaderData sd,
+                                  VkLightSample ls,
+                                  bool light_fixed_direction,
+                                  int vertex_count,
+                                  out float dx1_dxlight)
+{
+  vec4 Li;
+  vec4 U[MNEE_MAX_CAUSTIC_CASTERS - 1];
+
+  vec4 Lk = g_mnee_v[0].b;
+  if (mat22_inverse(Lk, Li) == 0.0) {
+    dx1_dxlight = 0.0;
+    return false;
+  }
+
+  for (int k = 1; k < vertex_count; ++k) {
+    U[k - 1] = mat22_mult_m2(Li, g_mnee_v[k - 1].c);
+    Lk = g_mnee_v[k].b - mat22_mult_m2(g_mnee_v[k].a, U[k - 1]);
+    if (mat22_inverse(Lk, Li) == 0.0) {
+      dx1_dxlight = 0.0;
+      return false;
+    }
+  }
+
+  int mi = vertex_count - 1;
+  ManifoldVertexGeom m = g_mnee_v[mi].g;
+  vec3 s = safe_normalize(m.dp_du - dot(m.dp_du, m.n) * m.n);
+  vec3 t = cross(m.n, s);
+
+  vec3 dp_du, dp_dv;
+  make_orthonormals(ls.Ng, dp_du, dp_dv);
+
+  vec3 wi = safe_normalize(((vertex_count == 1) ? sd.P : g_mnee_v[mi - 1].g.p) - m.p);
+  float eta = (dot(wi, m.ng) < 0.0) ? (1.0 / m.eta) : m.eta;
+
+  float dxn_dwn;
+  vec4 dc_dlight;
+
+  if (light_fixed_direction) {
+    vec3 wo = ls.D;
+    vec3 H = -(wi + eta * wo);
+    float ilh = 1.0 / max(length(H), 1e-7);
+    H *= ilh;
+    float ilo = -eta * ilh;
+
+    float cos_theta = dot(wo, m.n);
+    float sin_theta = sin_from_cos(cos_theta);
+    float cos_phi = dot(wo, s);
+    float sin_phi = sin_from_cos(cos_phi);
+
+    vec3 dH_dtheta = ilo * (cos_theta * (cos_phi * s + sin_phi * t) - sin_theta * m.n);
+    vec3 dH_dphi = ilo * sin_theta * (-sin_phi * s + cos_phi * t);
+    dH_dtheta -= H * dot(dH_dtheta, H);
+    dH_dphi -= H * dot(dH_dphi, H);
+
+    dc_dlight = vec4(dot(dH_dtheta, s), dot(dH_dphi, s), dot(dH_dtheta, t), dot(dH_dphi, t));
+    dxn_dwn = 1.0 / max(MNEE_MIN_DISTANCE, abs(sin_theta));
+  }
+  else {
+    float wo_len;
+    vec3 wo = safe_normalize_len(ls.P - m.p, wo_len);
+    float ilo = 1.0 / max(wo_len, 1e-7);
+    vec3 H = -(wi + eta * wo);
+    float ilh = 1.0 / max(length(H), 1e-7);
+    H *= ilh;
+    ilo *= eta * ilh;
+
+    vec3 dH_du = (dp_du - wo * dot(wo, dp_du)) * ilo;
+    vec3 dH_dv = (dp_dv - wo * dot(wo, dp_dv)) * ilo;
+    dH_du -= H * dot(dH_du, H);
+    dH_dv -= H * dot(dH_dv, H);
+    dH_du = -dH_du;
+    dH_dv = -dH_dv;
+
+    dc_dlight = vec4(dot(dH_du, s), dot(dH_dv, s), dot(dH_du, t), dot(dH_dv, t));
+    dxn_dwn = 1.0;
+  }
+
+  vec4 Tp = -mat22_mult_m2(Li, dc_dlight);
+  for (int k = vertex_count - 2; k >= 0; --k) {
+    Tp = -mat22_mult_m2(U[k], Tp);
+  }
+
+  dx1_dxlight = abs(mat22_determinant(Tp)) * dxn_dwn;
+  return true;
+}
+
+void main()
+{
+  uint64_t path_index_ptr = arg_ptr(0);
+  int work_size = arg_int(1);
+
+  int global_index = int(gl_GlobalInvocationID.x);
+  if (global_index >= work_size) {
+    return;
+  }
+
+  int state = (path_index_ptr != 0ul) ? I32Buf(path_index_ptr).v[global_index] : global_index;
+
+  int object = state_get_isect_object(state);
+  int prim = state_get_isect_prim(state);
+  float u = state_get_isect_u(state);
+  float v = state_get_isect_v(state);
+  float t = state_get_isect_t(state);
+  vec3 ray_D = state_get_ray_D(state);
+  float ray_dP = state_get_ray_dP(state);
+  float ray_dD = state_get_ray_dD(state);
+
+  VkShaderData sd;
+  shader_setup_from_triangle_diff(object, prim, u, v, t, ray_D, ray_dP, ray_dD, sd);
+  int shader_id = sd.shader & int(SHADER_MASK);
+
+  if (params.data.integrator.use_direct_light != 0 &&
+      (sd.object_flag & SD_OBJECT_CAUSTICS_RECEIVER) != 0u)
+  {
+    uint rng_pixel = state_get_rng_pixel(state);
+    uint sample_idx = state_get_sample(state);
+    uint rng_offset = state_get_rng_offset(state);
+    int orig_bounce = int(state_get_bounce(state));
+    int orig_diffuse = int(state_get_diffuse_bounce(state));
+    int orig_glossy = int(state_get_glossy_bounce(state));
+    int orig_transp = int(state_get_transparent_bounce(state));
+    int orig_transm = int(state_get_transmission_bounce(state));
+
+    vec3 rand_light = path_rng_3D(rng_pixel, sample_idx, rng_offset + uint(PRNG_LIGHT));
+    VkLightSample ls;
+    bool got_light = light_sample_from_position(rand_light, sd.P, sd.N, false, orig_bounce, ls);
+
+    if (got_light && ls.type != LIGHT_TRIANGLE && dot(ls.D, sd.N) >= 0.0 && ls.prim >= 0 &&
+        params.arrays.lights != 0ul && LightBuf(params.arrays.lights).v[ls.prim].use_caustics != 0)
+    {
+      /* Unified two-phase loop sharing a single svm_eval_surface & mnee_scene_intersect site
+       * so SPIR-V stays compact for Borealis AGX3c:
+       *   phase 0: seed ray intersection -> SVM refractive setup -> Newton manifold solve
+       *   phase 1: visibility verify -> SVM refractive BSDF contribution -> shadow slot write */
+      vec3 probe_P = sd.P;
+      vec3 probe_D;
+      float probe_tmax;
+      if (ls.t == FLT_MAX) {
+        probe_D = ls.D;
+        probe_tmax = FLT_MAX;
+      }
+      else {
+        probe_D = safe_normalize_len(ls.P - probe_P, probe_tmax);
+      }
+      float probe_tmin = 0.0;
+      int probe_self_obj = sd.object;
+      int probe_self_prim = sd.prim;
+
+      int vertex_count = 0;
+      bool light_fixed_direction = false;
+      vec3 mnee_throughput = vec3(1.0);
+      vec3 mnee_wo = vec3(0.0);
+      vec3 cur_wo = vec3(0.0);
+      float cur_wo_len = 0.0;
+      bool ok = true;
+
+      for (int phase = 0; phase < 2 && ok; ++phase) {
+        int step_limit = (phase == 0) ? MNEE_MAX_INTERSECTION_COUNT : vertex_count;
+        for (int step = 0; step < step_limit && ok; ++step) {
+          BvhIntersection pisect;
+          bool need_eval = false;
+          VkShaderData sd_v;
+          vec3 eval_wi = vec3(0.0);
+
+          if (phase == 0) {
+            if (!mnee_scene_intersect(probe_P,
+                                      probe_D,
+                                      probe_tmin,
+                                      probe_tmax,
+                                      probe_self_obj,
+                                      probe_self_prim,
+                                      ls.object,
+                                      ls.prim,
+                                      pisect))
+            {
+              break;
+            }
+            uint hit_obj_flags = U32Buf(params.arrays.object_flag).v[pisect.object];
+            if ((hit_obj_flags & SD_OBJECT_CAUSTICS_CASTER) != 0u) {
+              if (vertex_count >= MNEE_MAX_CAUSTIC_CASTERS) {
+                ok = false;
+                break;
+              }
+              shader_setup_from_triangle_diff(pisect.object,
+                                              pisect.prim,
+                                              pisect.u,
+                                              pisect.v,
+                                              pisect.t,
+                                              probe_D,
+                                              sd.dP,
+                                              0.0,
+                                              sd_v);
+              if ((uint(sd_v.shader) & SHADER_SMOOTH_NORMAL) == 0u) {
+                ok = false;
+                break;
+              }
+              need_eval = true;
+            }
+            probe_self_obj = pisect.object;
+            probe_self_prim = pisect.prim;
+            probe_tmin = intersection_t_offset(pisect.t);
+          }
+          else {
+            ManifoldVertexGeom mv = g_mnee_v[step].g;
+            float seg_len;
+            vec3 seg_D = safe_normalize_len(mv.p - probe_P, seg_len);
+            if (mnee_scene_intersect(probe_P,
+                                     seg_D,
+                                     0.0,
+                                     seg_len,
+                                     probe_self_obj,
+                                     probe_self_prim,
+                                     ls.object,
+                                     ls.prim,
+                                     pisect))
+            {
+              if (pisect.object != mv.object || abs(seg_len - pisect.t) > MNEE_MIN_DISTANCE) {
+                ok = false;
+                break;
+              }
+            }
+            probe_P = mv.p;
+            probe_self_obj = mv.object;
+            probe_self_prim = mv.prim;
+
+            eval_wi = -cur_wo;
+            shader_setup_from_triangle_diff(
+                mv.object, mv.prim, mv.uv.x, mv.uv.y, cur_wo_len, -eval_wi, sd.dP, 0.0, sd_v);
+            sd_v.ray_bounces = uvec4(uint(orig_bounce + 1 + step),
+                                     uint(orig_diffuse + 1),
+                                     uint(orig_glossy),
+                                     (uint(orig_transp) & 0xFFFFu) |
+                                         (uint(orig_transm + step) << 16u));
+            need_eval = true;
+          }
+
+          if (need_eval) {
+            svm_eval_surface(sd_v, PATH_RAY_VISIBILITY_DIFFUSE, 0u);
+
+            bool found_ref = false;
+            VkClosure sc_ref;
+            for (int ci = 0; ci < g_svm_num_closures; ++ci) {
+              uint ct = g_svm_closures[ci].type;
+              if (ct == VK_BSDF_GLASS_GGX || ct == VK_BSDF_GLASS_BECKMANN ||
+                  ct == VK_BSDF_REFRACTION_GGX || ct == VK_BSDF_REFRACTION_BECKMANN)
+              {
+                sc_ref = g_svm_closures[ci];
+                found_ref = true;
+                break;
+              }
+            }
+            if (!found_ref) {
+              ok = false;
+              break;
+            }
+
+            if (phase == 0) {
+              float eta = sd_v.backfacing ? (1.0 / max(sc_ref.ior, 1e-5)) : sc_ref.ior;
+              vec2 h = vec2(0.0);
+              if (sc_ref.roughness > 0.0 && sc_ref.alpha_y > 0.0) {
+                vec2 bsdf_uv = path_rng_2D(
+                    rng_pixel, sample_idx, rng_offset + uint(PRNG_SURFACE_BSDF));
+                h = mnee_sample_bsdf_dh(
+                    sc_ref.type, sc_ref.roughness, sc_ref.alpha_y, bsdf_uv.x, bsdf_uv.y);
+              }
+              mnee_setup_manifold_vertex_geom(g_mnee_v[vertex_count].g, eta, h, pisect);
+              g_mnee_v[vertex_count].a = vec4(0.0);
+              g_mnee_v[vertex_count].b = vec4(1.0, 0.0, 0.0, 1.0);
+              g_mnee_v[vertex_count].c = vec4(0.0);
+              g_mnee_v[vertex_count].constraint = vec2(0.0);
+              ++vertex_count;
+            }
+            else {
+              vec3 next_wo = (step == vertex_count - 1) ?
+                                 (light_fixed_direction ? ls.D : (ls.P - g_mnee_v[step].g.p)) :
+                                 (g_mnee_v[step + 1].g.p - g_mnee_v[step].g.p);
+              cur_wo = safe_normalize_len(next_wo, cur_wo_len);
+              mnee_throughput *= mnee_eval_bsdf_contribution(sc_ref, eval_wi, cur_wo);
+              if (reduce_max_v3(mnee_throughput) <= 0.0) {
+                ok = false;
+                break;
+              }
+            }
+          }
+        }
+
+        if (phase == 0) {
+          uint mnee_flags = state_get_mnee(state) & ~PATH_MNEE_VALID;
+          state_set_mnee(state, mnee_flags);
+
+          if (!ok || vertex_count == 0 ||
+              (orig_transm + vertex_count - 1 >= params.data.integrator.max_transmission_bounce) ||
+              (orig_diffuse + 1 >= params.data.integrator.max_diffuse_bounce) ||
+              (orig_bounce + vertex_count >= params.data.integrator.max_bounce))
+          {
+            ok = false;
+            break;
+          }
+
+          state_set_mnee(state, mnee_flags | PATH_MNEE_VALID);
+
+          light_fixed_direction = (ls.t == FLT_MAX);
+          if (ls.type == LIGHT_AREA && LightBuf(params.arrays.lights).v[ls.prim].u[12] == 0.0) {
+            light_fixed_direction = true;
+          }
+
+          if (!mnee_newton_solver(sd, ls, light_fixed_direction, vertex_count)) {
+            ok = false;
+            break;
+          }
+
+          cur_wo = safe_normalize_len(g_mnee_v[0].g.p - sd.P, cur_wo_len);
+          mnee_wo = cur_wo;
+
+          uint path_flag = state_get_flag(state);
+          light_sample_update(
+              ls, g_mnee_v[vertex_count - 1].g.p, g_mnee_v[vertex_count - 1].g.n, path_flag);
+          if (ls.pdf <= 0.0 || ls.eval_fac <= 0.0) {
+            ok = false;
+            break;
+          }
+          mnee_throughput = vec3(ls.eval_fac / ls.pdf);
+
+          float dx1_dxlight;
+          if (!mnee_compute_transfer_matrix(
+                  sd, ls, light_fixed_direction, vertex_count, dx1_dxlight))
+          {
+            ok = false;
+            break;
+          }
+          float dw0_dx1 = abs(dot(cur_wo, g_mnee_v[0].g.n)) / max(cur_wo_len * cur_wo_len, 1e-12);
+          mnee_throughput *= min(dw0_dx1 * dx1_dxlight, 2.0);
+
+          probe_P = sd.P;
+          probe_self_obj = sd.object;
+          probe_self_prim = sd.prim;
+        }
+      }
+
+      if (ok && vertex_count > 0 && !any(isnan(mnee_throughput)) && !any(isinf(mnee_throughput)) &&
+          reduce_max_v3(mnee_throughput) > 0.0)
+      {
+        ManifoldVertexGeom v_last = g_mnee_v[vertex_count - 1].g;
+        vec3 sh_D = (ls.t == FLT_MAX) ? ls.D : safe_normalize(ls.P - v_last.p);
+        vec3 offset_Ng = (dot(sh_D, v_last.ng) >= 0.0) ? v_last.ng : -v_last.ng;
+        vec3 sh_P = surface_ray_offset(v_last.object, v_last.prim, v_last.p, sh_D, offset_Ng);
+
+        int sh = integrator_shadow_path_init(DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING);
+        state_set_mnee_shadow_state(state, sh);
+        I32Buf(params.state.shadow_isect_prim[2]).v[sh] = state;
+
+        /* Pack LightSample + MNEE ray into shadow slot (state_util.h:365-408) */
+        F32Buf(params.state.shadow_isect_t[0]).v[sh] = ls.P.x;
+        F32Buf(params.state.shadow_isect_u[0]).v[sh] = ls.P.y;
+        F32Buf(params.state.shadow_isect_v[0]).v[sh] = ls.P.z;
+        F32Buf(params.state.shadow_isect_t[1]).v[sh] = mnee_wo.x;
+        F32Buf(params.state.shadow_isect_u[1]).v[sh] = mnee_wo.y;
+        F32Buf(params.state.shadow_isect_v[1]).v[sh] = mnee_wo.z;
+        shadow_set_ray_tmin(sh, ls.t);
+        shadow_set_ray_tmax(sh, ls.pdf);
+        F32Buf(params.state.shadow_isect_t[2]).v[sh] = ls.eval_fac;
+        shadow_set_ray_self_light_object(sh, ls.object);
+        shadow_set_ray_self_light_prim(sh, ls.prim);
+        I32Buf(params.state.shadow_isect_object[0]).v[sh] = ls.shader;
+        I32Buf(params.state.shadow_isect_prim[0]).v[sh] = ls.group + 1;
+        I32Buf(params.state.shadow_isect_type[0]).v[sh] = ls.type;
+
+        I32Buf(params.state.shadow_isect_prim[1]).v[sh] = vertex_count;
+        shadow_set_throughput(sh, mnee_throughput);
+        shadow_set_ray_D(sh, ls.D);
+        shadow_set_ray_P(sh, sh_P);
+        shadow_set_ray_dP(sh, sd.dP);
+        shadow_set_ray_dD(sh, 0.0);
+        I32Buf(params.state.shadow_isect_object[1]).v[sh] = v_last.object;
+        I32Buf(params.state.shadow_isect_type[1]).v[sh] = v_last.prim;
+
+        state_set_mnee(state, state_get_mnee(state) | PATH_MNEE_SAMPLED);
+      }
+    }
+  }
+
+  integrator_path_next_sorted(state,
+                              DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE,
+                              DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE,
+                              uint(shader_id));
+}
