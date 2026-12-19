@@ -1,0 +1,133 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "bvh2.glsl"
+#include "state.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+uint path_ray_visibility(int state)
+{
+  uint vis = state_get_visibility(state);
+  if ((vis & PATH_RAY_VISIBILITY_TRANSMIT) != 0u) {
+    vis &= ~(PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY);
+  }
+  return vis;
+}
+
+float path_continuation_prob(int state, uint path_flag)
+{
+  if ((path_flag & PATH_RAY_TRANSPARENT) != 0u) {
+    int tb = int(state_get_transparent_bounce(state));
+    if (tb <= params.data.integrator.transparent_min_bounce) {
+      return 1.0;
+    }
+  }
+  else {
+    int b = int(state_get_bounce(state));
+    if (b <= params.data.integrator.min_bounce) {
+      return 1.0;
+    }
+  }
+  vec3 throughput = state_get_throughput(state);
+  return min(sqrt(reduce_max_v3(abs(throughput))), 1.0);
+}
+
+void main()
+{
+  uint64_t path_index_ptr = arg_ptr(0);
+  /* uint64_t render_buffer = arg_ptr(1); */
+  int work_size = arg_int(2);
+
+  int global_index = int(gl_GlobalInvocationID.x);
+  if (global_index >= work_size) {
+    return;
+  }
+
+  int state = (path_index_ptr != 0ul) ? I32Buf(path_index_ptr).v[global_index] : global_index;
+
+  vec3 ray_P = state_get_ray_P(state);
+  vec3 ray_D = state_get_ray_D(state);
+  float ray_tmin = state_get_ray_tmin(state);
+  float ray_tmax = state_get_ray_tmax(state);
+
+  uint visibility = path_ray_visibility(state);
+  int last_object = state_get_isect_object(state);
+  int last_prim = state_get_isect_prim(state);
+
+  BvhIntersection isect;
+  bool hit = bvh2_intersect(
+      ray_P, ray_D, ray_tmin, ray_tmax, visibility, last_object, last_prim, OBJECT_NONE, PRIM_NONE, false, isect);
+
+  if (!hit) {
+    isect.prim = PRIM_NONE;
+    isect.object = OBJECT_NONE;
+    isect.type = PRIMITIVE_NONE;
+  }
+
+  state_set_isect_t(state, isect.t);
+  state_set_isect_u(state, isect.u);
+  state_set_isect_v(state, isect.v);
+  state_set_isect_prim(state, isect.prim);
+  state_set_isect_object(state, isect.object);
+  state_set_isect_type(state, isect.type);
+
+  if (hit) {
+    int raw_shader = int(U32Buf(params.arrays.tri_shader).v[isect.prim]);
+    int shader_id = raw_shader & int(SHADER_MASK);
+    int shader_flags = ShaderBuf(params.arrays.shaders).v[shader_id].flags;
+    uint path_flag = state_get_flag(state);
+
+    /* Handle max bounce termination */
+    if ((path_flag & PATH_RAY_TERMINATE_AFTER_TRANSPARENT) != 0u) {
+      if ((shader_flags & (SD_HAS_EMISSION | SD_HAS_TRANSPARENT_SHADOW)) == 0) {
+        integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+        return;
+      }
+      if ((shader_flags & SD_HAS_TRANSPARENT_SHADOW) == 0) {
+        path_flag |= PATH_RAY_TERMINATE_ON_NEXT_SURFACE;
+        state_set_flag(state, path_flag);
+      }
+    }
+
+    /* Russian roulette termination */
+    float cont_prob = path_continuation_prob(state, path_flag);
+    state_set_continuation_prob(state, cont_prob);
+
+    if (cont_prob < 1.0) {
+      uint rng_pixel = state_get_rng_pixel(state);
+      uint sample_idx = state_get_sample(state);
+      uint rng_offset = state_get_rng_offset(state);
+      float r = path_rng_1D(rng_pixel, sample_idx, rng_offset + uint(PRNG_TERMINATE));
+      if (cont_prob <= 0.0 || r >= cont_prob) {
+        if ((shader_flags & SD_HAS_EMISSION) != 0) {
+          path_flag |= PATH_RAY_TERMINATE_ON_NEXT_SURFACE;
+          state_set_flag(state, path_flag);
+        }
+        else {
+          integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+          return;
+        }
+      }
+    }
+
+    integrator_path_next_sorted(state,
+                                DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST,
+                                DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE,
+                                uint(shader_id));
+  }
+  else {
+    int bounce = int(state_get_bounce(state));
+    if ((params.data.integrator.filter_closures & FILTER_CLOSURE_DIRECT_LIGHT) != 0 && bounce == 1) {
+      integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+    }
+    else {
+      integrator_path_next(state,
+                           DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST,
+                           DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND);
+    }
+  }
+}

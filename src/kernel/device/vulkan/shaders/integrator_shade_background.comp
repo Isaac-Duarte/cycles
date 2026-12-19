@@ -1,0 +1,87 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "state.glsl"
+#include "svm.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+bool is_light_visible_to_path(uint shader_bits, uint path_visibility)
+{
+  if ((shader_bits & SHADER_EXCLUDE_ANY) == 0u) {
+    return true;
+  }
+  if ((shader_bits & SHADER_EXCLUDE_CAMERA) != 0u &&
+      (path_visibility & PATH_RAY_VISIBILITY_CAMERA) != 0u)
+  {
+    return false;
+  }
+  if ((shader_bits & SHADER_EXCLUDE_DIFFUSE) != 0u &&
+      (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) != 0u)
+  {
+    return false;
+  }
+  if ((shader_bits & SHADER_EXCLUDE_GLOSSY) != 0u &&
+      (path_visibility & PATH_RAY_VISIBILITY_GLOSSY) != 0u)
+  {
+    return false;
+  }
+  if ((shader_bits & SHADER_EXCLUDE_TRANSMIT) != 0u &&
+      (path_visibility & PATH_RAY_VISIBILITY_TRANSMIT) != 0u)
+  {
+    return false;
+  }
+  return true;
+}
+
+void main()
+{
+  uint64_t path_index_ptr = arg_ptr(0);
+  uint64_t render_buffer = arg_ptr(1);
+  int work_size = arg_int(2);
+
+  int global_index = int(gl_GlobalInvocationID.x);
+  if (global_index >= work_size) {
+    return;
+  }
+
+  int state = (path_index_ptr != 0ul) ? I32Buf(path_index_ptr).v[global_index] : global_index;
+
+  uint path_visibility = state_get_visibility(state);
+  uint path_flag = state_get_flag(state);
+  uint pixel_index = state_get_render_pixel_index(state);
+  uint sample_idx = state_get_sample(state);
+  int bounce = int(state_get_bounce(state));
+  vec3 throughput = state_get_throughput(state);
+
+  bool is_transparent_bg = (params.data.background.transparent != 0) &&
+                           ((path_flag & PATH_RAY_TRANSPARENT_BACKGROUND) != 0u);
+  float transparent = is_transparent_bg ? average_v3(throughput) : 0.0;
+
+  vec3 L = vec3(0.0);
+  if (!is_transparent_bg) {
+    int bg_shader = params.data.background.surface_shader;
+    if (bg_shader != SHADER_NONE && is_light_visible_to_path(uint(bg_shader), path_visibility)) {
+      if (!shader_constant_emission(bg_shader, L)) {
+        VkShaderData sd;
+        shader_setup_from_background(state_get_ray_D(state), sd);
+        VkSvmResult svm_res;
+        svm_eval_surface(sd, path_visibility, path_flag | PATH_RAY_EMISSION, svm_res);
+        L = svm_res.background;
+      }
+    }
+  }
+
+  vec3 contribution = film_clamp_light(throughput * L, bounce - 1);
+  if (is_transparent_bg) {
+    film_write_transparent(render_buffer, pixel_index, transparent);
+  }
+  else {
+    film_write_combined_transparent(render_buffer, pixel_index, sample_idx, contribution, transparent);
+  }
+
+  integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND);
+}

@@ -1,0 +1,392 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#ifndef VULKAN_SHADERS_COMMON_GLSL
+#define VULKAN_SHADERS_COMMON_GLSL
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_float : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* --------------------------------------------------------------------
+ * Mathematical & Sentinel Constants
+ */
+
+const float M_PI_F = 3.14159265358979323846;
+const float M_2PI_F = 6.28318530717958647692;
+const float M_PI_2_F = 1.57079632679489661923;
+const float M_1_PI_F = 0.31830988618379067154;
+const float FLT_MAX = 3.402823466e+38;
+const float FLT_MIN = 1.175494351e-38;
+const float FLT_EPSILON = 1.192092896e-07;
+
+const int SHADER_NONE = -1;
+const int OBJECT_NONE = -1;
+const int PRIM_NONE = -1;
+const int LAMP_NONE = -1;
+const int PASS_UNUSED = -1;
+const int LIGHTGROUP_NONE = -1;
+
+const int FILTER_TABLE_SIZE = 1024;
+const int ENTRYPOINT_SENTINEL = 0x76543210;
+const int BVH_STACK_SIZE = 64;
+
+const uint VULKAN_INTEGRATOR_KERNEL_NUM = 18u;
+const uint VULKAN_SHADOW_ISECT_SIZE = 4u;
+
+/* --------------------------------------------------------------------
+ * DeviceKernel enum (must match src/kernel/types.h)
+ */
+
+const uint DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA = 0u;
+const uint DEVICE_KERNEL_INTEGRATOR_INIT_FROM_BAKE = 1u;
+const uint DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST = 2u;
+const uint DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW = 3u;
+const uint DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE = 4u;
+const uint DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK = 5u;
+const uint DEVICE_KERNEL_INTEGRATOR_INTERSECT_DEDICATED_LIGHT = 6u;
+const uint DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE = 7u;
+const uint DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND = 8u;
+const uint DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE = 9u;
+const uint DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_FORWARD = 10u;
+const uint DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE = 11u;
+const uint DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE = 12u;
+const uint DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME = 13u;
+const uint DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME_RAY_MARCHING = 14u;
+const uint DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW = 15u;
+const uint DEVICE_KERNEL_INTEGRATOR_SHADE_DEDICATED_LIGHT = 16u;
+const uint DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING = 17u;
+
+/* --------------------------------------------------------------------
+ * Path & Ray Visibility / Flags (must match src/kernel/types.h)
+ */
+
+const uint PATH_RAY_VISIBILITY_NONE = 0u;
+const uint PATH_RAY_VISIBILITY_CAMERA = (1u << 0u);
+const uint PATH_RAY_VISIBILITY_TRANSMIT = (1u << 1u);
+const uint PATH_RAY_VISIBILITY_DIFFUSE = (1u << 2u);
+const uint PATH_RAY_VISIBILITY_GLOSSY = (1u << 3u);
+const uint PATH_RAY_VISIBILITY_VOLUME_SCATTER = (1u << 4u);
+const uint PATH_RAY_VISIBILITY_SHADOW_OPAQUE = (1u << 5u);
+const uint PATH_RAY_VISIBILITY_SHADOW_TRANSPARENT = (1u << 6u);
+const uint PATH_RAY_VISIBILITY_SHADOW = (PATH_RAY_VISIBILITY_SHADOW_OPAQUE |
+                                         PATH_RAY_VISIBILITY_SHADOW_TRANSPARENT);
+const uint PATH_RAY_VISIBILITY_NODE_UNALIGNED = (1u << 15u);
+
+const uint PATH_RAY_FLAG_NONE = 0u;
+const uint PATH_RAY_REFLECT = (1u << 0u);
+const uint PATH_RAY_SINGULAR = (1u << 1u);
+const uint PATH_RAY_TRANSPARENT = (1u << 2u);
+const uint PATH_RAY_IMPORTANCE_BAKE = (1u << 3u);
+const uint PATH_RAY_DIFFUSE_ANCESTOR = (1u << 4u);
+const uint PATH_RAY_EMISSION = (1u << 5u);
+const uint PATH_RAY_MIS_HAD_TRANSMISSION = (1u << 6u);
+const uint PATH_RAY_MIS_SKIP = (1u << 7u);
+const uint PATH_RAY_SINGLE_PASS_DONE = (1u << 8u);
+const uint PATH_RAY_TRANSPARENT_BACKGROUND = (1u << 9u);
+const uint PATH_RAY_TERMINATE_ON_NEXT_SURFACE = (1u << 10u);
+const uint PATH_RAY_TERMINATE_IN_NEXT_VOLUME = (1u << 11u);
+const uint PATH_RAY_TERMINATE_AFTER_TRANSPARENT = (1u << 12u);
+const uint PATH_RAY_TERMINATE_AFTER_VOLUME = (1u << 13u);
+const uint PATH_RAY_SURFACE_PASS = (1u << 18u);
+const uint PATH_RAY_VOLUME_PASS = (1u << 19u);
+const uint PATH_RAY_ANY_PASS = (PATH_RAY_SURFACE_PASS | PATH_RAY_VOLUME_PASS);
+const uint PATH_RAY_SHADOW_FOR_AO = (1u << 20u);
+const uint PATH_RAY_SHADOW_CATCHER_PASS = (1u << 22u);
+
+/* --------------------------------------------------------------------
+ * Primitive, Shader, Object, Pass, Light, Camera Constants
+ */
+
+const int PRIMITIVE_NONE = 0;
+const int PRIMITIVE_TRIANGLE = (1 << 0);
+const int PRIMITIVE_LAMP = (1 << 5);
+const int PRIMITIVE_MOTION = (1 << 7);
+const int PRIMITIVE_ALL = 0xFF;
+
+const uint SHADER_SMOOTH_NORMAL = (1u << 31u);
+const uint SHADER_CAST_SHADOW = (1u << 30u);
+const uint SHADER_USE_MIS = (1u << 28u);
+const uint SHADER_EXCLUDE_DIFFUSE = (1u << 27u);
+const uint SHADER_EXCLUDE_GLOSSY = (1u << 26u);
+const uint SHADER_EXCLUDE_TRANSMIT = (1u << 25u);
+const uint SHADER_EXCLUDE_CAMERA = (1u << 24u);
+const uint SHADER_EXCLUDE_SCATTER = (1u << 23u);
+const uint SHADER_EXCLUDE_SHADOW_CATCHER = (1u << 22u);
+const uint SHADER_EXCLUDE_ANY = (SHADER_EXCLUDE_DIFFUSE | SHADER_EXCLUDE_GLOSSY |
+                                 SHADER_EXCLUDE_TRANSMIT | SHADER_EXCLUDE_CAMERA |
+                                 SHADER_EXCLUDE_SCATTER | SHADER_EXCLUDE_SHADOW_CATCHER);
+const uint SHADER_MASK = ~(SHADER_SMOOTH_NORMAL | SHADER_CAST_SHADOW | SHADER_USE_MIS |
+                           SHADER_EXCLUDE_ANY);
+
+const int SD_MIS_FRONT = (1 << 16);
+const int SD_HAS_TRANSPARENT_SHADOW = (1 << 17);
+const int SD_HAS_CONSTANT_EMISSION = (1 << 27);
+const int SD_HAS_EMISSION = (1 << 29);
+const int SD_HAS_RAYTRACE = (1 << 30);
+const int SD_MIS_BACK = (1 << 31);
+
+const uint SD_OBJECT_HOLDOUT_MASK = (1u << 0u);
+const uint SD_OBJECT_MOTION = (1u << 1u);
+const uint SD_OBJECT_TRANSFORM_APPLIED = (1u << 2u);
+const uint SD_OBJECT_NEGATIVE_SCALE = (1u << 3u);
+const uint SD_OBJECT_HAS_CORNER_NORMALS = (1u << 12u);
+
+const int PASSMASK_COMBINED = (1 << 1);
+const int PASSMASK_EMISSION = (1 << 2);
+const int PASSMASK_BACKGROUND = (1 << 3);
+
+const int FILTER_CLOSURE_EMISSION = (1 << 0);
+const int FILTER_CLOSURE_DIFFUSE = (1 << 1);
+const int FILTER_CLOSURE_GLOSSY = (1 << 2);
+const int FILTER_CLOSURE_TRANSMISSION = (1 << 3);
+const int FILTER_CLOSURE_TRANSPARENT = (1 << 4);
+const int FILTER_CLOSURE_DIRECT_LIGHT = (1 << 5);
+
+const int CAMERA_PERSPECTIVE = 0;
+const int CAMERA_ORTHOGRAPHIC = 1;
+const int CAMERA_PANORAMA = 2;
+const int CAMERA_CUSTOM = 3;
+
+const int LIGHT_POINT = 0;
+const int LIGHT_SUN = 1;
+const int LIGHT_BACKGROUND = 2;
+const int LIGHT_AREA = 3;
+const int LIGHT_SPOT = 4;
+const int LIGHT_TRIANGLE = 5;
+
+const uint LIGHT_TREE_INSTANCE = (1u << 0u);
+const uint LIGHT_TREE_INNER = (1u << 1u);
+const uint LIGHT_TREE_LEAF = (1u << 2u);
+const uint LIGHT_TREE_DISTANT = (1u << 3u);
+
+/* PRNG Dimensions (src/kernel/types.h) */
+const int PRNG_FILTER = 0;
+const int PRNG_LENS_TIME = 1;
+const int PRNG_TERMINATE = 0;
+const int PRNG_LIGHT = 1;
+const int PRNG_LIGHT_TERMINATE = 2;
+const int PRNG_SURFACE_BSDF = 3;
+const int PRNG_BOUNCE_NUM = 16;
+
+/* Kernel features (src/kernel/features.h) */
+const uint64_t KERNEL_FEATURE_LIGHT_TREE = (uint64_t(1) << 12);
+
+/* --------------------------------------------------------------------
+ * Half-Float Helpers (IEEE-754 fp16 stored in uint16_t)
+ */
+
+uint16_t float_to_half_u16(float x)
+{
+  return uint16_t(packHalf2x16(vec2(x, 0.0)) & 0xFFFFu);
+}
+
+float half_u16_to_float(uint16_t h)
+{
+  return unpackHalf2x16(uint(h)).x;
+}
+
+/* --------------------------------------------------------------------
+ * Basic Math & Transform Helpers
+ */
+
+float sqr(float x)
+{
+  return x * x;
+}
+
+float saturatef(float x)
+{
+  return clamp(x, 0.0, 1.0);
+}
+
+float safe_sqrtf(float x)
+{
+  return sqrt(max(x, 0.0));
+}
+
+float safe_acosf(float x)
+{
+  return acos(clamp(x, -1.0, 1.0));
+}
+
+float copysignf(float mag, float sgn)
+{
+  return (sgn < 0.0) ? -abs(mag) : abs(mag);
+}
+
+vec3 safe_normalize(vec3 v)
+{
+  float len2 = dot(v, v);
+  return (len2 > 0.0) ? (v * inversesqrt(len2)) : vec3(0.0);
+}
+
+vec3 safe_normalize_len(vec3 v, out float len_out)
+{
+  float len2 = dot(v, v);
+  if (len2 > 0.0) {
+    len_out = sqrt(len2);
+    return v / len_out;
+  }
+  len_out = 0.0;
+  return vec3(0.0);
+}
+
+bool is_zero_v3(vec3 v)
+{
+  return v.x == 0.0 && v.y == 0.0 && v.z == 0.0;
+}
+
+float average_v3(vec3 v)
+{
+  return (v.x + v.y + v.z) * (1.0 / 3.0);
+}
+
+float reduce_max_v3(vec3 v)
+{
+  return max(v.x, max(v.y, v.z));
+}
+
+float reduce_add_v3(vec3 v)
+{
+  return v.x + v.y + v.z;
+}
+
+bool isfinite_f(float x)
+{
+  return !isnan(x) && !isinf(x);
+}
+
+vec3 ensure_finite_v3(vec3 v)
+{
+  return vec3(
+      isfinite_f(v.x) ? v.x : 0.0,
+      isfinite_f(v.y) ? v.y : 0.0,
+      isfinite_f(v.z) ? v.z : 0.0);
+}
+
+float power_heuristic(float a, float b)
+{
+  return (a * a) / (a * a + b * b);
+}
+
+/* Affine 4x3 Transform (3 rows of vec4, matching ccl::Transform) */
+vec3 transform_point(vec4 row0, vec4 row1, vec4 row2, vec3 a)
+{
+  vec4 p = vec4(a, 1.0);
+  return vec3(dot(row0, p), dot(row1, p), dot(row2, p));
+}
+
+vec3 transform_direction(vec4 row0, vec4 row1, vec4 row2, vec3 a)
+{
+  return vec3(dot(row0.xyz, a), dot(row1.xyz, a), dot(row2.xyz, a));
+}
+
+vec3 transform_direction_transposed(vec4 row0, vec4 row1, vec4 row2, vec3 a)
+{
+  return vec3(row0.x * a.x + row1.x * a.y + row2.x * a.z,
+              row0.y * a.x + row1.y * a.y + row2.y * a.z,
+              row0.z * a.x + row1.z * a.y + row2.z * a.z);
+}
+
+/* 4x4 ProjectionTransform (4 rows of vec4, matching ccl::ProjectionTransform) */
+vec3 transform_perspective(vec4 r0, vec4 r1, vec4 r2, vec4 r3, vec3 a)
+{
+  vec4 b = vec4(a, 1.0);
+  vec3 c = vec3(dot(r0, b), dot(r1, b), dot(r2, b));
+  float w = dot(r3, b);
+  return (w != 0.0) ? (c / w) : vec3(0.0);
+}
+
+/* Orthonormal basis construction (Duff et al. 2017, matching Cycles make_orthonormals) */
+void make_orthonormals(vec3 N, out vec3 T, out vec3 B)
+{
+  if (N.z < -0.9999999) {
+    T = vec3(0.0, -1.0, 0.0);
+    B = vec3(-1.0, 0.0, 0.0);
+    return;
+  }
+  float a = 1.0 / (1.0 + N.z);
+  float b = -N.x * N.y * a;
+  T = vec3(1.0 - N.x * N.x * a, b, -N.x);
+  B = vec3(b, 1.0 - N.y * N.y * a, -N.y);
+}
+
+/* Concentric disk mapping + cosine-weighted hemisphere sampling */
+vec2 sample_uniform_disk(vec2 rand)
+{
+  float phi, r;
+  float a = 2.0 * rand.x - 1.0;
+  float b = 2.0 * rand.y - 1.0;
+
+  if (a == 0.0 && b == 0.0) {
+    return vec2(0.0);
+  }
+  if (a * a > b * b) {
+    r = a;
+    phi = (M_PI_F * 0.25) * (b / a);
+  }
+  else {
+    r = b;
+    phi = M_PI_2_F - (M_PI_F * 0.25) * (a / b);
+  }
+  return vec2(r * cos(phi), r * sin(phi));
+}
+
+void sample_cos_hemisphere(vec3 N, vec2 rand, out vec3 wo, out float pdf)
+{
+  vec2 disk = sample_uniform_disk(rand);
+  float z = safe_sqrtf(1.0 - dot(disk, disk));
+  vec3 T, B;
+  make_orthonormals(N, T, B);
+  wo = normalize(disk.x * T + disk.y * B + z * N);
+  pdf = z * M_1_PI_F;
+}
+
+/* Ray origin offset (Ray Tracing Gems Ch. 6, matching src/kernel/bvh/util.h) */
+vec3 ray_offset(vec3 P, vec3 Ng)
+{
+  const float int_scale = 256.0;
+  ivec3 of_i = ivec3(int(int_scale * Ng.x), int(int_scale * Ng.y), int(int_scale * Ng.z));
+  vec3 p_i = vec3(
+      intBitsToFloat(floatBitsToInt(P.x) + ((P.x < 0.0) ? -of_i.x : of_i.x)),
+      intBitsToFloat(floatBitsToInt(P.y) + ((P.y < 0.0) ? -of_i.y : of_i.y)),
+      intBitsToFloat(floatBitsToInt(P.z) + ((P.z < 0.0) ? -of_i.z : of_i.z)));
+  const float origin = 1.0 / 32.0;
+  const float float_scale = 1.0 / 65536.0;
+  return vec3(abs(P.x) < origin ? P.x + float_scale * Ng.x : p_i.x,
+              abs(P.y) < origin ? P.y + float_scale * Ng.y : p_i.y,
+              abs(P.z) < origin ? P.z + float_scale * Ng.z : p_i.z);
+}
+
+float intersection_t_offset(float t)
+{
+  if (t == 0.0) {
+    return FLT_MIN;
+  }
+  return uintBitsToFloat(floatBitsToUint(t) + 1u);
+}
+
+/* Octahedral normal decoding (matching src/util/types_normal.h) */
+vec3 decode_packed_normal(uint value)
+{
+  const uint mu = 0xFFFFu;
+  const float inv_hmu = 2.0 / float(mu);
+  float nx = float(value & mu) * inv_hmu - 1.0;
+  float ny = float((value >> 16u) & mu) * inv_hmu - 1.0;
+  float nz = 1.0 - abs(nx) - abs(ny);
+  float t = max(-nz, 0.0);
+  nx += copysignf(t, -nx);
+  ny += copysignf(t, -ny);
+  return normalize(vec3(nx, ny, nz));
+}
+
+#endif /* VULKAN_SHADERS_COMMON_GLSL */

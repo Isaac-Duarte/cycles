@@ -1,0 +1,251 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "state.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+float lookup_table_read(float x, int offset, int size)
+{
+  float fx = saturatef(x) * float(size - 1);
+  int idx = min(int(fx), size - 1);
+  int nidx = min(idx + 1, size - 1);
+  float t = fx - float(idx);
+  F32Buf lut = F32Buf(params.arrays.lookup_table);
+  float d0 = lut.v[offset + idx];
+  if (t == 0.0) {
+    return d0;
+  }
+  float d1 = lut.v[offset + nidx];
+  return mix(d0, d1, t);
+}
+
+void camera_sample_ray(uint x,
+                       uint y,
+                       vec2 rand_filter,
+                       vec2 rand_lens,
+                       out vec3 ray_P,
+                       out vec3 ray_D,
+                       out float ray_tmin,
+                       out float ray_tmax)
+{
+  vec2 raster = vec2(float(x), float(y));
+  if (params.data.integrator.pixel_jitter_x >= FLT_MAX * 0.5) {
+    if (params.arrays.lookup_table != 0ul) {
+      int foff = params.data.filter_table_offset;
+      raster.x += lookup_table_read(rand_filter.x, foff, FILTER_TABLE_SIZE);
+      raster.y += lookup_table_read(rand_filter.y, foff, FILTER_TABLE_SIZE);
+    }
+    else {
+      raster += rand_filter;
+    }
+  }
+  else {
+    raster -= vec2(params.data.integrator.pixel_jitter_x, params.data.integrator.pixel_jitter_y);
+  }
+
+  vec3 Pcamera = transform_perspective(params.data.cam.rastertocamera[0],
+                                       params.data.cam.rastertocamera[1],
+                                       params.data.cam.rastertocamera[2],
+                                       params.data.cam.rastertocamera[3],
+                                       vec3(raster, 0.0));
+
+  vec3 P = vec3(0.0);
+  vec3 D;
+  float nearclip = params.data.cam.nearclip;
+  float cliplength = params.data.cam.cliplength;
+
+  if (params.data.cam.type == CAMERA_ORTHOGRAPHIC) {
+    D = vec3(0.0, 0.0, 1.0);
+    if (params.data.cam.aperturesize > 0.0) {
+      vec2 lens_uv = sample_uniform_disk(rand_lens) * params.data.cam.aperturesize;
+      lens_uv.x *= params.data.cam.inv_aperture_ratio;
+      vec3 Pfocus = D * params.data.cam.focaldistance;
+      vec3 lens_uvw = vec3(lens_uv, 0.0);
+      D = normalize(Pfocus - lens_uvw);
+      P = Pcamera + lens_uvw + D * (nearclip / D.z);
+    }
+    else {
+      P = Pcamera + vec3(0.0, 0.0, nearclip);
+    }
+    ray_P = transform_point(params.data.cam.cameratoworld[0],
+                            params.data.cam.cameratoworld[1],
+                            params.data.cam.cameratoworld[2],
+                            P);
+    ray_D = normalize(transform_direction(params.data.cam.cameratoworld[0],
+                                          params.data.cam.cameratoworld[1],
+                                          params.data.cam.cameratoworld[2],
+                                          D));
+    ray_tmin = 0.0;
+    ray_tmax = cliplength;
+  }
+  else {
+    /* Perspective camera (default) */
+    D = Pcamera;
+    if (params.data.cam.aperturesize > 0.0) {
+      vec2 lens_uv = sample_uniform_disk(rand_lens) * params.data.cam.aperturesize;
+      lens_uv.x *= params.data.cam.inv_aperture_ratio;
+      float ft = params.data.cam.focaldistance / D.z;
+      vec3 Pfocus = D * ft;
+      P = vec3(lens_uv, 0.0);
+      D = normalize(Pfocus - P);
+    }
+
+    ray_P = transform_point(params.data.cam.cameratoworld[0],
+                            params.data.cam.cameratoworld[1],
+                            params.data.cam.cameratoworld[2],
+                            P);
+    ray_D = normalize(transform_direction(params.data.cam.cameratoworld[0],
+                                          params.data.cam.cameratoworld[1],
+                                          params.data.cam.cameratoworld[2],
+                                          D));
+
+    float z_inv = 1.0 / normalize(Pcamera).z;
+    ray_P += (nearclip * z_inv) * ray_D;
+    ray_tmin = 0.0;
+    ray_tmax = cliplength * z_inv;
+  }
+}
+
+void main()
+{
+  uint64_t tiles_ptr = arg_ptr(0);
+  int num_tiles = arg_int(1);
+  uint64_t render_buffer = arg_ptr(2);
+  int max_tile_work_size = arg_int(3);
+  uint64_t path_index_ptr = arg_ptr(4);
+  int num_active_paths = arg_int(5);
+
+  int work_index = int(gl_GlobalInvocationID.x);
+  int state = 0;
+  uint x = 0u;
+  uint y = 0u;
+  uint sample_idx = 0u;
+  bool from_tile = (tiles_ptr != 0ul);
+
+  if (from_tile) {
+    if (max_tile_work_size <= 0 || work_index >= max_tile_work_size * num_tiles) {
+      return;
+    }
+
+    int tile_index = work_index / max_tile_work_size;
+    int tile_work_index = work_index - tile_index * max_tile_work_size;
+
+    KernelWorkTile tile = WorkTileBuf(tiles_ptr).v[tile_index];
+    if (tile_work_index >= tile.work_size) {
+      return;
+    }
+
+    state = tile.path_index_offset + tile_work_index;
+
+    uint sample_off_local;
+    uint pixel_off;
+    if (params.data.integrator.scrambling_distance < 0.9) {
+      uint tile_pixels = tile.w * tile.h;
+      sample_off_local = uint(tile_work_index) / tile_pixels;
+      pixel_off = uint(tile_work_index) - sample_off_local * tile_pixels;
+    }
+    else {
+      sample_off_local = uint(tile_work_index) % tile.num_samples;
+      pixel_off = uint(tile_work_index) / tile.num_samples;
+    }
+
+    uint y_off = pixel_off / tile.w;
+    uint x_off = pixel_off - y_off * tile.w;
+    x = tile.x + x_off;
+    y = tile.y + y_off;
+    uint scheduled_sample = tile.start_sample + sample_off_local;
+
+    uint render_pixel_index = uint(tile.offset) + x + y * tile.stride;
+    state_set_render_pixel_index(state, render_pixel_index);
+    state_set_queued_kernel(state, 0u);
+
+    /* Adaptive sampling early out */
+    if (render_buffer != 0ul && !film_need_sample_pixel(render_buffer, render_pixel_index)) {
+      return;
+    }
+
+    /* Increment sample count pass and get effective sample index */
+    sample_idx = (render_buffer != 0ul) ?
+                     film_write_sample(
+                         render_buffer, render_pixel_index, scheduled_sample, tile.sample_offset) :
+                     scheduled_sample;
+  }
+  else {
+    if (work_index >= num_active_paths) {
+      return;
+    }
+    state = (path_index_ptr != 0ul) ? I32Buf(path_index_ptr).v[work_index] : work_index;
+    uint pixel_index = state_get_render_pixel_index(state);
+    uint w = max(uint(params.data.cam.width), 1u);
+    x = pixel_index % w;
+    y = pixel_index / w;
+    sample_idx = state_get_sample(state);
+  }
+
+  uint rng_pixel = path_rng_pixel_init(x, y, uint(params.data.integrator.seed));
+
+  vec2 rand_filter = (sample_idx == 0u) ? vec2(0.5) :
+                                          path_rng_2D(rng_pixel, sample_idx, uint(PRNG_FILTER));
+  vec2 rand_lens = (params.data.cam.aperturesize > 0.0) ?
+                       path_rng_3D(rng_pixel, sample_idx, uint(PRNG_LENS_TIME)).yz :
+                       vec2(0.0);
+
+  vec3 ray_P, ray_D;
+  float ray_tmin, ray_tmax;
+  camera_sample_ray(x, y, rand_filter, rand_lens, ray_P, ray_D, ray_tmin, ray_tmax);
+
+  /* Write ray */
+  state_set_ray_P(state, ray_P);
+  state_set_ray_D(state, ray_D);
+  state_set_ray_tmin(state, ray_tmin);
+  state_set_ray_tmax(state, ray_tmax);
+  state_set_ray_dP(state, 0.0);
+  state_set_ray_dD(state, 0.0);
+  state_set_ray_time(state, 0.5);
+
+  /* Initialize integrator path state */
+  state_set_sample(state, sample_idx);
+  state_set_bounce(state, 0u);
+  state_set_diffuse_bounce(state, 0u);
+  state_set_glossy_bounce(state, 0u);
+  state_set_transmission_bounce(state, 0u);
+  state_set_transparent_bounce(state, 0u);
+  if (params.state.path_volume_bounce != 0ul) {
+    U16Buf(params.state.path_volume_bounce).v[state] = uint16_t(0u);
+  }
+  if (params.state.path_volume_bounds_bounce != 0ul) {
+    U16Buf(params.state.path_volume_bounds_bounce).v[state] = uint16_t(0u);
+  }
+  state_set_rng_pixel(state, rng_pixel);
+  state_set_rng_offset(state, uint(PRNG_BOUNCE_NUM));
+  state_set_visibility(state, PATH_RAY_VISIBILITY_CAMERA);
+  state_set_flag(state, PATH_RAY_MIS_SKIP | PATH_RAY_TRANSPARENT_BACKGROUND);
+  state_set_mis_ray_pdf(state, 0.0);
+  state_set_mis_origin_n(state, vec3(0.0));
+  state_set_min_ray_pdf(state, FLT_MAX);
+  state_set_continuation_prob(state, 1.0);
+  state_set_throughput(state, vec3(1.0));
+  if (params.state.path_optical_depth != 0ul) {
+    F32Buf(params.state.path_optical_depth).v[state] = 0.0;
+  }
+
+  state_set_isect_object(state, OBJECT_NONE);
+  state_set_isect_prim(state, PRIM_NONE);
+  state_set_isect_type(state, PRIMITIVE_NONE);
+  state_set_isect_t(state, ray_tmax);
+  state_set_isect_u(state, 0.0);
+  state_set_isect_v(state, 0.0);
+
+  if (from_tile) {
+    integrator_path_init(state, DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+  }
+  else {
+    integrator_path_next(state,
+                         DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA,
+                         DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+  }
+}

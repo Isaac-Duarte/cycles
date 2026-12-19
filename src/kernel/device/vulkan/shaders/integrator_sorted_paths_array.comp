@@ -1,0 +1,36 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "state.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+  int num_states = arg_int(0);
+  int num_states_limit = arg_int(1);
+  uint64_t indices_ptr = arg_ptr(2);
+  /* uint64_t num_indices_ptr = arg_ptr(3); */
+  uint64_t key_counter_ptr = arg_ptr(4);
+  uint64_t key_prefix_sum_ptr = arg_ptr(5);
+  uint kernel_index = arg_uint(6);
+
+  int state_index = int(gl_GlobalInvocationID.x);
+  if (state_index >= num_states) {
+    return;
+  }
+
+  if (state_get_queued_kernel(state_index) == kernel_index) {
+    uint key = state_get_shader_sort_key(state_index);
+    int out_idx = atomicAdd(I32Buf(key_prefix_sum_ptr).v[key], 1);
+    if (out_idx < num_states_limit) {
+      I32Buf(indices_ptr).v[out_idx] = state_index;
+    }
+    else {
+      atomicAdd(I32Buf(key_counter_ptr).v[key], 1);
+    }
+  }
+}

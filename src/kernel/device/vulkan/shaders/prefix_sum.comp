@@ -1,0 +1,53 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "params.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared int s_totals[256];
+
+void main()
+{
+  uint64_t counter_ptr = arg_ptr(0);
+  uint64_t prefix_sum_ptr = arg_ptr(1);
+  int num_values = arg_int(2);
+
+  I32Buf counter = I32Buf(counter_ptr);
+  I32Buf prefix_sum = I32Buf(prefix_sum_ptr);
+
+  int lid = int(gl_LocalInvocationID.x);
+  int lsize = int(gl_WorkGroupSize.x);
+
+  int part_size = (num_values + lsize - 1) / lsize;
+  int start = part_size * lid;
+  int end = min(num_values, start + part_size);
+
+  int local_sum = 0;
+  for (int i = start; i < end; ++i) {
+    local_sum += counter.v[i];
+  }
+  s_totals[lid] = local_sum;
+  barrier();
+
+  if (lid == 0) {
+    int running = 0;
+    for (int i = 0; i < lsize; ++i) {
+      int v = s_totals[i];
+      s_totals[i] = running;
+      running += v;
+    }
+  }
+  barrier();
+
+  int offset = s_totals[lid];
+  for (int i = start; i < end; ++i) {
+    int c = counter.v[i];
+    prefix_sum.v[i] = offset;
+    counter.v[i] = 0;
+    offset += c;
+  }
+}

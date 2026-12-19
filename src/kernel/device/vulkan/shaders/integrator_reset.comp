@@ -1,0 +1,20 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "state.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+  int num_states = arg_int(0);
+  int state = int(gl_GlobalInvocationID.x);
+
+  if (state < num_states) {
+    state_set_queued_kernel(state, 0u);
+    shadow_set_queued_kernel(state, 0u);
+  }
+}

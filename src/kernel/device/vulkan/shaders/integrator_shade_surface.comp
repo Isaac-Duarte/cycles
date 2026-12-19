@@ -1,0 +1,322 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "state.glsl"
+#include "svm.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+float fresnel_dielectric(float cos_theta_i, float eta)
+{
+  float c = abs(cos_theta_i);
+  float g2 = eta * eta - 1.0 + c * c;
+  if (g2 <= 0.0) {
+    return 1.0;
+  }
+  float g = sqrt(g2);
+  float A = (g - c) / (g + c);
+  float B = (c * (g + c) - 1.0) / (c * (g - c) + 1.0);
+  return 0.5 * A * A * (1.0 + B * B);
+}
+
+/* GGX normal distribution sampling around N */
+vec3 sample_ggx_half_vector(vec3 N, float alpha, vec2 rand)
+{
+  float phi = M_2PI_F * rand.x;
+  float cos_theta = safe_sqrtf((1.0 - rand.y) / max(1.0 + (alpha * alpha - 1.0) * rand.y, 1e-7));
+  float sin_theta = safe_sqrtf(1.0 - cos_theta * cos_theta);
+  vec3 T, B;
+  make_orthonormals(N, T, B);
+  return normalize(T * (sin_theta * cos(phi)) + B * (sin_theta * sin(phi)) + N * cos_theta);
+}
+
+float ggx_g1(float cos_v, float alpha2)
+{
+  float tan2 = max(1.0 - cos_v * cos_v, 0.0) / max(cos_v * cos_v, 1e-7);
+  return 2.0 / (1.0 + sqrt(1.0 + alpha2 * tan2));
+}
+
+void main()
+{
+  uint64_t path_index_ptr = arg_ptr(0);
+  uint64_t render_buffer = arg_ptr(1);
+  int work_size = arg_int(2);
+
+  int global_index = int(gl_GlobalInvocationID.x);
+  if (global_index >= work_size) {
+    return;
+  }
+
+  int state = (path_index_ptr != 0ul) ? I32Buf(path_index_ptr).v[global_index] : global_index;
+
+  int object = state_get_isect_object(state);
+  int prim = state_get_isect_prim(state);
+  float u = state_get_isect_u(state);
+  float v = state_get_isect_v(state);
+  float t = state_get_isect_t(state);
+  vec3 ray_D = state_get_ray_D(state);
+
+  VkShaderData sd;
+  shader_setup_from_triangle(object, prim, u, v, t, ray_D, sd);
+
+  uint path_visibility = state_get_visibility(state);
+  uint path_flag = state_get_flag(state);
+  uint pixel_index = state_get_render_pixel_index(state);
+  uint sample_idx = state_get_sample(state);
+  int bounce = int(state_get_bounce(state));
+  vec3 throughput = state_get_throughput(state);
+
+  VkSvmResult svm_res;
+  svm_eval_surface(sd, path_visibility, path_flag, svm_res);
+
+  /* Holdout */
+  if (svm_res.has_holdout || ((sd.object_flag & SD_OBJECT_HOLDOUT_MASK) != 0u)) {
+    if ((path_flag & PATH_RAY_TRANSPARENT_BACKGROUND) != 0u) {
+      film_write_transparent(render_buffer, pixel_index, average_v3(throughput));
+    }
+    integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE);
+    return;
+  }
+
+  /* Direct emission accumulation (forward path tracing; MIS added in Commit 2 with NEE) */
+  if (!is_zero_v3(svm_res.emission) &&
+      (params.data.integrator.filter_closures & FILTER_CLOSURE_EMISSION) == 0)
+  {
+    vec3 contribution = film_clamp_light(throughput * svm_res.emission, bounce - 1);
+    film_write_combined(render_buffer, pixel_index, sample_idx, contribution);
+  }
+
+  /* Path termination after emission */
+  float cont_prob = ((path_flag & PATH_RAY_TERMINATE_ON_NEXT_SURFACE) != 0u) ?
+                        0.0 :
+                        state_get_continuation_prob(state);
+  if (cont_prob <= 0.0) {
+    integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE);
+    return;
+  }
+  if (cont_prob < 1.0) {
+    throughput /= cont_prob;
+    state_set_throughput(state, throughput);
+  }
+
+  if (svm_res.num_closures == 0) {
+    integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE);
+    return;
+  }
+
+  /* Pick a BSDF closure proportional to average weight */
+  uint rng_pixel = state_get_rng_pixel(state);
+  uint rng_offset = state_get_rng_offset(state);
+  vec3 rand_bsdf = path_rng_3D(rng_pixel, sample_idx, rng_offset + uint(PRNG_SURFACE_BSDF));
+
+  float total_w = 0.0;
+  for (int i = 0; i < svm_res.num_closures; ++i) {
+    total_w += max(average_v3(svm_res.closures[i].weight), 0.0);
+  }
+  if (total_w <= 0.0) {
+    integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE);
+    return;
+  }
+
+  float r_pick = rand_bsdf.z * total_w;
+  int picked = svm_res.num_closures - 1;
+  float accum = 0.0;
+  for (int i = 0; i < svm_res.num_closures; ++i) {
+    float cw = max(average_v3(svm_res.closures[i].weight), 0.0);
+    accum += cw;
+    if (r_pick <= accum) {
+      picked = i;
+      break;
+    }
+  }
+
+  VkClosure sc = svm_res.closures[picked];
+  float pick_prob = max(average_v3(sc.weight), 1e-6) / total_w;
+
+  /* Sample BSDF */
+  vec3 wo = vec3(0.0);
+  vec3 bsdf_weight = vec3(0.0);
+  float bsdf_pdf = 0.0;
+  bool is_transparent = false;
+  bool is_transmit = false;
+  bool is_diffuse = false;
+  bool is_glossy = false;
+  bool is_singular = false;
+
+  if (sc.type == VK_BSDF_TRANSPARENT) {
+    is_transparent = true;
+    bsdf_weight = sc.weight / pick_prob;
+  }
+  else if (sc.type == VK_BSDF_DIFFUSE) {
+    sample_cos_hemisphere(sc.N, rand_bsdf.xy, wo, bsdf_pdf);
+    if (dot(wo, sd.Ng) <= 0.0) {
+      integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE);
+      return;
+    }
+    bsdf_weight = sc.weight / pick_prob;
+    is_diffuse = true;
+  }
+  else if (sc.type == VK_BSDF_GLOSSY) {
+    float alpha = max(sqr(sc.roughness), 1e-4);
+    if (alpha <= 1e-3) {
+      wo = reflect(-sd.wi, sc.N);
+      bsdf_pdf = 1.0;
+      bsdf_weight = sc.weight / pick_prob;
+      is_singular = true;
+    }
+    else {
+      vec3 H = sample_ggx_half_vector(sc.N, alpha, rand_bsdf.xy);
+      wo = reflect(-sd.wi, H);
+      float NdotV = dot(sc.N, sd.wi);
+      float NdotL = dot(sc.N, wo);
+      float NdotH = max(dot(sc.N, H), 1e-6);
+      float VdotH = max(dot(sd.wi, H), 1e-6);
+      if (NdotV <= 0.0 || NdotL <= 0.0 || dot(wo, sd.Ng) <= 0.0) {
+        integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE);
+        return;
+      }
+      float a2 = alpha * alpha;
+      float G = ggx_g1(NdotV, a2) * ggx_g1(NdotL, a2);
+      float weight_fac = min((G * VdotH) / max(NdotV * NdotH, 1e-6), 4.0);
+      bsdf_weight = (sc.weight * weight_fac) / pick_prob;
+      float denom = sqr(NdotH * NdotH * (a2 - 1.0) + 1.0);
+      float D = a2 / max(M_PI_F * denom, 1e-7);
+      bsdf_pdf = (D * NdotH) / max(4.0 * VdotH, 1e-6);
+      is_glossy = true;
+    }
+  }
+  else if (sc.type == VK_BSDF_GLASS) {
+    float alpha = max(sqr(sc.roughness), 1e-4);
+    vec3 H = (alpha <= 1e-3) ? sc.N : sample_ggx_half_vector(sc.N, alpha, rand_bsdf.xy);
+    float eta = sd.backfacing ? (1.0 / max(sc.ior, 1e-4)) : max(sc.ior, 1e-4);
+    float cos_i = dot(sd.wi, H);
+    float F = fresnel_dielectric(cos_i, eta);
+    float r_fres = path_rng_1D(rng_pixel, sample_idx, rng_offset + 7u);
+    if (r_fres < F) {
+      wo = reflect(-sd.wi, H);
+      if (dot(wo, sd.Ng) <= 0.0) {
+        integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE);
+        return;
+      }
+      bsdf_weight = sc.weight / pick_prob;
+      bsdf_pdf = 1.0;
+      is_glossy = (alpha > 1e-3);
+      is_singular = (alpha <= 1e-3);
+    }
+    else {
+      vec3 refr = refract(-sd.wi, H, 1.0 / eta);
+      if (dot(refr, refr) < 1e-6) {
+        wo = reflect(-sd.wi, H);
+        is_glossy = true;
+      }
+      else {
+        wo = normalize(refr);
+        is_transmit = true;
+        is_glossy = (alpha > 1e-3);
+        is_singular = (alpha <= 1e-3);
+      }
+      bsdf_weight = sc.weight / pick_prob;
+      bsdf_pdf = 1.0;
+    }
+  }
+
+  throughput *= bsdf_weight;
+  if (reduce_max_v3(throughput) <= 0.0) {
+    integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE);
+    return;
+  }
+  state_set_throughput(state, throughput);
+
+  /* Update ray & path state for next bounce */
+  if (is_transparent) {
+    uint tb = state_get_transparent_bounce(state) + 1u;
+    state_set_transparent_bounce(state, tb);
+    path_flag |= PATH_RAY_TRANSPARENT;
+    if (int(tb) >= params.data.integrator.transparent_max_bounce) {
+      path_flag |= PATH_RAY_TERMINATE_ON_NEXT_SURFACE;
+    }
+    state_set_flag(state, path_flag);
+    state_set_ray_tmin(state, intersection_t_offset(sd.ray_length));
+    state_set_rng_offset(state, rng_offset + uint(PRNG_BOUNCE_NUM));
+  }
+  else {
+    vec3 D = normalize(wo);
+    vec3 offset_Ng = (dot(D, sd.Ng) >= 0.0) ? sd.Ng : -sd.Ng;
+    vec3 next_P = surface_ray_offset(sd.object, sd.prim, sd.P, D, offset_Ng);
+
+    state_set_ray_P(state, next_P);
+    state_set_ray_D(state, D);
+    state_set_ray_tmin(state, 0.0);
+    state_set_ray_tmax(state, FLT_MAX);
+
+    uint next_bounce = uint(bounce + 1);
+    state_set_bounce(state, next_bounce);
+
+    path_flag &= ~(PATH_RAY_REFLECT | PATH_RAY_SINGULAR | PATH_RAY_TRANSPARENT |
+                   PATH_RAY_IMPORTANCE_BAKE | PATH_RAY_MIS_SKIP | PATH_RAY_MIS_HAD_TRANSMISSION);
+    uint next_vis = PATH_RAY_VISIBILITY_NONE;
+
+    if (int(next_bounce) >= params.data.integrator.max_bounce) {
+      path_flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+    }
+
+    if (!is_transmit) {
+      path_flag |= PATH_RAY_REFLECT;
+      path_flag &= ~PATH_RAY_TRANSPARENT_BACKGROUND;
+      if (is_diffuse) {
+        uint db = state_get_diffuse_bounce(state) + 1u;
+        state_set_diffuse_bounce(state, db);
+        if (int(db) >= params.data.integrator.max_diffuse_bounce) {
+          path_flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+        }
+      }
+      else {
+        uint gb = state_get_glossy_bounce(state) + 1u;
+        state_set_glossy_bounce(state, gb);
+        if (int(gb) >= params.data.integrator.max_glossy_bounce) {
+          path_flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+        }
+      }
+    }
+    else {
+      next_vis |= PATH_RAY_VISIBILITY_TRANSMIT;
+      path_flag &= ~PATH_RAY_TRANSPARENT_BACKGROUND;
+      uint trb = state_get_transmission_bounce(state) + 1u;
+      state_set_transmission_bounce(state, trb);
+      if (int(trb) >= params.data.integrator.max_transmission_bounce) {
+        path_flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+      }
+    }
+
+    if (is_diffuse) {
+      next_vis |= PATH_RAY_VISIBILITY_DIFFUSE;
+      path_flag |= PATH_RAY_DIFFUSE_ANCESTOR;
+    }
+    else if (is_glossy) {
+      next_vis |= PATH_RAY_VISIBILITY_GLOSSY;
+    }
+    else if (is_singular) {
+      next_vis |= PATH_RAY_VISIBILITY_GLOSSY;
+      path_flag |= PATH_RAY_SINGULAR | PATH_RAY_MIS_SKIP;
+    }
+
+    if ((path_flag & PATH_RAY_ANY_PASS) == 0u && (path_flag & PATH_RAY_TRANSPARENT_BACKGROUND) == 0u)
+    {
+      path_flag |= PATH_RAY_SURFACE_PASS;
+    }
+
+    state_set_visibility(state, next_vis);
+    state_set_flag(state, path_flag);
+    state_set_mis_ray_pdf(state, bsdf_pdf);
+    state_set_mis_origin_n(state, sd.N);
+    state_set_min_ray_pdf(state, min(bsdf_pdf, state_get_min_ray_pdf(state)));
+    state_set_rng_offset(state, rng_offset + uint(PRNG_BOUNCE_NUM));
+  }
+
+  integrator_path_next(state,
+                       DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE,
+                       DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+}
