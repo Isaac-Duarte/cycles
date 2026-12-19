@@ -9,6 +9,64 @@
 #include "rng.glsl"
 
 /* --------------------------------------------------------------------
+ * Render Pass Constants & Feature Bits
+ * (Exact match to src/kernel/types.h and src/kernel/features.h)
+ */
+
+const int PASSMASK_AO = (1 << 4);
+const int PASSMASK_DIFFUSE = (1 << 5);
+const int PASSMASK_DIFFUSE_DIRECT = (1 << 6);
+const int PASSMASK_DIFFUSE_INDIRECT = (1 << 7);
+const int PASSMASK_GLOSSY = (1 << 8);
+const int PASSMASK_GLOSSY_DIRECT = (1 << 9);
+const int PASSMASK_GLOSSY_INDIRECT = (1 << 10);
+const int PASSMASK_TRANSMISSION = (1 << 11);
+const int PASSMASK_TRANSMISSION_DIRECT = (1 << 12);
+const int PASSMASK_TRANSMISSION_INDIRECT = (1 << 13);
+const int PASSMASK_VOLUME = (1 << 14);
+const int PASSMASK_VOLUME_DIRECT = (1 << 15);
+const int PASSMASK_VOLUME_INDIRECT = (1 << 16);
+const int PASSMASK_VOLUME_SCATTER = (1 << 17);
+const int PASSMASK_VOLUME_TRANSMIT = (1 << 18);
+
+const int PASSMASK_DEPTH = (1 << 0);
+const int PASSMASK_POSITION = (1 << 1);
+const int PASSMASK_NORMAL = (1 << 2);
+const int PASSMASK_ROUGHNESS = (1 << 3);
+const int PASSMASK_UV = (1 << 4);
+const int PASSMASK_OBJECT_ID = (1 << 5);
+const int PASSMASK_MATERIAL_ID = (1 << 6);
+const int PASSMASK_MOTION = (1 << 7);
+const int PASSMASK_MOTION_WEIGHT = (1 << 8);
+const int PASSMASK_CRYPTOMATTE = (1 << 9);
+const int PASSMASK_AOV_COLOR = (1 << 10);
+const int PASSMASK_AOV_VALUE = (1 << 11);
+const int PASSMASK_ADAPTIVE_AUX_BUFFER = (1 << 12);
+const int PASSMASK_SAMPLE_COUNT = (1 << 13);
+const int PASSMASK_DIFFUSE_COLOR = (1 << 14);
+const int PASSMASK_GLOSSY_COLOR = (1 << 15);
+const int PASSMASK_TRANSMISSION_COLOR = (1 << 16);
+const int PASSMASK_MIST = (1 << 17);
+
+const int PASSMASK_DATA_WRITE_ANY = (PASSMASK_DEPTH | PASSMASK_POSITION | PASSMASK_NORMAL |
+                                     PASSMASK_ROUGHNESS | PASSMASK_UV | PASSMASK_OBJECT_ID |
+                                     PASSMASK_MATERIAL_ID | PASSMASK_DIFFUSE_COLOR |
+                                     PASSMASK_GLOSSY_COLOR | PASSMASK_TRANSMISSION_COLOR |
+                                     PASSMASK_MIST);
+
+const uint64_t KERNEL_FEATURE_NODE_AOV = (uint64_t(1) << 7);
+const uint64_t KERNEL_FEATURE_AO_PASS = (uint64_t(1) << 22);
+const uint64_t KERNEL_FEATURE_AO_ADDITIVE = (uint64_t(1) << 23);
+const uint64_t KERNEL_FEATURE_AO = (KERNEL_FEATURE_AO_PASS | KERNEL_FEATURE_AO_ADDITIVE);
+
+const uint PATH_RAY_DENOISING_FEATURES = (1u << 17u);
+const uint PATH_RAY_SHADOW_CATCHER_HIT = (1u << 21u);
+/* Internal lazy-init sentinel (bit 31 unused by Cycles PathRayFlag) so denoising feature
+ * state initializes cleanly on first surface/light/background hit even when init_from_camera
+ * does not pre-set PATH_RAY_DENOISING_FEATURES. */
+const uint VK_PATH_RAY_DENOISING_INIT = (1u << 31u);
+
+/* --------------------------------------------------------------------
  * Main Path State Accessors
  */
 
@@ -661,7 +719,7 @@ void integrator_shadow_state_move(int to_s, int from_s)
 
   copy_u16(params.state_ext.shadow_path_portal_bounce, to_s, from_s);
 
-  if ((feat & KERNEL_FEATURE_SHADOW_CATCHER) != 0ul) {
+  if ((feat & (KERNEL_FEATURE_SHADOW_CATCHER | KERNEL_FEATURE_AO_ADDITIVE)) != 0ul) {
     copy_vec3(params.state_ext.shadow_path_unshadowed_throughput, to_s, from_s);
   }
 
@@ -703,8 +761,155 @@ void integrator_shadow_state_move(int to_s, int from_s)
 }
 
 /* --------------------------------------------------------------------
- * Film Render Buffer Accumulation Helpers (fp32 atomicAdd)
+ * Extended Pass State Accessors
  */
+
+vec3 state_read_half3(uint64_t bda, int idx)
+{
+  if (bda == 0ul) {
+    return vec3(0.0);
+  }
+  U16Buf b = U16Buf(bda);
+  int base = idx * 3;
+  return vec3(half_u16_to_float(b.v[base + 0]),
+              half_u16_to_float(b.v[base + 1]),
+              half_u16_to_float(b.v[base + 2]));
+}
+
+void state_write_half3(uint64_t bda, int idx, vec3 v)
+{
+  if (bda == 0ul) {
+    return;
+  }
+  U16Buf b = U16Buf(bda);
+  int base = idx * 3;
+  b.v[base + 0] = float_to_half_u16(v.x);
+  b.v[base + 1] = float_to_half_u16(v.y);
+  b.v[base + 2] = float_to_half_u16(v.z);
+}
+
+vec3 state_get_pass_diffuse_weight(int s)
+{
+  return state_read_half3(params.state_ext.path_pass_diffuse_weight, s);
+}
+void state_set_pass_diffuse_weight(int s, vec3 v)
+{
+  state_write_half3(params.state_ext.path_pass_diffuse_weight, s, v);
+}
+
+vec3 state_get_pass_glossy_weight(int s)
+{
+  return state_read_half3(params.state_ext.path_pass_glossy_weight, s);
+}
+void state_set_pass_glossy_weight(int s, vec3 v)
+{
+  state_write_half3(params.state_ext.path_pass_glossy_weight, s, v);
+}
+
+vec3 state_get_denoising_feature_throughput(int s)
+{
+  return state_read_half3(params.state_ext.path_denoising_feature_throughput, s);
+}
+void state_set_denoising_feature_throughput(int s, vec3 v)
+{
+  state_write_half3(params.state_ext.path_denoising_feature_throughput, s, v);
+}
+
+vec3 shadow_get_pass_diffuse_weight(int sh)
+{
+  return state_read_half3(params.state_ext.shadow_path_pass_diffuse_weight, sh);
+}
+void shadow_set_pass_diffuse_weight(int sh, vec3 v)
+{
+  state_write_half3(params.state_ext.shadow_path_pass_diffuse_weight, sh, v);
+}
+
+vec3 shadow_get_pass_glossy_weight(int sh)
+{
+  return state_read_half3(params.state_ext.shadow_path_pass_glossy_weight, sh);
+}
+void shadow_set_pass_glossy_weight(int sh, vec3 v)
+{
+  state_write_half3(params.state_ext.shadow_path_pass_glossy_weight, sh, v);
+}
+
+vec3 shadow_get_unshadowed_throughput(int sh)
+{
+  return (params.state_ext.shadow_path_unshadowed_throughput != 0ul) ?
+             Vec3Buf(params.state_ext.shadow_path_unshadowed_throughput).v[sh] :
+             vec3(0.0);
+}
+void shadow_set_unshadowed_throughput(int sh, vec3 v)
+{
+  if (params.state_ext.shadow_path_unshadowed_throughput != 0ul) {
+    Vec3Buf(params.state_ext.shadow_path_unshadowed_throughput).v[sh] = v;
+  }
+}
+
+void path_denoising_lazy_init(int state, inout uint path_flag)
+{
+  if ((params.data.kernel_features & KERNEL_FEATURE_DENOISING) == 0ul) {
+    return;
+  }
+  if ((path_flag & VK_PATH_RAY_DENOISING_INIT) == 0u) {
+    if ((path_flag & PATH_RAY_DENOISING_FEATURES) == 0u) {
+      path_flag |= PATH_RAY_DENOISING_FEATURES;
+      state_set_denoising_feature_throughput(state, vec3(1.0));
+    }
+    path_flag |= VK_PATH_RAY_DENOISING_INIT;
+    state_set_flag(state, path_flag);
+  }
+}
+
+/* --------------------------------------------------------------------
+ * Camera Depth / Distance Helpers (matches src/kernel/camera/camera.h)
+ */
+
+float camera_z_depth(vec3 P)
+{
+  if (params.data.cam.type == CAMERA_PERSPECTIVE || params.data.cam.type == CAMERA_ORTHOGRAPHIC) {
+    return transform_point(params.data.cam.worldtocamera[0],
+                           params.data.cam.worldtocamera[1],
+                           params.data.cam.worldtocamera[2],
+                           P)
+        .z;
+  }
+  vec3 camP = vec3(params.data.cam.cameratoworld[0].w,
+                   params.data.cam.cameratoworld[1].w,
+                   params.data.cam.cameratoworld[2].w);
+  return length(P - camP);
+}
+
+float camera_distance(vec3 P)
+{
+  vec3 camP = vec3(params.data.cam.cameratoworld[0].w,
+                   params.data.cam.cameratoworld[1].w,
+                   params.data.cam.cameratoworld[2].w);
+  if (params.data.cam.type == CAMERA_ORTHOGRAPHIC) {
+    vec3 camD = vec3(params.data.cam.cameratoworld[0].z,
+                     params.data.cam.cameratoworld[1].z,
+                     params.data.cam.cameratoworld[2].z);
+    return abs(dot(P - camP, camD));
+  }
+  return length(P - camP);
+}
+
+/* --------------------------------------------------------------------
+ * Film Render Buffer Accumulation Helpers (fp32 atomicAdd & sample-0 overwrite)
+ */
+
+void film_overwrite_float(uint64_t pixel_base, int pass_offset, float val)
+{
+  F32Buf(pixel_base + uint64_t(pass_offset) * 4ul).v[0] = val;
+}
+
+void film_overwrite_vec3(uint64_t pixel_base, int pass_offset, vec3 val)
+{
+  F32Buf buf = F32Buf(pixel_base + uint64_t(pass_offset) * 4ul);
+  buf.v[0] = val.x;
+  buf.v[1] = val.y;
+  buf.v[2] = val.z;
+}
 
 uint64_t film_pixel_base_addr(uint64_t render_buffer, uint pixel_index)
 {
@@ -841,6 +1046,256 @@ void film_write_transparent(uint64_t render_buffer, uint pixel_index, float tran
       params.data.film.pass_combined != PASS_UNUSED)
   {
     film_add_float(pixel_base, params.data.film.pass_combined + 3, transparent);
+  }
+}
+
+/* Matches src/kernel/film/light_passes.h: film_write_emission_or_background_pass */
+void film_write_emission_or_background_pass(int state,
+                                            uint path_flag,
+                                            int bounce,
+                                            vec3 contribution,
+                                            uint64_t pixel_base,
+                                            int pass,
+                                            int lightgroup)
+{
+  bool has_extra_light = (params.data.film.light_pass_flag & ~PASSMASK_COMBINED) != 0;
+  bool has_denoise_albedo = ((params.data.kernel_features & KERNEL_FEATURE_DENOISING) != 0ul) &&
+                            (params.data_ext.film.pass_denoising_albedo != PASS_UNUSED);
+  bool has_lightgroup = (params.data_ext.film.pass_lightgroup != PASS_UNUSED);
+  if ((!has_extra_light && !has_denoise_albedo && !has_lightgroup) || is_zero_v3(contribution)) {
+    return;
+  }
+
+  /* Denoising albedo for directly/specularly visible emitters & background */
+  if (has_denoise_albedo && (path_flag & PATH_RAY_DENOISING_FEATURES) != 0u) {
+    vec3 dft = state_get_denoising_feature_throughput(state);
+    film_add_vec3(pixel_base, params.data_ext.film.pass_denoising_albedo, dft * contribution);
+  }
+
+  bool is_shadowcatcher = (path_flag & PATH_RAY_SHADOW_CATCHER_HIT) != 0u;
+  if (!is_shadowcatcher && lightgroup != LIGHTGROUP_NONE && has_lightgroup) {
+    film_add_vec3(pixel_base, params.data_ext.film.pass_lightgroup + 3 * lightgroup, contribution);
+  }
+
+  int pass_offset = PASS_UNUSED;
+  if ((path_flag & PATH_RAY_ANY_PASS) == 0u) {
+    pass_offset = pass;
+  }
+  else if (is_shadowcatcher) {
+    return;
+  }
+  else if ((params.data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) != 0ul) {
+    if ((path_flag & PATH_RAY_SURFACE_PASS) != 0u) {
+      vec3 dw = state_get_pass_diffuse_weight(state);
+      vec3 gw = state_get_pass_glossy_weight(state);
+
+      int glossy_off = (bounce == 1) ? params.data_ext.film.pass_glossy_direct :
+                                       params.data_ext.film.pass_glossy_indirect;
+      if (glossy_off != PASS_UNUSED) {
+        film_add_vec3(pixel_base, glossy_off, gw * contribution);
+      }
+
+      int trans_off = (bounce == 1) ? params.data_ext.film.pass_transmission_direct :
+                                      params.data_ext.film.pass_transmission_indirect;
+      if (trans_off != PASS_UNUSED) {
+        vec3 tw = vec3(1.0) - dw - gw;
+        film_add_vec3(pixel_base, trans_off, tw * contribution);
+      }
+
+      pass_offset = (bounce == 1) ? params.data_ext.film.pass_diffuse_direct :
+                                    params.data_ext.film.pass_diffuse_indirect;
+      if (pass_offset != PASS_UNUSED) {
+        contribution *= dw;
+      }
+    }
+    else if ((path_flag & PATH_RAY_VOLUME_PASS) != 0u) {
+      pass_offset = (bounce == 1) ? params.data_ext.film.pass_volume_direct :
+                                    params.data_ext.film.pass_volume_indirect;
+    }
+  }
+
+  if (pass_offset != PASS_UNUSED) {
+    film_add_vec3(pixel_base, pass_offset, contribution);
+  }
+}
+
+/* Matches src/kernel/film/light_passes.h: film_write_direct_light */
+void film_write_direct_light(int sh,
+                             uint64_t render_buffer,
+                             uint pixel_index,
+                             uint sample_idx,
+                             int bounce,
+                             vec3 contribution)
+{
+  if (render_buffer == 0ul || is_zero_v3(contribution)) {
+    return;
+  }
+  uint64_t pixel_base = film_pixel_base_addr(render_buffer, pixel_index);
+  uint shadow_flag = shadow_get_flag(sh);
+  uint shadow_vis = shadow_get_visibility(sh);
+
+  /* Ambient occlusion shadow rays */
+  if ((shadow_flag & PATH_RAY_SHADOW_FOR_AO) != 0u) {
+    if ((params.data.kernel_features & KERNEL_FEATURE_AO_PASS) != 0ul &&
+        (shadow_vis & PATH_RAY_VISIBILITY_CAMERA) != 0u &&
+        params.data_ext.film.pass_ao != PASS_UNUSED)
+    {
+      film_add_vec3(pixel_base, params.data_ext.film.pass_ao, contribution);
+    }
+    if ((params.data.kernel_features & KERNEL_FEATURE_AO_ADDITIVE) != 0ul) {
+      vec3 ao_weight = shadow_get_unshadowed_throughput(sh);
+      film_write_combined(render_buffer, pixel_index, sample_idx, contribution * ao_weight);
+    }
+    return;
+  }
+
+  /* Combined + adaptive sampling */
+  if ((params.data.film.light_pass_flag & PASSMASK_COMBINED) != 0 &&
+      params.data.film.pass_combined != PASS_UNUSED)
+  {
+    film_add_vec3(pixel_base, params.data.film.pass_combined, contribution);
+  }
+  film_write_adaptive_buffer(pixel_base, sample_idx, contribution);
+
+  /* Coarse fast-path check: zero overhead on Combined-only renders */
+  if ((params.data.film.light_pass_flag & ~PASSMASK_COMBINED) == 0 &&
+      params.data_ext.film.pass_lightgroup == PASS_UNUSED)
+  {
+    return;
+  }
+  if ((shadow_flag & PATH_RAY_SHADOW_CATCHER_HIT) != 0u) {
+    return;
+  }
+
+  int lightgroup = int(shadow_get_lightgroup(sh)) - 1;
+  if (lightgroup != LIGHTGROUP_NONE && params.data_ext.film.pass_lightgroup != PASS_UNUSED) {
+    film_add_vec3(pixel_base, params.data_ext.film.pass_lightgroup + 3 * lightgroup, contribution);
+  }
+
+  if ((params.data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) == 0ul) {
+    return;
+  }
+
+  int pass_offset = PASS_UNUSED;
+  if ((shadow_flag & PATH_RAY_SURFACE_PASS) != 0u) {
+    vec3 dw = shadow_get_pass_diffuse_weight(sh);
+    vec3 gw = shadow_get_pass_glossy_weight(sh);
+
+    int glossy_off = (bounce == 0) ? params.data_ext.film.pass_glossy_direct :
+                                     params.data_ext.film.pass_glossy_indirect;
+    if (glossy_off != PASS_UNUSED) {
+      film_add_vec3(pixel_base, glossy_off, gw * contribution);
+    }
+
+    int trans_off = (bounce == 0) ? params.data_ext.film.pass_transmission_direct :
+                                    params.data_ext.film.pass_transmission_indirect;
+    if (trans_off != PASS_UNUSED) {
+      vec3 tw = vec3(1.0) - dw - gw;
+      film_add_vec3(pixel_base, trans_off, tw * contribution);
+    }
+
+    pass_offset = (bounce == 0) ? params.data_ext.film.pass_diffuse_direct :
+                                  params.data_ext.film.pass_diffuse_indirect;
+    if (pass_offset != PASS_UNUSED) {
+      contribution *= dw;
+    }
+  }
+  else if ((shadow_flag & PATH_RAY_VOLUME_PASS) != 0u) {
+    pass_offset = (bounce == 0) ? params.data_ext.film.pass_volume_direct :
+                                  params.data_ext.film.pass_volume_indirect;
+  }
+
+  if (pass_offset != PASS_UNUSED) {
+    film_add_vec3(pixel_base, pass_offset, contribution);
+  }
+}
+
+/* Matches src/kernel/film/data_passes.h: film_write_data_passes_background */
+void film_write_data_passes_background(uint path_flag,
+                                       uint sample_idx,
+                                       uint64_t render_buffer,
+                                       uint pixel_index)
+{
+  int flag = params.data.film.pass_flag;
+  if (render_buffer == 0ul || sample_idx != 0u ||
+      (flag & (PASSMASK_DEPTH | PASSMASK_OBJECT_ID | PASSMASK_MATERIAL_ID | PASSMASK_POSITION)) == 0 ||
+      (path_flag & PATH_RAY_TRANSPARENT_BACKGROUND) == 0u ||
+      (path_flag & (PATH_RAY_SHADOW_CATCHER_PASS | PATH_RAY_SINGLE_PASS_DONE)) != 0u)
+  {
+    return;
+  }
+
+  uint64_t pixel_base = film_pixel_base_addr(render_buffer, pixel_index);
+  if ((flag & PASSMASK_DEPTH) != 0 && params.data.film.pass_depth != PASS_UNUSED) {
+    film_overwrite_float(pixel_base, params.data.film.pass_depth, 0.0);
+  }
+  if ((flag & PASSMASK_OBJECT_ID) != 0 && params.data_ext.film.pass_object_id != PASS_UNUSED) {
+    film_overwrite_float(pixel_base, params.data_ext.film.pass_object_id, 0.0);
+  }
+  if ((flag & PASSMASK_MATERIAL_ID) != 0 && params.data_ext.film.pass_material_id != PASS_UNUSED) {
+    film_overwrite_float(pixel_base, params.data_ext.film.pass_material_id, 0.0);
+  }
+  if ((flag & PASSMASK_POSITION) != 0 && params.data.film.pass_position != PASS_UNUSED) {
+    film_overwrite_vec3(pixel_base, params.data.film.pass_position, vec3(0.0));
+  }
+}
+
+/* Matches src/kernel/film/denoising_passes.h: film_write_denoising_features_background */
+void film_write_denoising_features_background(int state,
+                                              uint path_flag,
+                                              int bounce,
+                                              vec3 ray_P,
+                                              vec3 ray_D,
+                                              uint64_t render_buffer,
+                                              uint pixel_index)
+{
+  if ((params.data.kernel_features & KERNEL_FEATURE_DENOISING) == 0ul || render_buffer == 0ul ||
+      params.data_ext.film.pass_denoising_depth == PASS_UNUSED || bounce != 0 ||
+      (path_flag & PATH_RAY_DENOISING_FEATURES) == 0u ||
+      (path_flag & PATH_RAY_SHADOW_CATCHER_PASS) != 0u)
+  {
+    return;
+  }
+
+  uint64_t pixel_base = film_pixel_base_addr(render_buffer, pixel_index);
+  vec3 dft = state_get_denoising_feature_throughput(state);
+
+  uint vbb = (params.state.path_volume_bounds_bounce != 0ul) ?
+                 uint(U16Buf(params.state.path_volume_bounds_bounce).v[state]) :
+                 0u;
+  bool wrote_first_segment = (state_get_transparent_bounce(state) != 0u || vbb != 0u);
+
+  float farclip_depth;
+  if (params.data.cam.nearclip < 0.0 || params.data.cam.cliplength == FLT_MAX ||
+      wrote_first_segment)
+  {
+    farclip_depth = params.data.cam.cliplength;
+  }
+  else {
+    farclip_depth = params.data.cam.nearclip + params.data.cam.cliplength;
+  }
+
+  if (params.data.cam.cliplength == FLT_MAX) {
+    film_overwrite_float(pixel_base, params.data_ext.film.pass_denoising_depth, farclip_depth);
+  }
+  else {
+    if (wrote_first_segment) {
+      vec3 prev_P = ray_P + ray_D * state_get_ray_tmin(state);
+      farclip_depth -= camera_z_depth(prev_P) - camera_z_depth(ray_P);
+    }
+    if (params.data.cam.type == CAMERA_PERSPECTIVE) {
+      vec3 camD = vec3(params.data.cam.cameratoworld[0].z,
+                       params.data.cam.cameratoworld[1].z,
+                       params.data.cam.cameratoworld[2].z);
+      float denom = dot(ray_D, camD);
+      if (abs(denom) > 1e-7) {
+        farclip_depth = farclip_depth / denom;
+      }
+    }
+    float dval = farclip_depth * average_v3(dft);
+    if (isfinite_f(dval)) {
+      film_add_float(pixel_base, params.data_ext.film.pass_denoising_depth, dval);
+    }
   }
 }
 

@@ -67,6 +67,12 @@ bool closure_is_diffuse(uint t)
   return t == VK_BSDF_DIFFUSE || t == VK_BSDF_OREN_NAYAR;
 }
 
+bool closure_is_diffuse_pass(uint t)
+{
+  return t == VK_BSDF_DIFFUSE || t == VK_BSDF_OREN_NAYAR || t == VK_BSDF_TRANSLUCENT ||
+         t == VK_BSDF_SHEEN;
+}
+
 bool closure_is_glossy(uint t)
 {
   return t == VK_BSDF_GLOSSY_GGX || t == VK_BSDF_GLOSSY_BECKMANN;
@@ -359,6 +365,451 @@ float bump_shadowing_term(VkShaderData sd, VkClosure sc, vec3 I, bool is_eval)
 }
 
 /* --------------------------------------------------------------------
+ * Data, Denoising & AO Render Pass Writers
+ * (Exact match to src/kernel/film/{data_passes,denoising_passes}.h & shade_surface.h)
+ *
+ * Uses a single-call-site microfacet albedo LUT lookup shared across color &
+ * denoising passes so Combined-only renders suffer zero AGX spill/runtime regression.
+ */
+
+float vk_bsdf_specular_roughness_squared(VkClosure sc)
+{
+  uint t = closure_get_type(sc);
+  if (t == VK_BSDF_TRANSPARENT) {
+    return 0.0;
+  }
+  if (closure_is_glossy(t) || closure_is_glass(t) || closure_is_refraction(t)) {
+    vec2 axy = closure_get_roughness_xy(sc);
+    return axy.x * axy.y;
+  }
+  return 1.0;
+}
+
+void vk_closure_albedo_rt(VkShaderData sd, VkClosure sc, out vec3 refl, out vec3 trans)
+{
+  uint sc_type = closure_get_type(sc);
+  if (!closure_is_glossy(sc_type) && !closure_is_glass(sc_type) && !closure_is_refraction(sc_type)) {
+    refl = sc.weight;
+    trans = vec3(0.0);
+    return;
+  }
+
+  bool is_glass = closure_is_glass(sc_type);
+  bool is_refr = closure_is_refraction(sc_type);
+  uint sc_fresnel = closure_get_fresnel_type(sc);
+  float cos_NI = max(dot(sd.wi, sc.N), 0.0);
+  vec2 axy = closure_get_roughness_xy(sc);
+  float sc_ior = closure_get_ior(sc);
+
+  /* Single vk_ggx_gen_schlick_s call site shared across F82, GenSchlick, and Dielectric. */
+  float lut_s = 0.0;
+  bool use_lut = (sc_fresnel == VK_FRESNEL_F82) ||
+                 ((sc_fresnel == VK_FRESNEL_GEN_SCHLICK || sc_fresnel == VK_FRESNEL_DIELECTRIC) &&
+                  sc_ior > 1.0);
+  if (use_lut) {
+    bool use_ior = (sc_fresnel != VK_FRESNEL_F82);
+    lut_s = vk_ggx_gen_schlick_s(axy.x, axy.y, cos_NI, use_ior ? sc_ior : 1.0, use_ior);
+  }
+
+  vec3 r = vec3(0.0);
+  vec3 t = vec3(0.0);
+  if (sc_fresnel == VK_FRESNEL_F82) {
+    if (!is_refr) {
+      r = mix(closure_get_color(sc), vec3(1.0), lut_s);
+    }
+  }
+  else if (sc_fresnel == VK_FRESNEL_GEN_SCHLICK) {
+    float s = lut_s;
+    if (!use_lut) {
+      float unused_ct;
+      float F_d = fresnel_dielectric_t(cos_NI, sc_ior, unused_ct);
+      s = saturatef(inverse_lerp(F0_from_ior(sc_ior), 1.0, F_d));
+    }
+    vec3 F_col = mix(closure_get_color(sc), vec3(1.0), s);
+    if (!is_refr) {
+      r = F_col;
+    }
+    if (is_glass || is_refr) {
+      t = (vec3(1.0) - F_col) * closure_get_f90_or_b(sc);
+    }
+  }
+  else if (sc_fresnel == VK_FRESNEL_DIELECTRIC) {
+    float F;
+    if (use_lut) {
+      F = mix(F0_from_ior(sc_ior), 1.0, lut_s);
+    }
+    else {
+      float unused_ct;
+      F = fresnel_dielectric_t(cos_NI, sc_ior, unused_ct);
+    }
+    if (!is_refr) {
+      r = vec3(F);
+    }
+    if (is_glass || is_refr) {
+      t = vec3(1.0 - F);
+    }
+  }
+  else {
+    if (!is_refr) {
+      r = vec3(1.0);
+    }
+    if (is_glass || is_refr) {
+      t = vec3(1.0);
+    }
+  }
+
+  refl = sc.weight * r;
+  trans = sc.weight * t;
+}
+
+void film_write_surface_passes(int state,
+                               VkShaderData sd,
+                               inout uint path_flag,
+                               uint64_t render_buffer)
+{
+  if (render_buffer == 0ul || (path_flag & PATH_RAY_SHADOW_CATCHER_PASS) != 0u) {
+    return;
+  }
+
+  int flag = params.data.film.pass_flag;
+  bool do_data = ((path_flag & PATH_RAY_TRANSPARENT_BACKGROUND) != 0u) &&
+                 ((flag & PASSMASK_DATA_WRITE_ANY) != 0);
+  bool do_denoise = ((params.data.kernel_features & KERNEL_FEATURE_DENOISING) != 0ul) &&
+                    ((path_flag & PATH_RAY_DENOISING_FEATURES) != 0u);
+  if (!do_data && !do_denoise) {
+    return;
+  }
+
+  uint pixel_index = state_get_render_pixel_index(state);
+  uint sample_idx = state_get_sample(state);
+  int bounce = int(state_get_bounce(state));
+  vec3 throughput = state_get_throughput(state);
+  uint64_t pixel_base = film_pixel_base_addr(render_buffer, pixel_index);
+
+  /* 1. Single-hit data passes (sample-0 overwrites + normal/roughness/UV) */
+  if (do_data && (path_flag & PATH_RAY_SINGLE_PASS_DONE) == 0u) {
+    if (sample_idx == 0u) {
+      if ((flag & PASSMASK_DEPTH) != 0 && params.data.film.pass_depth != PASS_UNUSED) {
+        film_overwrite_float(pixel_base, params.data.film.pass_depth, camera_z_depth(sd.P));
+      }
+      if ((flag & PASSMASK_OBJECT_ID) != 0 && params.data_ext.film.pass_object_id != PASS_UNUSED) {
+        float oid = (sd.object != OBJECT_NONE && params.arrays.objects != 0ul) ?
+                        ObjectBuf(params.arrays.objects).v[sd.object].pass_id :
+                        0.0;
+        film_overwrite_float(pixel_base, params.data_ext.film.pass_object_id, oid);
+      }
+      if ((flag & PASSMASK_MATERIAL_ID) != 0 &&
+          params.data_ext.film.pass_material_id != PASS_UNUSED)
+      {
+        float mid = (sd.shader != SHADER_NONE && params.arrays.shaders != 0ul) ?
+                        float(ShaderBuf(params.arrays.shaders).v[sd.shader & int(SHADER_MASK)].pass_id) :
+                        0.0;
+        film_overwrite_float(pixel_base, params.data_ext.film.pass_material_id, mid);
+      }
+      if ((flag & PASSMASK_POSITION) != 0 && params.data.film.pass_position != PASS_UNUSED) {
+        film_overwrite_vec3(pixel_base, params.data.film.pass_position, sd.P);
+      }
+    }
+
+    bool has_transparent = !is_zero_v3(g_svm_transparent_weight);
+    vec3 alpha = clamp(vec3(1.0) - g_svm_transparent_weight, vec3(0.0), vec3(1.0));
+    if (!has_transparent || params.data.film.pass_alpha_threshold == 0.0 ||
+        average_v3(alpha) >= params.data.film.pass_alpha_threshold)
+    {
+      if ((flag & PASSMASK_NORMAL) != 0 && params.data.film.pass_normal != PASS_UNUSED) {
+        vec3 avg_N = vec3(0.0);
+        for (int i = 0; i < g_svm_num_closures; ++i) {
+          avg_N += g_svm_closures[i].N * abs(average_v3(g_svm_closures[i].weight));
+        }
+        vec3 normal = is_zero_v3(avg_N) ? sd.N : normalize(avg_N);
+        film_add_vec3(pixel_base, params.data.film.pass_normal, normal);
+      }
+      if ((flag & PASSMASK_ROUGHNESS) != 0 && params.data_ext.film.pass_roughness != PASS_UNUSED) {
+        float rough_sum = 0.0;
+        float w_sum = 0.0;
+        for (int i = 0; i < g_svm_num_closures; ++i) {
+          VkClosure sc = g_svm_closures[i];
+          uint ct = closure_get_type(sc);
+          if (ct == VK_BSDF_BSSRDF || ct == VK_BSDF_DIFFUSE || ct == VK_BSDF_TRANSLUCENT ||
+              ct == VK_BSDF_SHEEN)
+          {
+            continue;
+          }
+          float r_val;
+          if (ct == VK_BSDF_OREN_NAYAR) {
+            r_val = closure_get_roughness(sc);
+          }
+          else if (ct == VK_BSDF_TRANSPARENT) {
+            r_val = 0.0;
+          }
+          else {
+            vec2 axy = closure_get_roughness_xy(sc);
+            r_val = safe_sqrtf(safe_sqrtf(axy.x * axy.y));
+          }
+          float cw = abs(average_v3(sc.weight));
+          rough_sum += cw * r_val;
+          w_sum += cw;
+        }
+        float roughness = (w_sum > 0.0) ? (rough_sum / w_sum) : 1.0;
+        film_add_float(pixel_base, params.data_ext.film.pass_roughness, roughness);
+      }
+      if ((flag & PASSMASK_UV) != 0 && params.data.film.pass_uv != PASS_UNUSED) {
+        vec3 uv_attr;
+        vec3 uv = find_triangle_attribute(sd.object, sd.prim, sd.u, sd.v, ATTR_STD_UV, uv_attr) ?
+                      vec3(uv_attr.x, uv_attr.y, 1.0) :
+                      vec3(0.0);
+        film_add_vec3(pixel_base, params.data.film.pass_uv, uv);
+      }
+
+      path_flag |= PATH_RAY_SINGLE_PASS_DONE;
+      state_set_flag(state, path_flag);
+    }
+  }
+
+  /* 2. Mist pass */
+  if (do_data && (flag & PASSMASK_MIST) != 0 && params.data_ext.film.pass_mist != PASS_UNUSED) {
+    float mist_start = params.data_ext.film.mist_start;
+    float mist_inv_depth = params.data_ext.film.mist_inv_depth;
+    float depth = camera_distance(sd.P);
+    float mist = saturatef((depth - mist_start) * mist_inv_depth);
+    float mist_falloff = params.data_ext.film.mist_falloff;
+    if (mist_falloff == 1.0) {
+    }
+    else if (mist_falloff == 2.0) {
+      mist = mist * mist;
+    }
+    else if (mist_falloff == 0.5) {
+      mist = sqrt(mist);
+    }
+    else {
+      mist = safe_powf(mist, mist_falloff);
+    }
+    vec3 alpha = clamp(vec3(1.0) - g_svm_transparent_weight, vec3(0.0), vec3(1.0));
+    float mist_output = (1.0 - mist) * average_v3(throughput * alpha);
+    film_add_float(pixel_base, params.data_ext.film.pass_mist, mist_output);
+  }
+
+  /* 3. Unified single-loop closure albedo pass (Color passes + Denoising feature passes) */
+  bool do_colors = do_data &&
+                   ((flag & (PASSMASK_DIFFUSE_COLOR | PASSMASK_GLOSSY_COLOR |
+                             PASSMASK_TRANSMISSION_COLOR)) != 0);
+  if (!do_colors && !do_denoise) {
+    return;
+  }
+
+  vec3 d_normal = vec3(0.0);
+  vec3 d_diff_albedo = vec3(0.0);
+  vec3 d_spec_albedo = vec3(0.0);
+  float d_spec_rough = 0.0;
+  float d_sum_w = 0.0;
+  float d_sum_nonspec_w = 0.0;
+
+  for (int i = 0; i < g_svm_num_closures; ++i) {
+    VkClosure sc = g_svm_closures[i];
+    uint ct = closure_get_type(sc);
+    if (ct == VK_BSDF_TRANSPARENT) {
+      continue;
+    }
+
+    vec3 a_refl, a_trans;
+    vk_closure_albedo_rt(sd, sc, a_refl, a_trans);
+    vec3 albedo = a_refl + a_trans;
+
+    if (do_colors) {
+      if (closure_is_diffuse_pass(ct) || ct == VK_BSDF_BSSRDF) {
+        if ((flag & PASSMASK_DIFFUSE_COLOR) != 0 &&
+            params.data.film.pass_diffuse_color != PASS_UNUSED)
+        {
+          film_add_vec3(pixel_base, params.data.film.pass_diffuse_color, albedo * throughput);
+        }
+      }
+      else {
+        if ((closure_is_glossy(ct) || closure_is_glass(ct)) &&
+            (flag & PASSMASK_GLOSSY_COLOR) != 0 &&
+            params.data_ext.film.pass_glossy_color != PASS_UNUSED)
+        {
+          film_add_vec3(pixel_base, params.data_ext.film.pass_glossy_color, a_refl * throughput);
+        }
+        if ((closure_is_refraction(ct) || closure_is_glass(ct)) &&
+            (flag & PASSMASK_TRANSMISSION_COLOR) != 0 &&
+            params.data_ext.film.pass_transmission_color != PASS_UNUSED)
+        {
+          film_add_vec3(
+              pixel_base, params.data_ext.film.pass_transmission_color, a_trans * throughput);
+        }
+      }
+    }
+
+    if (do_denoise) {
+      float cw = average_v3(albedo);
+      d_normal += sc.N * cw;
+      float r = safe_sqrtf(vk_bsdf_specular_roughness_squared(sc));
+      float dw = smoothstep(0.0, 0.15, r);
+      d_diff_albedo += albedo * dw;
+      d_spec_albedo += albedo * (1.0 - dw);
+      d_spec_rough += safe_sqrtf(r) * cw;
+      d_sum_w += cw;
+      d_sum_nonspec_w += cw * dw;
+    }
+  }
+
+  if (do_denoise) {
+    vec3 d_trans_albedo = g_svm_transparent_weight;
+    float trans_w = average_v3(d_trans_albedo);
+    float total_w = d_sum_w + trans_w;
+    float feat_w = 0.0;
+    if (d_sum_w > 0.0) {
+      d_normal /= d_sum_w;
+      d_spec_rough /= d_sum_w;
+      feat_w = smoothstep(0.0, 0.5, d_sum_nonspec_w / d_sum_w);
+    }
+    float def_w = 1.0 - feat_w;
+    bool is_first_bounce = (bounce == 0);
+    vec3 dft = state_get_denoising_feature_throughput(state);
+
+    if (params.data_ext.film.pass_denoising_depth != PASS_UNUSED) {
+      float depth = sd.ray_length - state_get_ray_tmin(state);
+      if (is_first_bounce && state_get_transparent_bounce(state) == 0u &&
+          state_get_volume_bounds_bounce(state) == 0u && params.data.cam.nearclip > 0.0)
+      {
+        if (params.data.cam.type == CAMERA_PERSPECTIVE) {
+          vec3 camD = vec3(params.data.cam.cameratoworld[0].z,
+                           params.data.cam.cameratoworld[1].z,
+                           params.data.cam.cameratoworld[2].z);
+          float denom = dot(-sd.wi, camD);
+          if (abs(denom) > 1e-7) {
+            depth += params.data.cam.nearclip / denom;
+          }
+        }
+        else {
+          depth += params.data.cam.nearclip;
+        }
+      }
+      float dval = depth * average_v3(dft);
+      if (isfinite_f(dval)) {
+        film_add_float(pixel_base, params.data_ext.film.pass_denoising_depth, dval);
+      }
+    }
+
+    if (params.data_ext.film.pass_denoising_normal != PASS_UNUSED && feat_w > 0.0) {
+      vec3 dn = transform_direction(params.data.cam.worldtocamera[0],
+                                    params.data.cam.worldtocamera[1],
+                                    params.data.cam.worldtocamera[2],
+                                    d_normal);
+      float opaque_frac = (total_w > 0.0) ? (d_sum_w / total_w) : 1.0;
+      dn = ensure_finite_v3(dn * (opaque_frac * feat_w * average_v3(dft)));
+      film_add_vec3(pixel_base, params.data_ext.film.pass_denoising_normal, dn);
+    }
+
+    if (params.data_ext.film.pass_denoising_albedo != PASS_UNUSED && feat_w > 0.0) {
+      vec3 da = ensure_finite_v3(d_diff_albedo * feat_w * dft);
+      film_add_vec3(pixel_base, params.data_ext.film.pass_denoising_albedo, da);
+    }
+
+    if (is_first_bounce && params.data_ext.film.pass_denoising_roughness != PASS_UNUSED) {
+      float dr = d_spec_rough * average_v3(dft);
+      if (isfinite_f(dr)) {
+        film_add_float(pixel_base, params.data_ext.film.pass_denoising_roughness, dr);
+      }
+    }
+
+    vec3 deferred_albedo = d_spec_albedo * def_w + d_trans_albedo;
+    if (reduce_max_v3(abs(deferred_albedo)) > 1e-4) {
+      state_set_denoising_feature_throughput(state, dft * deferred_albedo);
+    }
+    else {
+      path_flag &= ~PATH_RAY_DENOISING_FEATURES;
+      state_set_flag(state, path_flag);
+    }
+  }
+}
+
+void integrate_surface_ao(int state, VkShaderData sd, uint path_visibility, uint path_flag)
+{
+  if ((params.data.kernel_features & KERNEL_FEATURE_AO_ADDITIVE) == 0ul &&
+      (path_visibility & PATH_RAY_VISIBILITY_CAMERA) == 0u)
+  {
+    return;
+  }
+  if ((path_flag & PATH_RAY_SHADOW_CATCHER_PASS) != 0u) {
+    return;
+  }
+
+  uint rng_pixel = state_get_rng_pixel(state);
+  uint sample_idx = state_get_sample(state);
+  uint rng_offset = state_get_rng_offset(state);
+  int bounce = int(state_get_bounce(state));
+  vec3 throughput = state_get_throughput(state);
+
+  vec2 rand_bsdf = path_rng_2D(rng_pixel, sample_idx, rng_offset + uint(PRNG_SURFACE_BSDF));
+
+  vec3 ao_eval = vec3(0.0);
+  vec3 ao_N = vec3(0.0);
+  float ao_factor = params.data_ext.integrator.ao_additive_factor;
+  for (int i = 0; i < g_svm_num_closures; ++i) {
+    VkClosure sc = g_svm_closures[i];
+    if (closure_is_diffuse_pass(closure_get_type(sc))) {
+      ao_eval += sc.weight * ao_factor;
+      ao_N += sc.N * abs(average_v3(sc.weight));
+    }
+  }
+  ao_N = is_zero_v3(ao_N) ? sd.N : normalize(ao_N);
+
+  vec3 ao_D;
+  float ao_pdf;
+  sample_cos_hemisphere(ao_N, rand_bsdf, ao_D, ao_pdf);
+
+  bool skip_self = true;
+  vec3 ao_P = shadow_ray_offset_terminator(
+      sd.object, sd.prim, sd.shader, sd.object_flag, sd.u, sd.v, sd.P, sd.N, sd.Ng, ao_D, skip_self);
+  if (skip_self) {
+    ao_P = surface_ray_offset(sd.object, sd.prim, ao_P, ao_D, sd.Ng);
+  }
+
+  int sh = integrator_shadow_path_init(DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW);
+  shadow_set_ray_P(sh, ao_P);
+  shadow_set_ray_D(sh, ao_D);
+  shadow_set_ray_tmin(sh, 0.0);
+  shadow_set_ray_tmax(sh, params.data_ext.integrator.ao_bounces_distance);
+  shadow_set_ray_dP(sh, 0.0);
+  shadow_set_ray_dD(sh, 0.0);
+  shadow_set_ray_time(sh, state_get_ray_time(state));
+  shadow_set_ray_self_light_object(sh, OBJECT_NONE);
+  shadow_set_ray_self_light_prim(sh, PRIM_NONE);
+
+  if (params.state.shadow_isect_object[3] != 0ul) {
+    I32Buf(params.state.shadow_isect_object[3]).v[sh] = skip_self ? sd.object : OBJECT_NONE;
+  }
+  if (params.state.shadow_isect_prim[3] != 0ul) {
+    I32Buf(params.state.shadow_isect_prim[3]).v[sh] = skip_self ? sd.prim : PRIM_NONE;
+  }
+
+  vec3 alpha = clamp(vec3(1.0) - g_svm_transparent_weight, vec3(0.0), vec3(1.0));
+  shadow_set_render_pixel_index(sh, state_get_render_pixel_index(state));
+  shadow_set_sample(sh, sample_idx);
+  shadow_set_rng_pixel(sh, rng_pixel);
+  shadow_set_rng_offset(sh, rng_offset);
+  shadow_set_bounce(sh, uint(bounce));
+  shadow_set_transparent_bounce(sh, state_get_transparent_bounce(state));
+  shadow_set_diffuse_bounce(sh, state_get_diffuse_bounce(state));
+  shadow_set_glossy_bounce(sh, state_get_glossy_bounce(state));
+  shadow_set_transmission_bounce(sh, state_get_transmission_bounce(state));
+  shadow_set_visibility(sh, path_visibility);
+  shadow_set_flag(sh, path_flag | PATH_RAY_SHADOW_FOR_AO);
+  shadow_set_throughput(sh, throughput * alpha);
+  shadow_set_packed_num_hits(sh, 0u);
+  shadow_set_lightgroup(sh, 0u);
+
+  if ((params.data.kernel_features & VKEXT_KERNEL_FEATURE_VOLUME) != 0ul) {
+    shadow_set_volume_bounds_bounce(sh, state_get_volume_bounds_bounce(state));
+    volume_stack_copy_to_shadow(sh, state);
+  }
+  if ((params.data.kernel_features & KERNEL_FEATURE_AO_ADDITIVE) != 0ul) {
+    shadow_set_unshadowed_throughput(sh, ao_eval);
+  }
+}
+
+/* --------------------------------------------------------------------
  * NEE BSDF Evaluation (Diffuse, Oren-Nayar, Beckmann/GGX Glossy/Glass/Refraction)
  */
 
@@ -367,9 +818,13 @@ void eval_surface_bsdf_nee(VkShaderData sd,
                            float term_freq,
                            vec3 wo,
                            out vec3 bsdf_eval,
+                           out vec3 bsdf_diffuse,
+                           out vec3 bsdf_glossy,
                            out float bsdf_pdf)
 {
   bsdf_eval = vec3(0.0);
+  bsdf_diffuse = vec3(0.0);
+  bsdf_glossy = vec3(0.0);
   bsdf_pdf = 0.0;
   if (total_w <= 0.0) {
     return;
@@ -395,7 +850,9 @@ void eval_surface_bsdf_nee(VkShaderData sd,
       float NdotL = cosNO_sc;
       if (NdotL > 0.0) {
         float pdf_c = NdotL * M_1_PI_F;
-        bsdf_eval += sc.weight * (pdf_c * shadow_fac);
+        vec3 c_eval = sc.weight * (pdf_c * shadow_fac);
+        bsdf_eval += c_eval;
+        bsdf_diffuse += c_eval;
         bsdf_pdf += pick_prob * pdf_c;
       }
     }
@@ -405,7 +862,9 @@ void eval_surface_bsdf_nee(VkShaderData sd,
         float pdf_c = NdotL * M_1_PI_F;
         vec3 eval_c = bsdf_oren_nayar_intensity(
             closure_get_color(sc), closure_get_roughness(sc), sc.N, sd.wi, wo);
-        bsdf_eval += sc.weight * eval_c * shadow_fac;
+        vec3 c_eval = sc.weight * eval_c * shadow_fac;
+        bsdf_eval += c_eval;
+        bsdf_diffuse += c_eval;
         bsdf_pdf += pick_prob * pdf_c;
       }
     }
@@ -419,7 +878,9 @@ void eval_surface_bsdf_nee(VkShaderData sd,
         float b = ab.y;
         float len2 = sqr(a * lo.x + b * lo.z) + sqr(a * lo.y) + sqr(lo.z);
         float val = M_1_PI_F * lo.z * sqr(a / max(len2, 1e-12));
-        bsdf_eval += sc.weight * (val * shadow_fac);
+        vec3 c_eval = sc.weight * (val * shadow_fac);
+        bsdf_eval += c_eval;
+        bsdf_diffuse += c_eval;
         bsdf_pdf += pick_prob * val;
       }
     }
@@ -427,7 +888,9 @@ void eval_surface_bsdf_nee(VkShaderData sd,
       float NdotL = -cosNO_sc;
       if (NdotL > 0.0) {
         float pdf_c = NdotL * M_1_PI_F;
-        bsdf_eval += sc.weight * (pdf_c * bump_shadow);
+        vec3 c_eval = sc.weight * (pdf_c * bump_shadow);
+        bsdf_eval += c_eval;
+        bsdf_diffuse += c_eval;
         bsdf_pdf += pick_prob * pdf_c;
       }
     }
@@ -500,7 +963,11 @@ void eval_surface_bsdf_nee(VkShaderData sd,
       float pdf_c = common_fac * lobe_pdf / (1.0 + lambdaI);
       vec3 eval_c = (is_trans ? trans_w : refl_w) * (common_fac / (1.0 + lambdaI + lambdaO));
 
-      bsdf_eval += sc.weight * eval_c * shadow_fac;
+      vec3 c_eval = sc.weight * eval_c * shadow_fac;
+      bsdf_eval += c_eval;
+      if (closure_is_glossy(sc_type) || (closure_is_glass(sc_type) && !is_trans)) {
+        bsdf_glossy += c_eval;
+      }
       bsdf_pdf += pick_prob * pdf_c;
     }
   }
@@ -605,8 +1072,10 @@ void integrate_direct_light(int state,
   }
 
   vec3 bsdf_eval;
+  vec3 bsdf_diffuse;
+  vec3 bsdf_glossy;
   float bsdf_pdf;
-  eval_surface_bsdf_nee(sd, total_w, term_freq, ls.D, bsdf_eval, bsdf_pdf);
+  eval_surface_bsdf_nee(sd, total_w, term_freq, ls.D, bsdf_eval, bsdf_diffuse, bsdf_glossy, bsdf_pdf);
   if (reduce_max_v3(bsdf_eval) <= 0.0) {
     return;
   }
@@ -720,8 +1189,28 @@ void integrate_direct_light(int state,
     shadow_set_diffuse_bounce(sh, state_get_diffuse_bounce(state));
     shadow_set_transmission_bounce(sh, state_get_transmission_bounce(state));
   }
+  uint shadow_flag = state_get_flag(state);
+  if ((params.data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) != 0ul) {
+    vec3 pass_dw;
+    vec3 pass_gw;
+    if ((shadow_flag & PATH_RAY_ANY_PASS) != 0u) {
+      pass_dw = state_get_pass_diffuse_weight(state);
+      pass_gw = state_get_pass_glossy_weight(state);
+    }
+    else {
+      shadow_flag |= PATH_RAY_SURFACE_PASS;
+      pass_dw = vec3(safe_divide(bsdf_diffuse.x, bsdf_eval.x),
+                     safe_divide(bsdf_diffuse.y, bsdf_eval.y),
+                     safe_divide(bsdf_diffuse.z, bsdf_eval.z));
+      pass_gw = vec3(safe_divide(bsdf_glossy.x, bsdf_eval.x),
+                     safe_divide(bsdf_glossy.y, bsdf_eval.y),
+                     safe_divide(bsdf_glossy.z, bsdf_eval.z));
+    }
+    shadow_set_pass_diffuse_weight(sh, pass_dw);
+    shadow_set_pass_glossy_weight(sh, pass_gw);
+  }
   shadow_set_visibility(sh, state_get_visibility(state));
-  shadow_set_flag(sh, state_get_flag(state));
+  shadow_set_flag(sh, shadow_flag);
   shadow_set_throughput(sh, shadow_throughput);
   shadow_set_packed_num_hits(sh, 0u);
   shadow_set_lightgroup(sh, uint(ls.group + 1));
@@ -763,6 +1252,7 @@ void main()
 
   uint path_visibility = state_get_visibility(state);
   uint path_flag = state_get_flag(state);
+  path_denoising_lazy_init(state, path_flag);
   uint pixel_index = state_get_render_pixel_index(state);
   uint sample_idx = state_get_sample(state);
   uint rng_pixel = state_get_rng_pixel(state);
@@ -778,6 +1268,15 @@ void main()
 
   bool from_subsurface = ((path_flag & PATH_RAY_SUBSURFACE) != 0u);
   if (!from_subsurface || (sd.shader_flag & SD_HAS_BSSRDF_BUMP) != 0) {
+    g_svm_aov_pixel_base = 0ul;
+    if (!from_subsurface && render_buffer != 0ul &&
+        (params.data_ext.film.pass_aov_color != PASS_UNUSED ||
+         params.data_ext.film.pass_aov_value != PASS_UNUSED) &&
+        (path_flag & PATH_RAY_TRANSPARENT_BACKGROUND) != 0u &&
+        (path_flag & PATH_RAY_SINGLE_PASS_DONE) == 0u)
+    {
+      g_svm_aov_pixel_base = film_pixel_base_addr(render_buffer, pixel_index);
+    }
     svm_eval_surface(sd, path_visibility, path_flag);
   }
 
@@ -816,6 +1315,18 @@ void main()
           sd, state_get_ray_P(state), state_get_mis_origin_n(state), path_flag, state_get_mis_ray_pdf(state));
       vec3 contribution = film_clamp_light(throughput * g_svm_emission * mis_w, bounce - 1);
       film_write_combined(render_buffer, pixel_index, sample_idx, contribution);
+      if (render_buffer != 0ul) {
+        int obj_lg = (params.arrays.objects != 0ul && sd.object != OBJECT_NONE) ?
+                         ObjectBuf(params.arrays.objects).v[sd.object].lightgroup :
+                         LIGHTGROUP_NONE;
+        film_write_emission_or_background_pass(state,
+                                               path_flag,
+                                               bounce,
+                                               contribution,
+                                               film_pixel_base_addr(render_buffer, pixel_index),
+                                               params.data.film.pass_emission,
+                                               obj_lg);
+      }
     }
 
     /* Path termination after emission */
@@ -830,6 +1341,18 @@ void main()
       throughput /= cont_prob;
       state_set_throughput(state, throughput);
     }
+
+    /* Data & Denoising feature passes (single fast coarse gate) */
+    if ((params.data.film.pass_flag & PASSMASK_DATA_WRITE_ANY) != 0 ||
+        (params.data.kernel_features & KERNEL_FEATURE_DENOISING) != 0ul)
+    {
+      film_write_surface_passes(state, sd, path_flag, render_buffer);
+    }
+  }
+
+  /* Ambient Occlusion pass / additive AO shadow ray (runs even on emissive-only surfaces) */
+  if ((params.data.kernel_features & KERNEL_FEATURE_AO) != 0ul) {
+    integrate_surface_ao(state, sd, path_visibility, path_flag);
   }
 
   if (g_svm_num_closures == 0) {
@@ -994,6 +1517,11 @@ void main()
     }
     state_set_flag(state, path_flag);
     state_set_visibility(state, path_visibility & ~PATH_RAY_VISIBILITY_CAMERA);
+
+    if ((params.data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) != 0ul && bounce == 0) {
+      state_set_pass_diffuse_weight(state, vec3(1.0));
+      state_set_pass_glossy_weight(state, vec3(0.0));
+    }
 
     state_set_subsurface_albedo(state, sc_col);
     state_set_subsurface_radius(state, eff_rad);
@@ -1287,6 +1815,16 @@ void main()
         (path_flag & PATH_RAY_TRANSPARENT_BACKGROUND) == 0u)
     {
       path_flag |= PATH_RAY_SURFACE_PASS;
+    }
+
+    if ((params.data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) != 0ul && bounce == 0) {
+      vec3 dw = is_diffuse ? vec3(1.0) : vec3(0.0);
+      vec3 gw = (!is_diffuse && (closure_is_glossy(sc_type) ||
+                                 (closure_is_glass(sc_type) && !is_transmit))) ?
+                    vec3(1.0) :
+                    vec3(0.0);
+      state_set_pass_diffuse_weight(state, dw);
+      state_set_pass_glossy_weight(state, gw);
     }
 
     state_set_visibility(state, next_vis);

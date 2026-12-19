@@ -125,7 +125,7 @@ void main()
   int bounce = int(shadow_get_bounce(sh));
 
   vec3 contribution = film_clamp_light(throughput, bounce);
-  film_write_combined(render_buffer, pixel_index, sample_idx, contribution);
+  film_write_direct_light(sh, render_buffer, pixel_index, sample_idx, bounce, contribution);
 
   shadow_path_finish(sh);
 }

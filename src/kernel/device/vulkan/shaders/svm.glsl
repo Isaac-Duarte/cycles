@@ -108,6 +108,9 @@ const uint NODE_VECTOR_MAP_RANGE = 96u;
 const uint NODE_CLAMP = 97u;
 const uint NODE_BEVEL = 98u;
 const uint NODE_AMBIENT_OCCLUSION = 99u;
+const uint NODE_AOV_START = 101u;
+const uint NODE_AOV_COLOR = 102u;
+const uint NODE_AOV_VALUE = 103u;
 const uint NODE_FLOAT_CURVE = 104u;
 const uint NODE_MIX_COLOR = 105u;
 const uint NODE_MIX_FLOAT = 106u;
@@ -318,6 +321,8 @@ vec3 g_svm_emission;
 vec3 g_svm_background;
 vec3 g_svm_transparent_weight;
 bool g_svm_has_holdout;
+/* Set to pixel_base by shade_surface / shade_background when AOV passes are active (0ul otherwise). */
+uint64_t g_svm_aov_pixel_base = 0ul;
 #ifndef SVM_NO_SURFACE_BSDF
 int g_svm_num_closures;
 VkClosure g_svm_closures[SPEC_MAX_CLOSURES];
@@ -1831,6 +1836,39 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
     switch (node_type) {
     case NODE_END:
       return;
+    case NODE_AOV_START: {
+      if (g_svm_aov_pixel_base == 0ul ||
+          (path_flag & PATH_RAY_TRANSPARENT_BACKGROUND) == 0u ||
+          (path_flag & PATH_RAY_SINGLE_PASS_DONE) != 0u)
+      {
+        return;
+      }
+      break;
+    }
+    case NODE_AOV_COLOR: {
+      int aov_offset = int(nodes.v[offset + 0]);
+      vec3 val = svm_load_in_v3(nodes, offset + 1);
+      offset += 4;
+      int pass_aov = params.data_ext.film.pass_aov_color;
+      if (g_svm_aov_pixel_base != 0ul && pass_aov != PASS_UNUSED) {
+        F32Buf buf = F32Buf(g_svm_aov_pixel_base + uint64_t(pass_aov + aov_offset) * 4ul);
+        if (val.x != 0.0) atomicAdd(buf.v[0], val.x);
+        if (val.y != 0.0) atomicAdd(buf.v[1], val.y);
+        if (val.z != 0.0) atomicAdd(buf.v[2], val.z);
+        atomicAdd(buf.v[3], 1.0);
+      }
+      break;
+    }
+    case NODE_AOV_VALUE: {
+      int aov_offset = int(nodes.v[offset + 0]);
+      float val = svm_load_in_f(nodes.v[offset + 1]);
+      offset += 2;
+      int pass_aov = params.data_ext.film.pass_aov_value;
+      if (g_svm_aov_pixel_base != 0ul && pass_aov != PASS_UNUSED && val != 0.0) {
+        atomicAdd(F32Buf(g_svm_aov_pixel_base + uint64_t(pass_aov + aov_offset) * 4ul).v[0], val);
+      }
+      break;
+    }
     case NODE_SHADER_JUMP: {
       int off_surface = int(nodes.v[offset + 0]);
       if (off_surface <= 0) {

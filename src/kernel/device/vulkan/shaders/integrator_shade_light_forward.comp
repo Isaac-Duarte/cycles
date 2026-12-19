@@ -65,6 +65,7 @@ void main()
   vec3 ray_D = state_get_ray_D(state);
   uint path_visibility = state_get_visibility(state);
   uint path_flag = state_get_flag(state);
+  path_denoising_lazy_init(state, path_flag);
   vec3 origin_N = state_get_mis_origin_n(state);
 
   /* Advance ray past this light */
@@ -120,6 +121,18 @@ void main()
         vec3 throughput = state_get_throughput(state);
         vec3 contrib = film_clamp_light(throughput * eval * mis_w, bounce - 1);
         film_write_combined(render_buffer, pixel_index, sample_idx, contrib);
+        if (render_buffer != 0ul) {
+          int lg = (params.arrays.objects != 0ul && kl.object_id != OBJECT_NONE) ?
+                       ObjectBuf(params.arrays.objects).v[kl.object_id].lightgroup :
+                       LIGHTGROUP_NONE;
+          film_write_emission_or_background_pass(state,
+                                                 path_flag,
+                                                 bounce,
+                                                 contrib,
+                                                 film_pixel_base_addr(render_buffer, pixel_index),
+                                                 params.data.film.pass_emission,
+                                                 lg);
+        }
       }
     }
   }

@@ -60,6 +60,7 @@ void main()
 
   uint path_visibility = state_get_visibility(state);
   uint path_flag = state_get_flag(state);
+  path_denoising_lazy_init(state, path_flag);
   uint pixel_index = state_get_render_pixel_index(state);
   uint sample_idx = state_get_sample(state);
   int bounce = int(state_get_bounce(state));
@@ -72,6 +73,7 @@ void main()
 
   bool is_transparent_bg = (params.data.background.transparent != 0) &&
                            ((path_flag & PATH_RAY_TRANSPARENT_BACKGROUND) != 0u);
+  bool eval_bg = !is_transparent_bg || ((params.data.film.light_pass_flag & PASSMASK_BACKGROUND) != 0);
   float transparent = is_transparent_bg ? average_v3(throughput) : 0.0;
 
   /* Unified loop over distant (sun) lights + background so svm_eval_surface and
@@ -108,7 +110,7 @@ void main()
                  (path_flag & PATH_RAY_MIS_SKIP) == 0u && mis_ray_pdf > 0.0 && light_pdf > 0.0);
     }
     else {
-      if (is_transparent_bg) {
+      if (!eval_bg) {
         continue;
       }
       eval_shader = params.data.background.surface_shader;
@@ -134,6 +136,15 @@ void main()
         sd.prim = eval_prim;
         sd.shader = eval_shader;
         sd.shader_flag = ShaderBuf(params.arrays.shaders).v[sd.shader & int(SHADER_MASK)].flags;
+      }
+      g_svm_aov_pixel_base = 0ul;
+      if (is_bg && render_buffer != 0ul &&
+          (params.data_ext.film.pass_aov_color != PASS_UNUSED ||
+           params.data_ext.film.pass_aov_value != PASS_UNUSED) &&
+          (path_flag & PATH_RAY_TRANSPARENT_BACKGROUND) != 0u &&
+          (path_flag & PATH_RAY_SINGLE_PASS_DONE) == 0u)
+      {
+        g_svm_aov_pixel_base = film_pixel_base_addr(render_buffer, pixel_index);
       }
       svm_eval_surface(sd, path_visibility, path_flag | PATH_RAY_EMISSION);
       L = is_bg ? g_svm_background : g_svm_emission;
@@ -161,6 +172,18 @@ void main()
     else {
       vec3 sun_contrib = film_clamp_light(throughput * L, bounce - 1);
       film_write_combined(render_buffer, pixel_index, sample_idx, sun_contrib);
+      if (render_buffer != 0ul) {
+        int sun_lg = (params.arrays.objects != 0ul && eval_object != OBJECT_NONE) ?
+                         ObjectBuf(params.arrays.objects).v[eval_object].lightgroup :
+                         LIGHTGROUP_NONE;
+        film_write_emission_or_background_pass(state,
+                                               path_flag,
+                                               bounce,
+                                               sun_contrib,
+                                               film_pixel_base_addr(render_buffer, pixel_index),
+                                               params.data.film.pass_emission,
+                                               sun_lg);
+      }
     }
   }
 
@@ -171,6 +194,18 @@ void main()
   else {
     film_write_combined_transparent(render_buffer, pixel_index, sample_idx, contribution, transparent);
   }
+  if (render_buffer != 0ul) {
+    film_write_emission_or_background_pass(state,
+                                           path_flag,
+                                           bounce,
+                                           contribution,
+                                           film_pixel_base_addr(render_buffer, pixel_index),
+                                           params.data.film.pass_background,
+                                           params.data.background.lightgroup);
+  }
+  film_write_data_passes_background(path_flag, sample_idx, render_buffer, pixel_index);
+  film_write_denoising_features_background(
+      state, path_flag, bounce, ray_P, ray_D, render_buffer, pixel_index);
 
   integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND);
 }
