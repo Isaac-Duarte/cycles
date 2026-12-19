@@ -39,7 +39,28 @@ VulkanDevice::~VulkanDevice()
         destroy_buffer(pair.second);
       }
       mem_map_.clear();
+
+      for (auto &pair : image_map_) {
+        VulkanImage &img = pair.second;
+        stats.mem_free(img.alloc_size);
+        if (img.view != VK_NULL_HANDLE) {
+          vkDestroyImageView(vk_device_, img.view, nullptr);
+        }
+        if (img.image != VK_NULL_HANDLE) {
+          vkDestroyImage(vk_device_, img.image, nullptr);
+        }
+        if (img.memory != VK_NULL_HANDLE) {
+          vkFreeMemory(vk_device_, img.memory, nullptr);
+        }
+      }
+      image_map_.clear();
     }
+
+    if (image_info_mem_.buffer != VK_NULL_HANDLE) {
+      destroy_buffer(image_info_mem_);
+    }
+
+    destroy_samplers_and_transfer();
 
     if (params_mem_.buffer != VK_NULL_HANDLE) {
       destroy_buffer(params_mem_);
@@ -128,6 +149,13 @@ bool VulkanDevice::init_vulkan()
   vk12_feats.scalarBlockLayout = VK_TRUE;
   vk12_feats.shaderInt8 = VK_TRUE;
   vk12_feats.storageBuffer8BitAccess = VK_TRUE;
+  if (support_.has_bindless_textures) {
+    vk12_feats.descriptorIndexing = VK_TRUE;
+    vk12_feats.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+    vk12_feats.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+    vk12_feats.descriptorBindingPartiallyBound = VK_TRUE;
+    vk12_feats.runtimeDescriptorArray = VK_TRUE;
+  }
   vk12_feats.pNext = &vk13_feats;
 
   VkPhysicalDeviceVulkan11Features vk11_feats{};
@@ -169,15 +197,27 @@ bool VulkanDevice::init_vulkan()
   memset(params_mapped_, 0, sizeof(VulkanKernelParams));
 
   /* Create descriptor pool & bind params buffer to set 0, binding 0. */
-  VkDescriptorPoolSize pool_size{};
-  pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  pool_size.descriptorCount = 1;
+  vector<VkDescriptorPoolSize> pool_sizes;
+  VkDescriptorPoolSize ssbo_pool{};
+  ssbo_pool.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  ssbo_pool.descriptorCount = 1;
+  pool_sizes.push_back(ssbo_pool);
+
+  if (support_.has_bindless_textures) {
+    VkDescriptorPoolSize img_pool{};
+    img_pool.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    img_pool.descriptorCount = VULKAN_MAX_BINDLESS_IMAGES_2D + VULKAN_MAX_BINDLESS_IMAGES_3D;
+    pool_sizes.push_back(img_pool);
+  }
 
   VkDescriptorPoolCreateInfo pool_info{};
   pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+  pool_info.flags = support_.has_bindless_textures ?
+                        VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT :
+                        0;
   pool_info.maxSets = 1;
-  pool_info.poolSizeCount = 1;
-  pool_info.pPoolSizes = &pool_size;
+  pool_info.poolSizeCount = static_cast<uint32_t>(pool_sizes.size());
+  pool_info.pPoolSizes = pool_sizes.data();
 
   res = vkCreateDescriptorPool(vk_device_, &pool_info, nullptr, &descriptor_pool_);
   if (res != VK_SUCCESS) {
@@ -215,10 +255,15 @@ bool VulkanDevice::init_vulkan()
 
   vkUpdateDescriptorSets(vk_device_, 1, &write, 0, nullptr);
 
+  if (!init_samplers_and_transfer()) {
+    return false;
+  }
+
   LOG_INFO << "Vulkan: Initialized device \"" << dev_props_.deviceName
            << "\" (queue_family=" << compute_queue_family_
            << ", subgroup=" << support_.subgroup_size
-           << ", atomic_float=" << (support_.has_atomic_float_add ? "yes" : "no") << ").";
+           << ", atomic_float=" << (support_.has_atomic_float_add ? "yes" : "no")
+           << ", bindless_tex=" << (support_.has_bindless_textures ? "yes" : "no") << ").";
   return true;
 }
 
@@ -497,6 +542,9 @@ void VulkanDevice::mem_copy_to(device_memory &mem)
     generic_copy_to(mem);
     const_copy_to(mem.global_name(), &mem.device_pointer, sizeof(mem.device_pointer));
   }
+  else if (mem.type == MEM_IMAGE_TEXTURE) {
+    image_copy_to(static_cast<device_image &>(mem));
+  }
   else {
     if (!mem.device_pointer) {
       generic_alloc(mem);
@@ -585,11 +633,557 @@ void VulkanDevice::mem_zero(device_memory &mem)
 
 void VulkanDevice::mem_free(device_memory &mem)
 {
+  if (mem.type == MEM_IMAGE_TEXTURE) {
+    image_free(static_cast<device_image &>(mem));
+    return;
+  }
   if (mem.type == MEM_GLOBAL && mem.global_name()) {
     uint64_t zero = 0;
     const_copy_to(mem.global_name(), &zero, sizeof(zero));
   }
   generic_free(mem);
+}
+
+/* --------------------------------------------------------------------
+ * Bindless VkImage texture pipeline & image_info synchronization.
+ */
+
+bool VulkanDevice::init_samplers_and_transfer()
+{
+  static const VkSamplerAddressMode addr_modes[4] = {
+      VK_SAMPLER_ADDRESS_MODE_REPEAT,          /* EXTENSION_REPEAT */
+      VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,   /* EXTENSION_EXTEND */
+      VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, /* EXTENSION_CLIP */
+      VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, /* EXTENSION_MIRROR */
+  };
+
+  for (uint32_t filt = 0; filt < 2; filt++) {
+    for (uint32_t ext = 0; ext < 4; ext++) {
+      VkSamplerCreateInfo s_info{};
+      s_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+      s_info.magFilter = (filt == 0) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+      s_info.minFilter = (filt == 0) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+      s_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+      s_info.addressModeU = addr_modes[ext];
+      s_info.addressModeV = addr_modes[ext];
+      s_info.addressModeW = addr_modes[ext];
+      s_info.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+      s_info.unnormalizedCoordinates = VK_FALSE;
+      s_info.minLod = 0.0f;
+      s_info.maxLod = 0.0f;
+
+      const VkResult res = vkCreateSampler(vk_device_, &s_info, nullptr, &samplers_[filt * 4 + ext]);
+      if (res != VK_SUCCESS) {
+        set_error(string_printf("Vulkan: vkCreateSampler failed (%s)", vk_result_string(res)));
+        return false;
+      }
+    }
+  }
+
+  VkCommandPoolCreateInfo pool_info{};
+  pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+  pool_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT |
+                    VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+  pool_info.queueFamilyIndex = compute_queue_family_;
+
+  VkResult res = vkCreateCommandPool(vk_device_, &pool_info, nullptr, &transfer_cmd_pool_);
+  if (res != VK_SUCCESS) {
+    set_error(
+        string_printf("Vulkan: vkCreateCommandPool(transfer) failed (%s)", vk_result_string(res)));
+    return false;
+  }
+
+  VkFenceCreateInfo fence_info{};
+  fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+  res = vkCreateFence(vk_device_, &fence_info, nullptr, &transfer_fence_);
+  if (res != VK_SUCCESS) {
+    set_error(
+        string_printf("Vulkan: vkCreateFence(transfer) failed (%s)", vk_result_string(res)));
+    return false;
+  }
+
+  return true;
+}
+
+void VulkanDevice::destroy_samplers_and_transfer()
+{
+  if (vk_device_ == VK_NULL_HANDLE) {
+    return;
+  }
+
+  for (uint32_t i = 0; i < NUM_SAMPLERS; i++) {
+    if (samplers_[i] != VK_NULL_HANDLE) {
+      vkDestroySampler(vk_device_, samplers_[i], nullptr);
+      samplers_[i] = VK_NULL_HANDLE;
+    }
+  }
+
+  if (transfer_fence_ != VK_NULL_HANDLE) {
+    vkDestroyFence(vk_device_, transfer_fence_, nullptr);
+    transfer_fence_ = VK_NULL_HANDLE;
+  }
+  if (transfer_cmd_pool_ != VK_NULL_HANDLE) {
+    vkDestroyCommandPool(vk_device_, transfer_cmd_pool_, nullptr);
+    transfer_cmd_pool_ = VK_NULL_HANDLE;
+  }
+}
+
+VkFormat VulkanDevice::image_vk_format(const DataType data_type, const int data_elements)
+{
+  switch (data_type) {
+    case TYPE_UCHAR:
+      if (data_elements == 1) return VK_FORMAT_R8_UNORM;
+      if (data_elements == 2) return VK_FORMAT_R8G8_UNORM;
+      if (data_elements == 4) return VK_FORMAT_R8G8B8A8_UNORM;
+      break;
+    case TYPE_UINT16:
+      if (data_elements == 1) return VK_FORMAT_R16_UNORM;
+      if (data_elements == 2) return VK_FORMAT_R16G16_UNORM;
+      if (data_elements == 4) return VK_FORMAT_R16G16B16A16_UNORM;
+      break;
+    case TYPE_UINT:
+      if (data_elements == 1) return VK_FORMAT_R32_UINT;
+      if (data_elements == 2) return VK_FORMAT_R32G32_UINT;
+      if (data_elements == 4) return VK_FORMAT_R32G32B32A32_UINT;
+      break;
+    case TYPE_INT:
+      if (data_elements == 1) return VK_FORMAT_R32_SINT;
+      if (data_elements == 2) return VK_FORMAT_R32G32_SINT;
+      if (data_elements == 4) return VK_FORMAT_R32G32B32A32_SINT;
+      break;
+    case TYPE_FLOAT:
+      if (data_elements == 1) return VK_FORMAT_R32_SFLOAT;
+      if (data_elements == 2) return VK_FORMAT_R32G32_SFLOAT;
+      if (data_elements == 4) return VK_FORMAT_R32G32B32A32_SFLOAT;
+      break;
+    case TYPE_HALF:
+      if (data_elements == 1) return VK_FORMAT_R16_SFLOAT;
+      if (data_elements == 2) return VK_FORMAT_R16G16_SFLOAT;
+      if (data_elements == 4) return VK_FORMAT_R16G16B16A16_SFLOAT;
+      break;
+    default:
+      break;
+  }
+  return VK_FORMAT_UNDEFINED;
+}
+
+bool VulkanDevice::upload_image_2d(VulkanImage &img, const void *src_data, const size_t byte_size)
+{
+  VulkanMem staging;
+  if (!create_buffer(byte_size, staging)) {
+    return false;
+  }
+  memcpy(staging.mapped, src_data, byte_size);
+
+  const thread_scoped_lock lock(queue_mutex);
+
+  VkCommandBufferAllocateInfo alloc_info{};
+  alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  alloc_info.commandPool = transfer_cmd_pool_;
+  alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  alloc_info.commandBufferCount = 1;
+
+  VkCommandBuffer cmd = VK_NULL_HANDLE;
+  VkResult res = vkAllocateCommandBuffers(vk_device_, &alloc_info, &cmd);
+  if (res != VK_SUCCESS) {
+    destroy_buffer(staging);
+    set_error(string_printf("Vulkan: vkAllocateCommandBuffers(image) failed (%s)",
+                            vk_result_string(res)));
+    return false;
+  }
+
+  VkCommandBufferBeginInfo begin_info{};
+  begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  vkBeginCommandBuffer(cmd, &begin_info);
+
+  VkImageSubresourceRange range{};
+  range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  range.baseMipLevel = 0;
+  range.levelCount = 1;
+  range.baseArrayLayer = 0;
+  range.layerCount = 1;
+
+  /* Transition UNDEFINED -> TRANSFER_DST_OPTIMAL */
+  VkImageMemoryBarrier to_dst{};
+  to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  to_dst.srcAccessMask = 0;
+  to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  to_dst.image = img.image;
+  to_dst.subresourceRange = range;
+
+  vkCmdPipelineBarrier(cmd,
+                       VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       0,
+                       0,
+                       nullptr,
+                       0,
+                       nullptr,
+                       1,
+                       &to_dst);
+
+  VkBufferImageCopy region{};
+  region.bufferOffset = 0;
+  region.bufferRowLength = 0;
+  region.bufferImageHeight = 0;
+  region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  region.imageSubresource.mipLevel = 0;
+  region.imageSubresource.baseArrayLayer = 0;
+  region.imageSubresource.layerCount = 1;
+  region.imageOffset = {0, 0, 0};
+  region.imageExtent = {img.width, img.height, 1};
+
+  vkCmdCopyBufferToImage(
+      cmd, staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+  /* Transition TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL */
+  VkImageMemoryBarrier to_read{};
+  to_read.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  to_read.image = img.image;
+  to_read.subresourceRange = range;
+
+  vkCmdPipelineBarrier(cmd,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       0,
+                       0,
+                       nullptr,
+                       0,
+                       nullptr,
+                       1,
+                       &to_read);
+
+  vkEndCommandBuffer(cmd);
+
+  vkResetFences(vk_device_, 1, &transfer_fence_);
+  VkSubmitInfo submit{};
+  submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submit.commandBufferCount = 1;
+  submit.pCommandBuffers = &cmd;
+
+  res = vkQueueSubmit(vk_queue_, 1, &submit, transfer_fence_);
+  if (res == VK_SUCCESS) {
+    res = vkWaitForFences(vk_device_, 1, &transfer_fence_, VK_TRUE, UINT64_MAX);
+  }
+
+  vkFreeCommandBuffers(vk_device_, transfer_cmd_pool_, 1, &cmd);
+  destroy_buffer(staging);
+
+  if (res != VK_SUCCESS) {
+    set_error(string_printf("Vulkan: Image upload submit/wait failed (%s)", vk_result_string(res)));
+    return false;
+  }
+  return true;
+}
+
+void VulkanDevice::update_image_descriptor_2d(const uint32_t slot,
+                                              VkImageView view,
+                                              const uint32_t sampler_idx)
+{
+  if (!support_.has_bindless_textures || slot >= VULKAN_MAX_BINDLESS_IMAGES_2D) {
+    return;
+  }
+
+  VkDescriptorImageInfo img_info{};
+  img_info.sampler = samplers_[min(sampler_idx, NUM_SAMPLERS - 1)];
+  img_info.imageView = view;
+  img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+  VkWriteDescriptorSet write{};
+  write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  write.dstSet = params_descriptor_set_;
+  write.dstBinding = 2;
+  write.dstArrayElement = slot;
+  write.descriptorCount = 1;
+  write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  write.pImageInfo = &img_info;
+
+  vkUpdateDescriptorSets(vk_device_, 1, &write, 0, nullptr);
+}
+
+void VulkanDevice::image_info_update(const uint32_t image_info_id, const KernelImageInfo &info)
+{
+  const thread_scoped_lock lock(image_info_mutex_);
+  if (image_info_id >= image_info_host_.size()) {
+    const size_t new_size = max(size_t(image_info_id) + 64, image_info_host_.size() * 2);
+    image_info_host_.resize(new_size);
+  }
+  image_info_host_[image_info_id] = info;
+  need_image_info_ = true;
+}
+
+bool VulkanDevice::has_pending_image_info() const
+{
+  const thread_scoped_lock lock(image_info_mutex_);
+  return need_image_info_;
+}
+
+bool VulkanDevice::load_image_info()
+{
+  const thread_scoped_lock lock(image_info_mutex_);
+  if (!need_image_info_ || image_info_host_.empty()) {
+    return false;
+  }
+
+  const size_t bytes = image_info_host_.size() * sizeof(KernelImageInfo);
+  if (image_info_mem_.buffer == VK_NULL_HANDLE || image_info_mem_.alloc_size < bytes) {
+    if (image_info_mem_.buffer != VK_NULL_HANDLE) {
+      destroy_buffer(image_info_mem_);
+    }
+    if (!create_buffer(bytes, image_info_mem_)) {
+      return false;
+    }
+  }
+
+  memcpy(image_info_mem_.mapped, image_info_host_.data(), bytes);
+  if (params_mapped_) {
+    params_mapped_->arrays.image_info = image_info_mem_.address;
+  }
+  need_image_info_ = false;
+  return true;
+}
+
+void VulkanDevice::image_alloc(device_image &mem)
+{
+  if (have_error() || mem.memory_size() == 0) {
+    return;
+  }
+
+  /* 1D linear images and NanoVDB volumes are stored as raw BDA storage buffers. */
+  if (mem.data_height == 0 || is_nanovdb_type(mem.info.data_type) ||
+      !support_.has_bindless_textures)
+  {
+    generic_alloc(mem);
+    generic_copy_to(mem);
+
+    KernelImageInfo tex_info = mem.info;
+    tex_info.data = static_cast<uint64_t>(mem.device_pointer);
+    image_info_update(mem.image_info_id, tex_info);
+    return;
+  }
+
+  if (mem.image_info_id >= VULKAN_MAX_BINDLESS_IMAGES_2D) {
+    set_error(string_printf("Vulkan: Bindless 2D image slot %u exceeds limit %u.",
+                            mem.image_info_id,
+                            VULKAN_MAX_BINDLESS_IMAGES_2D));
+    return;
+  }
+
+  const VkFormat format = image_vk_format(mem.data_type, mem.data_elements);
+  if (format == VK_FORMAT_UNDEFINED) {
+    set_error(string_printf("Vulkan: Unsupported image format (type=%d, elements=%d) for %s",
+                            static_cast<int>(mem.data_type),
+                            mem.data_elements,
+                            mem.log_name().c_str()));
+    return;
+  }
+
+  VulkanImage img{};
+  img.format = format;
+  img.width = static_cast<uint32_t>(mem.data_width);
+  img.height = static_cast<uint32_t>(mem.data_height);
+  img.image_info_id = mem.image_info_id;
+
+  VkImageCreateInfo img_info{};
+  img_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+  img_info.imageType = VK_IMAGE_TYPE_2D;
+  img_info.format = format;
+  img_info.extent = {img.width, img.height, 1};
+  img_info.mipLevels = 1;
+  img_info.arrayLayers = 1;
+  img_info.samples = VK_SAMPLE_COUNT_1_BIT;
+  img_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+  img_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  img_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  img_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+  VkResult res = vkCreateImage(vk_device_, &img_info, nullptr, &img.image);
+  if (res != VK_SUCCESS) {
+    set_error(string_printf("Vulkan: vkCreateImage(%ux%u) failed (%s)",
+                            img.width,
+                            img.height,
+                            vk_result_string(res)));
+    return;
+  }
+
+  VkMemoryRequirements mem_reqs{};
+  vkGetImageMemoryRequirements(vk_device_, img.image, &mem_reqs);
+
+  uint32_t mem_type = find_memory_type(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  if (mem_type == UINT32_MAX) {
+    mem_type = find_memory_type(mem_reqs.memoryTypeBits, 0);
+  }
+  if (mem_type == UINT32_MAX) {
+    vkDestroyImage(vk_device_, img.image, nullptr);
+    set_error("Vulkan: Failed to find memory type for VkImage.");
+    return;
+  }
+
+  VkMemoryAllocateInfo alloc_info{};
+  alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+  alloc_info.allocationSize = mem_reqs.size;
+  alloc_info.memoryTypeIndex = mem_type;
+
+  res = vkAllocateMemory(vk_device_, &alloc_info, nullptr, &img.memory);
+  if (res != VK_SUCCESS) {
+    vkDestroyImage(vk_device_, img.image, nullptr);
+    set_error(string_printf("Vulkan: vkAllocateMemory(image) failed (%s)", vk_result_string(res)));
+    return;
+  }
+
+  res = vkBindImageMemory(vk_device_, img.image, img.memory, 0);
+  if (res != VK_SUCCESS) {
+    vkFreeMemory(vk_device_, img.memory, nullptr);
+    vkDestroyImage(vk_device_, img.image, nullptr);
+    set_error(string_printf("Vulkan: vkBindImageMemory failed (%s)", vk_result_string(res)));
+    return;
+  }
+
+  VkImageViewCreateInfo view_info{};
+  view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  view_info.image = img.image;
+  view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  view_info.format = format;
+  view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  view_info.subresourceRange.baseMipLevel = 0;
+  view_info.subresourceRange.levelCount = 1;
+  view_info.subresourceRange.baseArrayLayer = 0;
+  view_info.subresourceRange.layerCount = 1;
+
+  res = vkCreateImageView(vk_device_, &view_info, nullptr, &img.view);
+  if (res != VK_SUCCESS) {
+    vkFreeMemory(vk_device_, img.memory, nullptr);
+    vkDestroyImage(vk_device_, img.image, nullptr);
+    set_error(string_printf("Vulkan: vkCreateImageView failed (%s)", vk_result_string(res)));
+    return;
+  }
+
+  if (mem.host_pointer) {
+    if (!upload_image_2d(img, mem.host_pointer, mem.memory_size())) {
+      vkDestroyImageView(vk_device_, img.view, nullptr);
+      vkFreeMemory(vk_device_, img.memory, nullptr);
+      vkDestroyImage(vk_device_, img.image, nullptr);
+      return;
+    }
+  }
+
+  img.alloc_size = static_cast<size_t>(mem_reqs.size);
+
+  const uint32_t ext_idx = min(uint32_t(mem.info.extension), 3u);
+  const uint32_t filt_idx = (mem.info.interpolation == INTERPOLATION_CLOSEST) ? 0u : 1u;
+  const uint32_t sampler_idx = filt_idx * 4u + ext_idx;
+
+  update_image_descriptor_2d(mem.image_info_id, img.view, sampler_idx);
+
+  const device_ptr handle_key = reinterpret_cast<device_ptr>(img.image);
+  {
+    const thread_scoped_lock lock(mem_mutex_);
+    image_map_[handle_key] = img;
+  }
+
+  mem.device_pointer = handle_key;
+  mem.device_size = mem.memory_size();
+  stats.mem_alloc(img.alloc_size);
+
+  KernelImageInfo tex_info = mem.info;
+  tex_info.data = static_cast<uint64_t>(mem.image_info_id) |
+                  (static_cast<uint64_t>(sampler_idx) << 32);
+  image_info_update(mem.image_info_id, tex_info);
+
+  LOG_DEBUG << "Vulkan: Allocated 2D bindless image \"" << mem.log_name() << "\" (" << img.width
+            << "x" << img.height << ", slot=" << mem.image_info_id << ", sampler=" << sampler_idx
+            << ").";
+}
+
+void VulkanDevice::image_copy_to(device_image &mem)
+{
+  if (!mem.device_pointer) {
+    image_alloc(mem);
+    return;
+  }
+
+  if (mem.data_height == 0 || is_nanovdb_type(mem.info.data_type) ||
+      !support_.has_bindless_textures)
+  {
+    generic_copy_to(mem);
+    return;
+  }
+
+  if (!mem.host_pointer || mem.memory_size() == 0) {
+    return;
+  }
+
+  VulkanImage img{};
+  {
+    const thread_scoped_lock lock(mem_mutex_);
+    auto it = image_map_.find(mem.device_pointer);
+    if (it == image_map_.end()) {
+      return;
+    }
+    img = it->second;
+  }
+
+  upload_image_2d(img, mem.host_pointer, mem.memory_size());
+}
+
+void VulkanDevice::image_free(device_image &mem)
+{
+  /* Clear KernelImageInfo slot on host. */
+  {
+    const thread_scoped_lock lock(image_info_mutex_);
+    if (mem.image_info_id < image_info_host_.size()) {
+      image_info_host_[mem.image_info_id] = KernelImageInfo();
+      need_image_info_ = true;
+    }
+  }
+
+  if (!mem.device_pointer) {
+    return;
+  }
+
+  VulkanImage img{};
+  bool is_vk_image = false;
+  {
+    const thread_scoped_lock lock(mem_mutex_);
+    auto it = image_map_.find(mem.device_pointer);
+    if (it != image_map_.end()) {
+      img = it->second;
+      image_map_.erase(it);
+      is_vk_image = true;
+    }
+  }
+
+  if (!is_vk_image) {
+    generic_free(mem);
+    return;
+  }
+
+  if (vk_device_ != VK_NULL_HANDLE) {
+    stats.mem_free(img.alloc_size);
+    if (img.view != VK_NULL_HANDLE) {
+      vkDestroyImageView(vk_device_, img.view, nullptr);
+    }
+    if (img.image != VK_NULL_HANDLE) {
+      vkDestroyImage(vk_device_, img.image, nullptr);
+    }
+    if (img.memory != VK_NULL_HANDLE) {
+      vkFreeMemory(vk_device_, img.memory, nullptr);
+    }
+  }
+
+  mem.device_pointer = 0;
+  mem.device_size = 0;
 }
 
 void VulkanDevice::unpack_kernel_data(const KernelData &kd)

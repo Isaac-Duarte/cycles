@@ -47,19 +47,27 @@ inline uint32_t vulkan_kernel_local_size(const DeviceKernel kernel)
 /* --------------------------------------------------------------------
  * Descriptor & Push Constant ABI (shared across ALL compute pipelines).
  *
- * Descriptor set 0, binding 0:
- *   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER -> VulkanKernelParams (scalar layout, read-only in shader)
+ * Descriptor set 0:
+ *   binding 0: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER          -> VulkanKernelParams (scalar, read-only)
+ *   binding 1: (reserved for Milestone C TLAS: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+ *   binding 2: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER[] -> bindless 2D textures (up to 4096,
+ *              PARTIALLY_BOUND | UPDATE_AFTER_BIND; indexed by uint(KernelImageInfo.data))
+ *   binding 3: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER[] -> bindless 3D textures (up to 512,
+ *              PARTIALLY_BOUND | UPDATE_AFTER_BIND)
  *
  * Push constants (VK_SHADER_STAGE_COMPUTE_BIT, offset 0, size 112 bytes):
  *   VulkanPushArgs
  *
  * Encoding of `args[i]` from `DeviceKernelArguments`:
- *   POINTER -> uint64_t VkDeviceAddress (0 for nullptr)
- *   INT32   -> uint64_t(uint32_t(int32_val))      (GLSL: `int(uint(pc.args[i]))`)
- *   FLOAT32 -> uint64_t(float_bits_u32)           (GLSL: `uintBitsToFloat(uint(pc.args[i]))`)
+ *   POINTER             -> uint64_t VkDeviceAddress (0 for nullptr)
+ *   INT32               -> uint64_t(uint32_t(int32_val))      (GLSL: `int(uint(pc.args[i]))`)
+ *   FLOAT32             -> uint64_t(float_bits_u32)           (GLSL: `uintBitsToFloat(uint(pc.args[i]))`)
+ *   KERNEL_FILM_CONVERT -> uint64_t BDA of `VulkanKernelParams::film_convert`
  */
 
 static constexpr uint32_t VULKAN_MAX_PUSH_ARGS = 12;
+static constexpr uint32_t VULKAN_MAX_BINDLESS_IMAGES_2D = 4096;
+static constexpr uint32_t VULKAN_MAX_BINDLESS_IMAGES_3D = 512;
 
 struct VulkanPushArgs {
   uint64_t params_bda;

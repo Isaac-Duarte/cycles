@@ -108,6 +108,7 @@ struct VulkanPhysicalDeviceSupport {
   uint32_t compute_queue_family = UINT32_MAX;
   bool has_atomic_float_add = false;
   bool has_synchronization2 = false;
+  bool has_bindless_textures = false;
   uint32_t subgroup_size = 32;
   string unsupported_reason;
 };
@@ -211,6 +212,11 @@ inline VulkanPhysicalDeviceSupport vulkan_check_physical_device(VkPhysicalDevice
   out.has_synchronization2 = (vk13_feats.synchronization2 == VK_TRUE);
   out.has_atomic_float_add = has_atomic_float_ext &&
                              (atomic_float_feats.shaderBufferFloat32AtomicAdd == VK_TRUE);
+  out.has_bindless_textures = (vk12_feats.descriptorIndexing == VK_TRUE) &&
+                              (vk12_feats.shaderSampledImageArrayNonUniformIndexing == VK_TRUE) &&
+                              (vk12_feats.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE) &&
+                              (vk12_feats.descriptorBindingPartiallyBound == VK_TRUE) &&
+                              (vk12_feats.runtimeDescriptorArray == VK_TRUE);
   out.supported = true;
   return out;
 }

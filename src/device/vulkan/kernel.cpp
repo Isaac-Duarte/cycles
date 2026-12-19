@@ -30,16 +30,55 @@ VulkanDeviceKernels::~VulkanDeviceKernels() = default;
 
 bool VulkanDeviceKernels::init_layouts(VulkanDevice *device)
 {
+  const bool bindless = device->support().has_bindless_textures;
+
+  vector<VkDescriptorSetLayoutBinding> bindings;
+  vector<VkDescriptorBindingFlags> binding_flags;
+
+  /* binding 0: VulkanKernelParams SSBO */
   VkDescriptorSetLayoutBinding params_binding{};
   params_binding.binding = 0;
   params_binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
   params_binding.descriptorCount = 1;
   params_binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  bindings.push_back(params_binding);
+  binding_flags.push_back(0);
+
+  if (bindless) {
+    /* binding 1 reserved for Milestone C TLAS (VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR). */
+    const VkDescriptorBindingFlags bindless_flags =
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+
+    /* binding 2: bindless 2D textures */
+    VkDescriptorSetLayoutBinding tex2d_binding{};
+    tex2d_binding.binding = 2;
+    tex2d_binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    tex2d_binding.descriptorCount = VULKAN_MAX_BINDLESS_IMAGES_2D;
+    tex2d_binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings.push_back(tex2d_binding);
+    binding_flags.push_back(bindless_flags);
+
+    /* binding 3: bindless 3D textures */
+    VkDescriptorSetLayoutBinding tex3d_binding{};
+    tex3d_binding.binding = 3;
+    tex3d_binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    tex3d_binding.descriptorCount = VULKAN_MAX_BINDLESS_IMAGES_3D;
+    tex3d_binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings.push_back(tex3d_binding);
+    binding_flags.push_back(bindless_flags);
+  }
+
+  VkDescriptorSetLayoutBindingFlagsCreateInfo flags_info{};
+  flags_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+  flags_info.bindingCount = static_cast<uint32_t>(binding_flags.size());
+  flags_info.pBindingFlags = binding_flags.data();
 
   VkDescriptorSetLayoutCreateInfo dsl_info{};
   dsl_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-  dsl_info.bindingCount = 1;
-  dsl_info.pBindings = &params_binding;
+  dsl_info.pNext = bindless ? &flags_info : nullptr;
+  dsl_info.flags = bindless ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0;
+  dsl_info.bindingCount = static_cast<uint32_t>(bindings.size());
+  dsl_info.pBindings = bindings.data();
 
   VkResult res = vkCreateDescriptorSetLayout(
       device->vk_device(), &dsl_info, nullptr, &descriptor_set_layout_);

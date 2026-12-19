@@ -115,12 +115,16 @@ void VulkanDeviceQueue::get_memory_info(size_t &total, size_t &free) const
 
 void VulkanDeviceQueue::init_execution()
 {
+  vk_device_->load_image_info();
   debug_init_execution();
 }
 
 void VulkanDeviceQueue::load_image_info()
 {
-  /* No bindless image table updates needed in PoC. */
+  if (has_commands_) {
+    synchronize();
+  }
+  vk_device_->load_image_info();
 }
 
 bool VulkanDeviceQueue::ensure_recording()
@@ -201,6 +205,13 @@ bool VulkanDeviceQueue::enqueue(const DeviceKernel kernel,
   }
   if (work_size <= 0) {
     return true;
+  }
+
+  if (vk_device_->has_pending_image_info()) {
+    if (has_commands_ && !synchronize()) {
+      return false;
+    }
+    vk_device_->load_image_info();
   }
 
   debug_enqueue_begin(kernel, work_size);

@@ -29,6 +29,17 @@ struct VulkanMem {
   size_t alloc_size = 0;
 };
 
+struct VulkanImage {
+  VkImage image = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  VkImageView view = VK_NULL_HANDLE;
+  VkFormat format = VK_FORMAT_UNDEFINED;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t image_info_id = 0;
+  size_t alloc_size = 0;
+};
+
 class VulkanDevice : public Device {
  public:
   VulkanDevice(const DeviceInfo &info, Stats &stats, Profiler &profiler, bool headless);
@@ -85,6 +96,8 @@ class VulkanDevice : public Device {
   bool find_mem(device_ptr ptr, VulkanMem &out_mem) const;
   void global_alloc(device_memory &mem);
   void set_film_convert(const KernelFilmConvert &kfc);
+  bool load_image_info();
+  bool has_pending_image_info() const;
 
   /* Queue submission mutex (a single VulkanDevice may have short-lived queues). */
   thread_mutex queue_mutex;
@@ -98,6 +111,16 @@ class VulkanDevice : public Device {
   void generic_alloc(device_memory &mem);
   void generic_copy_to(device_memory &mem);
   void generic_free(device_memory &mem);
+
+  bool init_samplers_and_transfer();
+  void destroy_samplers_and_transfer();
+  static VkFormat image_vk_format(DataType data_type, int data_elements);
+  bool upload_image_2d(VulkanImage &img, const void *src_data, size_t byte_size);
+  void update_image_descriptor_2d(uint32_t slot, VkImageView view, uint32_t sampler_idx);
+  void image_alloc(device_image &mem);
+  void image_copy_to(device_image &mem);
+  void image_free(device_image &mem);
+  void image_info_update(uint32_t image_info_id, const KernelImageInfo &info);
 
   void unpack_kernel_data(const KernelData &kd);
   void unpack_integrator_state(const IntegratorStateGPU &st);
@@ -116,11 +139,23 @@ class VulkanDevice : public Device {
   VkDescriptorPool descriptor_pool_ = VK_NULL_HANDLE;
   VkDescriptorSet params_descriptor_set_ = VK_NULL_HANDLE;
 
+  /* Bindless image samplers (4 ExtensionType x 2 Filter = 8) & transfer resources. */
+  static constexpr uint32_t NUM_SAMPLERS = 8;
+  VkSampler samplers_[NUM_SAMPLERS] = {};
+  VkCommandPool transfer_cmd_pool_ = VK_NULL_HANDLE;
+  VkFence transfer_fence_ = VK_NULL_HANDLE;
+
   VulkanMem params_mem_{};
   VulkanKernelParams *params_mapped_ = nullptr;
 
   mutable thread_mutex mem_mutex_;
   std::unordered_map<device_ptr, VulkanMem> mem_map_;
+  std::unordered_map<device_ptr, VulkanImage> image_map_;
+
+  mutable thread_mutex image_info_mutex_;
+  vector<KernelImageInfo> image_info_host_;
+  VulkanMem image_info_mem_{};
+  bool need_image_info_ = false;
 };
 
 CCL_NAMESPACE_END
