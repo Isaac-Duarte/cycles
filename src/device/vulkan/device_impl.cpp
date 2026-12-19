@@ -55,7 +55,11 @@ void VulkanDevice::wait_queue_idle()
     return;
   }
   const thread_scoped_lock lock(queue_mutex);
-  vkQueueWaitIdle(vk_queue_);
+  /* All normal vkQueueSubmit calls synchronously vkWaitForFences while holding queue_mutex,
+   * so acquiring queue_mutex alone already guarantees idle unless a previous wait failed. */
+  if (queue_dirty_.exchange(false, std::memory_order_acq_rel)) {
+    vkQueueWaitIdle(vk_queue_);
+  }
 }
 
 bool VulkanDevice::submit_one_shot(const std::function<void(VkCommandBuffer)> &record_fn,
@@ -128,6 +132,7 @@ bool VulkanDevice::submit_one_shot(const std::function<void(VkCommandBuffer)> &r
   res = vkWaitForFences(vk_device_, 1, &transfer_fence_, VK_TRUE, UINT64_MAX);
   if (res != VK_SUCCESS) {
     /* Wait for device idle before freeing command buffer on error (e.g. device lost). */
+    queue_dirty_.store(true, std::memory_order_release);
     vkDeviceWaitIdle(vk_device_);
     vkFreeCommandBuffers(vk_device_, transfer_cmd_pool_, 1, &cmd);
     set_error(
@@ -162,7 +167,8 @@ VulkanDevice::~VulkanDevice()
           vkDestroyImage(vk_device_, img.image, nullptr);
         }
         if (img.memory != VK_NULL_HANDLE) {
-          vkFreeMemory(vk_device_, img.memory, nullptr);
+          free_memory_suballoc(
+              img.memory, img.memory_offset, img.alloc_size, img.slab_index, nullptr);
         }
       }
       image_map_.clear();
@@ -180,6 +186,8 @@ VulkanDevice::~VulkanDevice()
       destroy_buffer(params_mem_);
       params_mapped_ = nullptr;
     }
+
+    destroy_slabs();
 
     if (descriptor_pool_ != VK_NULL_HANDLE) {
       vkDestroyDescriptorPool(vk_device_, descriptor_pool_, nullptr);
@@ -230,6 +238,26 @@ bool VulkanDevice::init_vulkan()
   vk_phys_device_ = phys_devices[info.num];
   vkGetPhysicalDeviceProperties(vk_phys_device_, &dev_props_);
   vkGetPhysicalDeviceMemoryProperties(vk_phys_device_, &mem_props_);
+
+  /* Detect unified / ReBAR GPUs with > 512 MiB host-visible device-local heap.
+   * On non-ReBAR discrete GPUs (<= 256 MiB PCIe BAR), prefer pure DEVICE_LOCAL VRAM
+   * for GPU buffers with staging transfers to avoid exhausting the small BAR aperture. */
+  has_large_host_visible_device_local_ = false;
+  for (uint32_t i = 0; i < mem_props_.memoryTypeCount; i++) {
+    const VkMemoryPropertyFlags flags = mem_props_.memoryTypes[i].propertyFlags;
+    const VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if ((flags & wanted) == wanted) {
+      const uint32_t heap_idx = mem_props_.memoryTypes[i].heapIndex;
+      if (heap_idx < mem_props_.memoryHeapCount &&
+          mem_props_.memoryHeaps[heap_idx].size > (512ull << 20))
+      {
+        has_large_host_visible_device_local_ = true;
+        break;
+      }
+    }
+  }
 
   support_ = vulkan_check_physical_device(vk_phys_device_);
   if (!support_.supported) {
@@ -327,7 +355,7 @@ bool VulkanDevice::init_vulkan()
   }
 
   /* Allocate persistently mapped VulkanKernelParams SSBO. */
-  if (!create_buffer(sizeof(VulkanKernelParams), params_mem_)) {
+  if (!create_buffer(sizeof(VulkanKernelParams), params_mem_, /*require_host_visible=*/true)) {
     return false;
   }
   params_mapped_ = static_cast<VulkanKernelParams *>(params_mem_.mapped);
@@ -433,19 +461,268 @@ uint32_t VulkanDevice::find_memory_type(const uint32_t type_bits,
   return UINT32_MAX;
 }
 
-bool VulkanDevice::create_buffer(const size_t size, VulkanMem &out_mem)
+bool VulkanDevice::alloc_memory_suballoc(const VkMemoryRequirements &mem_reqs,
+                                         const uint32_t mem_type,
+                                         const bool need_bda,
+                                         const bool host_visible,
+                                         const bool is_image,
+                                         VkDeviceMemory &out_memory,
+                                         VkDeviceSize &out_offset,
+                                         void *&out_mapped,
+                                         int32_t &out_slab_index)
+{
+  const VkDeviceSize align = max(mem_reqs.alignment, VkDeviceSize(16));
+  const VkDeviceSize req_size = mem_reqs.size;
+
+  if (req_size <= SLAB_MAX_ALLOC) {
+    const thread_scoped_lock lock(slab_mutex_);
+
+    auto try_carve = [&](const int32_t idx) -> bool {
+      VulkanMemSlab &slab = slabs_[idx];
+      for (size_t r = 0; r < slab.free_ranges.size(); r++) {
+        const VkDeviceSize range_start = slab.free_ranges[r].offset;
+        const VkDeviceSize range_end = range_start + slab.free_ranges[r].size;
+        const VkDeviceSize aligned_start = align_up(range_start, align);
+        if (aligned_start + req_size <= range_end) {
+          const VkDeviceSize alloc_end = aligned_start + req_size;
+          const VkDeviceSize lead = aligned_start - range_start;
+          const VkDeviceSize trail = range_end - alloc_end;
+
+          if (lead > 0 && trail > 0) {
+            slab.free_ranges[r] = {range_start, lead};
+            slab.free_ranges.insert(slab.free_ranges.begin() + r + 1, {alloc_end, trail});
+          }
+          else if (lead > 0) {
+            slab.free_ranges[r] = {range_start, lead};
+          }
+          else if (trail > 0) {
+            slab.free_ranges[r] = {alloc_end, trail};
+          }
+          else {
+            slab.free_ranges.erase(slab.free_ranges.begin() + r);
+          }
+
+          slab.active_allocs++;
+          out_memory = slab.memory;
+          out_offset = aligned_start;
+          out_mapped = slab.mapped ? (static_cast<uint8_t *>(slab.mapped) + aligned_start) :
+                                     nullptr;
+          out_slab_index = idx;
+          return true;
+        }
+      }
+      return false;
+    };
+
+    for (size_t i = 0; i < slabs_.size(); i++) {
+      const VulkanMemSlab &slab = slabs_[i];
+      if (slab.memory != VK_NULL_HANDLE && slab.memory_type == mem_type &&
+          slab.device_address == need_bda && slab.host_visible == host_visible &&
+          slab.is_image == is_image)
+      {
+        if (try_carve(static_cast<int32_t>(i))) {
+          return true;
+        }
+      }
+    }
+
+    /* Allocate a new 64 MiB slab. */
+    VkMemoryAllocateFlagsInfo flags_info{};
+    flags_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    flags_info.flags = need_bda ? VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT : 0;
+
+    VkMemoryAllocateInfo alloc_info{};
+    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_info.pNext = need_bda ? &flags_info : nullptr;
+    alloc_info.allocationSize = SLAB_SIZE;
+    alloc_info.memoryTypeIndex = mem_type;
+
+    VkDeviceMemory slab_mem = VK_NULL_HANDLE;
+    VkResult res = vkAllocateMemory(vk_device_, &alloc_info, nullptr, &slab_mem);
+    if (res == VK_SUCCESS) {
+      void *slab_mapped = nullptr;
+      if (host_visible) {
+        res = vkMapMemory(vk_device_, slab_mem, 0, VK_WHOLE_SIZE, 0, &slab_mapped);
+        if (res != VK_SUCCESS) {
+          vkFreeMemory(vk_device_, slab_mem, nullptr);
+          slab_mem = VK_NULL_HANDLE;
+        }
+      }
+      if (slab_mem != VK_NULL_HANDLE) {
+        VulkanMemSlab new_slab{};
+        new_slab.memory_type = mem_type;
+        new_slab.device_address = need_bda;
+        new_slab.host_visible = host_visible;
+        new_slab.is_image = is_image;
+        new_slab.memory = slab_mem;
+        new_slab.mapped = slab_mapped;
+        new_slab.total_size = SLAB_SIZE;
+        new_slab.free_ranges.push_back({0, SLAB_SIZE});
+
+        int32_t slot = -1;
+        for (size_t i = 0; i < slabs_.size(); i++) {
+          if (slabs_[i].memory == VK_NULL_HANDLE) {
+            slabs_[i] = std::move(new_slab);
+            slot = static_cast<int32_t>(i);
+            break;
+          }
+        }
+        if (slot < 0) {
+          slot = static_cast<int32_t>(slabs_.size());
+          slabs_.push_back(std::move(new_slab));
+        }
+        if (try_carve(slot)) {
+          return true;
+        }
+      }
+    }
+    /* If 64 MiB slab allocation failed (e.g. near VRAM ceiling), fall through to exact alloc. */
+  }
+
+  /* Dedicated allocation for large buffers (> 16 MiB) or slab fallback. */
+  VkMemoryAllocateFlagsInfo flags_info{};
+  flags_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+  flags_info.flags = need_bda ? VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT : 0;
+
+  VkMemoryAllocateInfo alloc_info{};
+  alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+  alloc_info.pNext = need_bda ? &flags_info : nullptr;
+  alloc_info.allocationSize = req_size;
+  alloc_info.memoryTypeIndex = mem_type;
+
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  VkResult res = vkAllocateMemory(vk_device_, &alloc_info, nullptr, &memory);
+  if (res != VK_SUCCESS) {
+    return false;
+  }
+
+  void *mapped = nullptr;
+  if (host_visible) {
+    res = vkMapMemory(vk_device_, memory, 0, VK_WHOLE_SIZE, 0, &mapped);
+    if (res != VK_SUCCESS) {
+      vkFreeMemory(vk_device_, memory, nullptr);
+      return false;
+    }
+  }
+
+  out_memory = memory;
+  out_offset = 0;
+  out_mapped = mapped;
+  out_slab_index = -1;
+  return true;
+}
+
+void VulkanDevice::free_memory_suballoc(VkDeviceMemory memory,
+                                        const VkDeviceSize offset,
+                                        const VkDeviceSize size,
+                                        const int32_t slab_index,
+                                        void *mapped)
+{
+  if (memory == VK_NULL_HANDLE || vk_device_ == VK_NULL_HANDLE) {
+    return;
+  }
+
+  if (slab_index < 0) {
+    if (mapped) {
+      vkUnmapMemory(vk_device_, memory);
+    }
+    vkFreeMemory(vk_device_, memory, nullptr);
+    return;
+  }
+
+  const thread_scoped_lock lock(slab_mutex_);
+  if (static_cast<size_t>(slab_index) >= slabs_.size()) {
+    return;
+  }
+  VulkanMemSlab &slab = slabs_[slab_index];
+  if (slab.memory == VK_NULL_HANDLE) {
+    return;
+  }
+
+  /* Insert freed range sorted by offset and coalesce adjacent ranges. */
+  size_t pos = 0;
+  while (pos < slab.free_ranges.size() && slab.free_ranges[pos].offset < offset) {
+    pos++;
+  }
+  slab.free_ranges.insert(slab.free_ranges.begin() + pos, {offset, size});
+
+  if (pos + 1 < slab.free_ranges.size() &&
+      slab.free_ranges[pos].offset + slab.free_ranges[pos].size ==
+          slab.free_ranges[pos + 1].offset)
+  {
+    slab.free_ranges[pos].size += slab.free_ranges[pos + 1].size;
+    slab.free_ranges.erase(slab.free_ranges.begin() + pos + 1);
+  }
+  if (pos > 0 &&
+      slab.free_ranges[pos - 1].offset + slab.free_ranges[pos - 1].size ==
+          slab.free_ranges[pos].offset)
+  {
+    slab.free_ranges[pos - 1].size += slab.free_ranges[pos].size;
+    slab.free_ranges.erase(slab.free_ranges.begin() + pos);
+  }
+
+  if (slab.active_allocs > 0) {
+    slab.active_allocs--;
+  }
+
+  /* Release excess completely empty slabs of the same class (keep up to 2 warm slabs). */
+  if (slab.active_allocs == 0) {
+    int empty_same_class = 0;
+    for (const VulkanMemSlab &other : slabs_) {
+      if (other.memory != VK_NULL_HANDLE && other.active_allocs == 0 &&
+          other.memory_type == slab.memory_type && other.device_address == slab.device_address &&
+          other.host_visible == slab.host_visible && other.is_image == slab.is_image)
+      {
+        empty_same_class++;
+      }
+    }
+    if (empty_same_class > 2) {
+      if (slab.mapped) {
+        vkUnmapMemory(vk_device_, slab.memory);
+        slab.mapped = nullptr;
+      }
+      vkFreeMemory(vk_device_, slab.memory, nullptr);
+      slab.memory = VK_NULL_HANDLE;
+      slab.free_ranges.clear();
+    }
+  }
+}
+
+void VulkanDevice::destroy_slabs()
+{
+  const thread_scoped_lock lock(slab_mutex_);
+  for (VulkanMemSlab &slab : slabs_) {
+    if (slab.memory != VK_NULL_HANDLE) {
+      if (slab.mapped) {
+        vkUnmapMemory(vk_device_, slab.memory);
+        slab.mapped = nullptr;
+      }
+      vkFreeMemory(vk_device_, slab.memory, nullptr);
+      slab.memory = VK_NULL_HANDLE;
+    }
+    slab.free_ranges.clear();
+    slab.active_allocs = 0;
+  }
+  slabs_.clear();
+}
+
+bool VulkanDevice::create_buffer(const size_t size,
+                                 VulkanMem &out_mem,
+                                 const bool require_host_visible)
 {
   return create_buffer_with_usage(size,
                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                  out_mem);
+                                  out_mem,
+                                  require_host_visible);
 }
 
 bool VulkanDevice::create_buffer_with_usage(const size_t size,
                                             const VkBufferUsageFlags usage,
-                                            VulkanMem &out_mem)
+                                            VulkanMem &out_mem,
+                                            const bool require_host_visible)
 {
   /* Round allocation up to 16-byte multiple (ensures vkCmdFillBuffer 4-byte alignment
    * and safe scalar loads near buffer boundaries). */
@@ -469,62 +746,86 @@ bool VulkanDevice::create_buffer_with_usage(const size_t size,
   VkMemoryRequirements mem_reqs{};
   vkGetBufferMemoryRequirements(vk_device_, buffer, &mem_reqs);
 
-  /* Prefer unified DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED when available. */
-  uint32_t mem_type = find_memory_type(
-      mem_reqs.memoryTypeBits,
-      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-  if (mem_type == UINT32_MAX) {
-    mem_type = find_memory_type(mem_reqs.memoryTypeBits,
-                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
-                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-  }
-  if (mem_type == UINT32_MAX) {
-    mem_type = find_memory_type(
-        mem_reqs.memoryTypeBits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-  }
-  if (mem_type == UINT32_MAX) {
-    vkDestroyBuffer(vk_device_, buffer, nullptr);
-    set_error("Vulkan: Failed to find host-visible coherent memory type.");
-    return false;
-  }
+  /* Build prioritized candidate memory type list (unified/ReBAR vs non-ReBAR dGPU). */
+  uint32_t candidates[4];
+  uint32_t num_candidates = 0;
+  auto push_candidate = [&](const VkMemoryPropertyFlags flags) {
+    const uint32_t idx = find_memory_type(mem_reqs.memoryTypeBits, flags);
+    if (idx == UINT32_MAX) {
+      return;
+    }
+    for (uint32_t k = 0; k < num_candidates; k++) {
+      if (candidates[k] == idx) {
+        return;
+      }
+    }
+    if (num_candidates < 4) {
+      candidates[num_candidates++] = idx;
+    }
+  };
 
-  VkMemoryAllocateFlagsInfo flags_info{};
-  flags_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
-  flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-
-  VkMemoryAllocateInfo alloc_info{};
-  alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-  alloc_info.pNext = &flags_info;
-  alloc_info.allocationSize = mem_reqs.size;
-  alloc_info.memoryTypeIndex = mem_type;
+  if (require_host_visible) {
+    if (has_large_host_visible_device_local_) {
+      push_candidate(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+      push_candidate(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    }
+    push_candidate(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                   VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    push_candidate(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  }
+  else if (has_large_host_visible_device_local_) {
+    push_candidate(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    push_candidate(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    push_candidate(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    push_candidate(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  }
+  else {
+    /* Non-ReBAR discrete GPU: prefer pure DEVICE_LOCAL VRAM, falling back to host-visible. */
+    push_candidate(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    push_candidate(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  }
 
   VkDeviceMemory memory = VK_NULL_HANDLE;
-  res = vkAllocateMemory(vk_device_, &alloc_info, nullptr, &memory);
-  if (res != VK_SUCCESS) {
-    vkDestroyBuffer(vk_device_, buffer, nullptr);
-    set_error(string_printf("Vulkan: vkAllocateMemory(%zu) failed (%s)",
-                            static_cast<size_t>(mem_reqs.size),
-                            vk_result_string(res)));
-    return false;
-  }
-
-  res = vkBindBufferMemory(vk_device_, buffer, memory, 0);
-  if (res != VK_SUCCESS) {
-    vkFreeMemory(vk_device_, memory, nullptr);
-    vkDestroyBuffer(vk_device_, buffer, nullptr);
-    set_error(string_printf("Vulkan: vkBindBufferMemory failed (%s)", vk_result_string(res)));
-    return false;
-  }
-
+  VkDeviceSize mem_offset = 0;
   void *mapped = nullptr;
-  res = vkMapMemory(vk_device_, memory, 0, VK_WHOLE_SIZE, 0, &mapped);
-  if (res != VK_SUCCESS) {
-    vkFreeMemory(vk_device_, memory, nullptr);
+  int32_t slab_index = -1;
+  bool allocated = false;
+
+  for (uint32_t c = 0; c < num_candidates; c++) {
+    const uint32_t mem_type = candidates[c];
+    const VkMemoryPropertyFlags props = mem_props_.memoryTypes[mem_type].propertyFlags;
+    const bool is_host_visible = (props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+    if (alloc_memory_suballoc(mem_reqs,
+                              mem_type,
+                              /*need_bda=*/true,
+                              is_host_visible,
+                              /*is_image=*/false,
+                              memory,
+                              mem_offset,
+                              mapped,
+                              slab_index))
+    {
+      allocated = true;
+      break;
+    }
+  }
+
+  if (!allocated) {
     vkDestroyBuffer(vk_device_, buffer, nullptr);
-    set_error(string_printf("Vulkan: vkMapMemory failed (%s)", vk_result_string(res)));
+    set_error(string_printf("Vulkan: Failed to allocate %zu bytes of buffer memory.",
+                            static_cast<size_t>(mem_reqs.size)));
+    return false;
+  }
+
+  res = vkBindBufferMemory(vk_device_, buffer, memory, mem_offset);
+  if (res != VK_SUCCESS) {
+    vkDestroyBuffer(vk_device_, buffer, nullptr);
+    free_memory_suballoc(memory, mem_offset, mem_reqs.size, slab_index, mapped);
+    set_error(string_printf("Vulkan: vkBindBufferMemory failed (%s)", vk_result_string(res)));
     return false;
   }
 
@@ -533,15 +834,17 @@ bool VulkanDevice::create_buffer_with_usage(const size_t size,
   bda_info.buffer = buffer;
   const VkDeviceAddress address = vkGetBufferDeviceAddress(vk_device_, &bda_info);
   if (address == 0) {
-    vkUnmapMemory(vk_device_, memory);
-    vkFreeMemory(vk_device_, memory, nullptr);
     vkDestroyBuffer(vk_device_, buffer, nullptr);
+    free_memory_suballoc(memory, mem_offset, mem_reqs.size, slab_index, mapped);
     set_error("Vulkan: vkGetBufferDeviceAddress returned 0.");
     return false;
   }
 
   out_mem.buffer = buffer;
   out_mem.memory = memory;
+  out_mem.memory_offset = mem_offset;
+  out_mem.memory_size = mem_reqs.size;
+  out_mem.slab_index = slab_index;
   out_mem.address = address;
   out_mem.mapped = mapped;
   out_mem.size = size;
@@ -556,16 +859,120 @@ void VulkanDevice::destroy_buffer(VulkanMem &mem)
     mem.buffer = VK_NULL_HANDLE;
   }
   if (mem.memory != VK_NULL_HANDLE) {
-    if (mem.mapped) {
-      vkUnmapMemory(vk_device_, mem.memory);
-      mem.mapped = nullptr;
-    }
-    vkFreeMemory(vk_device_, mem.memory, nullptr);
+    free_memory_suballoc(
+        mem.memory, mem.memory_offset, mem.memory_size, mem.slab_index, mem.mapped);
     mem.memory = VK_NULL_HANDLE;
+    mem.mapped = nullptr;
   }
+  mem.memory_offset = 0;
+  mem.memory_size = 0;
+  mem.slab_index = -1;
   mem.address = 0;
   mem.size = 0;
   mem.alloc_size = 0;
+}
+
+bool VulkanDevice::upload_buffer_data(const VulkanMem &dst,
+                                      const size_t offset,
+                                      const void *src,
+                                      const size_t size)
+{
+  if (size == 0 || !src) {
+    return true;
+  }
+  if (dst.mapped) {
+    memcpy(static_cast<uint8_t *>(dst.mapped) + offset, src, size);
+    return true;
+  }
+
+  VulkanMem staging{};
+  if (!create_buffer_with_usage(
+          size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging, /*require_host_visible=*/true))
+  {
+    return false;
+  }
+  memcpy(staging.mapped, src, size);
+
+  const bool ok = submit_one_shot(
+      [&](VkCommandBuffer cmd) {
+        VkBufferCopy region{};
+        region.srcOffset = 0;
+        region.dstOffset = offset;
+        region.size = size;
+        vkCmdCopyBuffer(cmd, staging.buffer, dst.buffer, 1, &region);
+
+        VkMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                             0,
+                             1,
+                             &barrier,
+                             0,
+                             nullptr,
+                             0,
+                             nullptr);
+      },
+      "upload_buffer_data");
+
+  destroy_buffer(staging);
+  return ok;
+}
+
+bool VulkanDevice::download_buffer_data(const VulkanMem &src,
+                                        const size_t offset,
+                                        void *dst,
+                                        const size_t size)
+{
+  if (size == 0 || !dst) {
+    return true;
+  }
+  if (src.mapped) {
+    memcpy(dst, static_cast<const uint8_t *>(src.mapped) + offset, size);
+    return true;
+  }
+
+  VulkanMem staging{};
+  if (!create_buffer_with_usage(
+          size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, staging, /*require_host_visible=*/true))
+  {
+    return false;
+  }
+
+  const bool ok = submit_one_shot(
+      [&](VkCommandBuffer cmd) {
+        VkBufferCopy region{};
+        region.srcOffset = offset;
+        region.dstOffset = 0;
+        region.size = size;
+        vkCmdCopyBuffer(cmd, src.buffer, staging.buffer, 1, &region);
+      },
+      "download_buffer_data");
+
+  if (ok) {
+    memcpy(dst, staging.mapped, size);
+  }
+  destroy_buffer(staging);
+  return ok;
+}
+
+bool VulkanDevice::zero_buffer_data(const VulkanMem &dst)
+{
+  if (dst.mapped) {
+    memset(dst.mapped, 0, dst.alloc_size);
+    return true;
+  }
+
+  return submit_one_shot(
+      [&](VkCommandBuffer cmd) {
+        vkCmdFillBuffer(cmd, dst.buffer, 0, dst.alloc_size, 0);
+      },
+      "zero_buffer_data");
 }
 
 bool VulkanDevice::find_mem(const device_ptr ptr, VulkanMem &out_mem) const
@@ -668,7 +1075,7 @@ void VulkanDevice::generic_copy_to(device_memory &mem)
     }
   }
 
-  memcpy(vk_mem.mapped, mem.host_pointer, size);
+  upload_buffer_data(vk_mem, 0, mem.host_pointer, size);
 }
 
 void VulkanDevice::generic_free(device_memory &mem)
@@ -769,9 +1176,8 @@ void VulkanDevice::mem_copy_from(
                               vk_mem.alloc_size));
       return;
     }
-    memcpy(static_cast<char *>(mem.host_pointer) + offset,
-           static_cast<const char *>(vk_mem.mapped) + offset,
-           size);
+    download_buffer_data(
+        vk_mem, offset, static_cast<char *>(mem.host_pointer) + offset, size);
   }
   else {
     memset(static_cast<char *>(mem.host_pointer) + offset, 0, size);
@@ -793,9 +1199,19 @@ void VulkanDevice::mem_or_from_device(device_memory &mem)
   }
 
   uint8_t *dst = static_cast<uint8_t *>(mem.host_pointer);
-  const uint8_t *src = static_cast<const uint8_t *>(vk_mem.mapped);
-  for (size_t i = 0; i < size; i++) {
-    dst[i] |= src[i];
+  if (vk_mem.mapped) {
+    const uint8_t *src = static_cast<const uint8_t *>(vk_mem.mapped);
+    for (size_t i = 0; i < size; i++) {
+      dst[i] |= src[i];
+    }
+  }
+  else {
+    vector<uint8_t> tmp(size);
+    if (download_buffer_data(vk_mem, 0, tmp.data(), size)) {
+      for (size_t i = 0; i < size; i++) {
+        dst[i] |= tmp[i];
+      }
+    }
   }
 }
 
@@ -825,7 +1241,7 @@ void VulkanDevice::mem_zero(device_memory &mem)
   if (!find_mem(mem.device_pointer, vk_mem)) {
     return;
   }
-  memset(vk_mem.mapped, 0, vk_mem.alloc_size);
+  zero_buffer_data(vk_mem);
 }
 
 void VulkanDevice::mem_free(device_memory &mem)
@@ -1003,7 +1419,9 @@ VkFormat VulkanDevice::image_vk_format(const DataType data_type, const int data_
 bool VulkanDevice::upload_image_2d(VulkanImage &img, const void *src_data, const size_t byte_size)
 {
   VulkanMem staging;
-  if (!create_buffer(byte_size, staging)) {
+  if (!create_buffer_with_usage(
+          byte_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging, /*require_host_visible=*/true))
+  {
     return false;
   }
   if (src_data) {
@@ -1145,7 +1563,7 @@ bool VulkanDevice::load_image_info()
       wait_queue_idle();
       destroy_buffer(image_info_mem_);
     }
-    if (!create_buffer(bytes, image_info_mem_)) {
+    if (!create_buffer(bytes, image_info_mem_, /*require_host_visible=*/true)) {
       return false;
     }
   }
@@ -1259,22 +1677,27 @@ void VulkanDevice::image_alloc(device_image &mem)
     return;
   }
 
-  VkMemoryAllocateInfo alloc_info{};
-  alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-  alloc_info.allocationSize = mem_reqs.size;
-  alloc_info.memoryTypeIndex = mem_type;
-
-  res = vkAllocateMemory(vk_device_, &alloc_info, nullptr, &img.memory);
-  if (res != VK_SUCCESS) {
+  void *unused_mapped = nullptr;
+  if (!alloc_memory_suballoc(mem_reqs,
+                             mem_type,
+                             /*need_bda=*/false,
+                             /*host_visible=*/false,
+                             /*is_image=*/true,
+                             img.memory,
+                             img.memory_offset,
+                             unused_mapped,
+                             img.slab_index))
+  {
     vkDestroyImage(vk_device_, img.image, nullptr);
-    set_error(string_printf("Vulkan: vkAllocateMemory(image) failed (%s)", vk_result_string(res)));
+    set_error("Vulkan: Failed to allocate memory for VkImage.");
     return;
   }
 
-  res = vkBindImageMemory(vk_device_, img.image, img.memory, 0);
+  res = vkBindImageMemory(vk_device_, img.image, img.memory, img.memory_offset);
   if (res != VK_SUCCESS) {
-    vkFreeMemory(vk_device_, img.memory, nullptr);
     vkDestroyImage(vk_device_, img.image, nullptr);
+    free_memory_suballoc(
+        img.memory, img.memory_offset, mem_reqs.size, img.slab_index, nullptr);
     set_error(string_printf("Vulkan: vkBindImageMemory failed (%s)", vk_result_string(res)));
     return;
   }
@@ -1305,8 +1728,9 @@ void VulkanDevice::image_alloc(device_image &mem)
 
   res = vkCreateImageView(vk_device_, &view_info, nullptr, &img.view);
   if (res != VK_SUCCESS) {
-    vkFreeMemory(vk_device_, img.memory, nullptr);
     vkDestroyImage(vk_device_, img.image, nullptr);
+    free_memory_suballoc(
+        img.memory, img.memory_offset, mem_reqs.size, img.slab_index, nullptr);
     set_error(string_printf("Vulkan: vkCreateImageView failed (%s)", vk_result_string(res)));
     return;
   }
@@ -1314,8 +1738,9 @@ void VulkanDevice::image_alloc(device_image &mem)
   /* Always upload & transition layout to SHADER_READ_ONLY_OPTIMAL (zero-fill if host_pointer null). */
   if (!upload_image_2d(img, mem.host_pointer, mem.memory_size())) {
     vkDestroyImageView(vk_device_, img.view, nullptr);
-    vkFreeMemory(vk_device_, img.memory, nullptr);
     vkDestroyImage(vk_device_, img.image, nullptr);
+    free_memory_suballoc(
+        img.memory, img.memory_offset, mem_reqs.size, img.slab_index, nullptr);
     return;
   }
 
@@ -1463,7 +1888,8 @@ void VulkanDevice::image_free(device_image &mem)
       vkDestroyImage(vk_device_, img.image, nullptr);
     }
     if (img.memory != VK_NULL_HANDLE) {
-      vkFreeMemory(vk_device_, img.memory, nullptr);
+      free_memory_suballoc(
+          img.memory, img.memory_offset, img.alloc_size, img.slab_index, nullptr);
     }
   }
 

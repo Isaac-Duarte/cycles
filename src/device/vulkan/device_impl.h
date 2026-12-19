@@ -26,10 +26,30 @@ class BVHVulkan;
 struct VulkanMem {
   VkBuffer buffer = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
+  VkDeviceSize memory_offset = 0;
+  VkDeviceSize memory_size = 0;
+  int32_t slab_index = -1;
   VkDeviceAddress address = 0;
   void *mapped = nullptr;
   size_t size = 0;
   size_t alloc_size = 0;
+};
+
+struct VulkanMemRange {
+  VkDeviceSize offset = 0;
+  VkDeviceSize size = 0;
+};
+
+struct VulkanMemSlab {
+  uint32_t memory_type = UINT32_MAX;
+  bool device_address = false;
+  bool host_visible = false;
+  bool is_image = false;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  void *mapped = nullptr;
+  VkDeviceSize total_size = 0;
+  vector<VulkanMemRange> free_ranges;
+  uint32_t active_allocs = 0;
 };
 
 struct VulkanAS {
@@ -37,6 +57,19 @@ struct VulkanAS {
   VulkanMem buffer{};
   VkDeviceAddress address = 0;
   bool top_level = false;
+};
+
+struct PendingBLASBuild {
+  BVHVulkan *bvh = nullptr;
+  VulkanAS as{};
+  VulkanMem vert_buf{};
+  VulkanMem idx_buf{};
+  VkAccelerationStructureGeometryKHR geom_desc{};
+  uint32_t prim_count = 0;
+  VkDeviceSize scratch_size = 0;
+  VkDeviceSize as_size = 0;
+  bool is_opaque = false;
+  string geom_name;
 };
 
 struct VulkanRTFuncs {
@@ -50,6 +83,8 @@ struct VulkanRTFuncs {
 struct VulkanImage {
   VkImage image = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
+  VkDeviceSize memory_offset = 0;
+  int32_t slab_index = -1;
   VkImageView view = VK_NULL_HANDLE;
   VkFormat format = VK_FORMAT_UNDEFINED;
   uint32_t width = 0;
@@ -133,7 +168,14 @@ class VulkanDevice : public Device {
   bool load_image_info();
   bool has_pending_image_info() const;
   void wait_queue_idle();
+  void mark_queue_dirty()
+  {
+    queue_dirty_.store(true, std::memory_order_release);
+  }
   bool submit_one_shot(const std::function<void(VkCommandBuffer)> &record_fn, const char *label);
+  bool upload_buffer_data(const VulkanMem &dst, size_t offset, const void *src, size_t size);
+  bool download_buffer_data(const VulkanMem &src, size_t offset, void *dst, size_t size);
+  bool zero_buffer_data(const VulkanMem &dst);
 
   /* Queue submission mutex (a single VulkanDevice may have short-lived queues). */
   thread_mutex queue_mutex;
@@ -142,13 +184,34 @@ class VulkanDevice : public Device {
   bool init_vulkan();
   bool init_rt();
   void destroy_rt();
-  bool create_buffer(size_t size, VulkanMem &out_mem);
-  bool create_buffer_with_usage(size_t size, VkBufferUsageFlags usage, VulkanMem &out_mem);
+  bool create_buffer(size_t size, VulkanMem &out_mem, bool require_host_visible = false);
+  bool create_buffer_with_usage(size_t size,
+                                VkBufferUsageFlags usage,
+                                VulkanMem &out_mem,
+                                bool require_host_visible = false);
   void destroy_buffer(VulkanMem &mem);
+  bool alloc_memory_suballoc(const VkMemoryRequirements &mem_reqs,
+                             uint32_t mem_type,
+                             bool need_bda,
+                             bool host_visible,
+                             bool is_image,
+                             VkDeviceMemory &out_memory,
+                             VkDeviceSize &out_offset,
+                             void *&out_mapped,
+                             int32_t &out_slab_index);
+  void free_memory_suballoc(VkDeviceMemory memory,
+                            VkDeviceSize offset,
+                            VkDeviceSize size,
+                            int32_t slab_index,
+                            void *mapped);
+  void destroy_slabs();
   uint32_t find_memory_type(uint32_t type_bits, VkMemoryPropertyFlags required_flags) const;
 
   void build_bvh_vulkan(BVHVulkan *bvh_vk, Progress &progress, bool refit);
-  bool build_blas(BVHVulkan *bvh_vk, VulkanAS &out_as);
+  bool prepare_blas(BVHVulkan *bvh_vk, PendingBLASBuild &out_pending);
+  bool flush_pending_blas_builds(Progress &progress);
+  void discard_pending_blas_builds();
+  void flush_deferred_free_as();
   bool build_tlas(BVHVulkan *bvh_vk, VulkanAS &out_as);
   bool build_empty_tlas(VulkanAS &out_as);
   void destroy_as(VulkanAS &as);
@@ -194,6 +257,13 @@ class VulkanDevice : public Device {
 
   mutable thread_mutex error_mutex_;
   mutable thread_mutex params_mutex_;
+  std::atomic<bool> queue_dirty_{false};
+  bool has_large_host_visible_device_local_ = false;
+
+  static constexpr VkDeviceSize SLAB_SIZE = 64ull * 1024ull * 1024ull;
+  static constexpr VkDeviceSize SLAB_MAX_ALLOC = 16ull * 1024ull * 1024ull;
+  mutable thread_mutex slab_mutex_;
+  vector<VulkanMemSlab> slabs_;
 
   VulkanMem params_mem_{};
   VulkanKernelParams *params_mapped_ = nullptr;
@@ -215,6 +285,8 @@ class VulkanDevice : public Device {
   BVH *active_tlas_bvh_ = nullptr;
   mutable thread_mutex bvh_mutex_;
   unordered_map<BVH *, VulkanAS> bvh_as_map_;
+  vector<PendingBLASBuild> pending_blas_builds_;
+  vector<VulkanAS> deferred_free_as_;
 };
 
 CCL_NAMESPACE_END

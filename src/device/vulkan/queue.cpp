@@ -463,6 +463,7 @@ bool VulkanDeviceQueue::synchronize()
 
   res = vkWaitForFences(vk_device_->vk_device(), 1, &fence_, VK_TRUE, UINT64_MAX);
   if (res != VK_SUCCESS) {
+    vk_device_->mark_queue_dirty();
     vk_device_->set_error(
         string_printf("Vulkan: vkWaitForFences failed (%s)", vk_result_string(res)));
     return false;
@@ -567,7 +568,7 @@ void VulkanDeviceQueue::copy_to_device(device_memory &mem)
     }
   }
 
-  memcpy(vk_mem.mapped, mem.host_pointer, size);
+  vk_device_->upload_buffer_data(vk_mem, 0, mem.host_pointer, size);
 }
 
 void VulkanDeviceQueue::copy_from_device(device_memory &mem)
@@ -581,7 +582,7 @@ void VulkanDeviceQueue::copy_from_device(device_memory &mem)
   assert(mem.device_pointer != 0);
   assert(mem.host_pointer != nullptr);
 
-  /* Flush and wait for pending GPU work so GPU writes are visible in host-coherent memory. */
+  /* Flush and wait for pending GPU work so GPU writes are visible. */
   if (!synchronize()) {
     return;
   }
@@ -591,7 +592,7 @@ void VulkanDeviceQueue::copy_from_device(device_memory &mem)
     return;
   }
 
-  memcpy(mem.host_pointer, vk_mem.mapped, mem.memory_size());
+  vk_device_->download_buffer_data(vk_mem, 0, mem.host_pointer, mem.memory_size());
 }
 
 void *VulkanDeviceQueue::copy_from_device_synchronized(device_memory &mem,
@@ -611,7 +612,9 @@ void *VulkanDeviceQueue::copy_from_device_synchronized(device_memory &mem,
   }
 
   storage.resize(mem.memory_size());
-  memcpy(storage.data(), vk_mem.mapped, mem.memory_size());
+  if (!vk_device_->download_buffer_data(vk_mem, 0, storage.data(), mem.memory_size())) {
+    return nullptr;
+  }
   return storage.data();
 }
 
