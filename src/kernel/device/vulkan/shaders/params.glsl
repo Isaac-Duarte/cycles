@@ -870,6 +870,8 @@ struct KernelImageTexture {
   uint interpolation;
   uint extension;
   uint use_transform_3d;
+  uint _pad_transform0;
+  uint _pad_transform1;
   vec4 transform_3d[3];
   vec4 average_color;
 };
