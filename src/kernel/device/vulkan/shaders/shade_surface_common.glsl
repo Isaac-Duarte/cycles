@@ -817,6 +817,7 @@ void eval_surface_bsdf_nee(VkShaderData sd,
                            float total_w,
                            float term_freq,
                            vec3 wo,
+                           uint light_shader_flags,
                            out vec3 bsdf_eval,
                            out vec3 bsdf_diffuse,
                            out vec3 bsdf_glossy,
@@ -845,8 +846,15 @@ void eval_surface_bsdf_nee(VkShaderData sd,
     float term_fac = (term_freq > 1.0 && cosNO_sc >= 0.0) ? shift_cos_in(cosNO_sc, term_freq) : 1.0;
     float shadow_fac = bump_shadow * term_fac;
 
+    const bool skip_diffuse = (light_shader_flags & SHADER_EXCLUDE_DIFFUSE) != 0u;
+    const bool skip_glossy = (light_shader_flags & SHADER_EXCLUDE_GLOSSY) != 0u;
+    const bool skip_transmit = (light_shader_flags & SHADER_EXCLUDE_TRANSMIT) != 0u;
+
     uint sc_type = closure_get_type(sc);
     if (sc_type == VK_BSDF_DIFFUSE) {
+      if (skip_diffuse) {
+        continue;
+      }
       float NdotL = cosNO_sc;
       if (NdotL > 0.0) {
         float pdf_c = NdotL * M_1_PI_F;
@@ -857,6 +865,9 @@ void eval_surface_bsdf_nee(VkShaderData sd,
       }
     }
     else if (sc_type == VK_BSDF_OREN_NAYAR) {
+      if (skip_diffuse) {
+        continue;
+      }
       float NdotL = cosNO_sc;
       if (NdotL > 0.0) {
         float pdf_c = NdotL * M_1_PI_F;
@@ -869,6 +880,9 @@ void eval_surface_bsdf_nee(VkShaderData sd,
       }
     }
     else if ((SPEC_SVM_FEATURES & SVM_FEAT_GLOSSY_GLASS) != 0u && sc_type == VK_BSDF_SHEEN) {
+      if (skip_diffuse) {
+        continue;
+      }
       if (cosNO_sc > 0.0) {
         vec3 sc_T = closure_get_T(sc);
         vec3 B = cross(sc.N, sc_T);
@@ -885,6 +899,9 @@ void eval_surface_bsdf_nee(VkShaderData sd,
       }
     }
     else if (sc_type == VK_BSDF_TRANSLUCENT) {
+      if (skip_transmit) {
+        continue;
+      }
       float NdotL = -cosNO_sc;
       if (NdotL > 0.0) {
         float pdf_c = NdotL * M_1_PI_F;
@@ -910,7 +927,9 @@ void eval_surface_bsdf_nee(VkShaderData sd,
       bool has_refl = !closure_is_refraction(sc_type);
       bool has_trans = closure_has_transmission(sc_type);
 
-      if (cos_NI <= 0.0 || (is_trans && !has_trans) || (!is_trans && !has_refl)) {
+      if (cos_NI <= 0.0 || (is_trans && (!has_trans || skip_transmit)) ||
+          (!is_trans && (!has_refl || skip_glossy)))
+      {
         continue;
       }
 
@@ -1075,7 +1094,8 @@ void integrate_direct_light(int state,
   vec3 bsdf_diffuse;
   vec3 bsdf_glossy;
   float bsdf_pdf;
-  eval_surface_bsdf_nee(sd, total_w, term_freq, ls.D, bsdf_eval, bsdf_diffuse, bsdf_glossy, bsdf_pdf);
+  eval_surface_bsdf_nee(
+      sd, total_w, term_freq, ls.D, uint(ls.shader), bsdf_eval, bsdf_diffuse, bsdf_glossy, bsdf_pdf);
   if (reduce_max_v3(bsdf_eval) <= 0.0) {
     return;
   }
