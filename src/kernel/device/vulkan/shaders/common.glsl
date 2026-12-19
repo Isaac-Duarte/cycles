@@ -43,7 +43,7 @@ const int LIGHTGROUP_NONE = -1;
 
 const int FILTER_TABLE_SIZE = 1024;
 const int ENTRYPOINT_SENTINEL = 0x76543210;
-const int BVH_STACK_SIZE = 64;
+const int BVH_STACK_SIZE = 192;
 
 const uint VULKAN_INTEGRATOR_KERNEL_NUM = 18u;
 const uint VULKAN_SHADOW_ISECT_SIZE = 4u;
@@ -220,7 +220,7 @@ const int PRNG_SURFACE_BSDF = 3;
 const int PRNG_BOUNCE_NUM = 16;
 
 /* Kernel features (src/kernel/features.h) */
-const uint64_t KERNEL_FEATURE_LIGHT_TREE = (uint64_t(1) << 12);
+const uint64_t KERNEL_FEATURE_LIGHT_TREE = (uint64_t(1) << 31);
 
 /* --------------------------------------------------------------------
  * Half-Float Helpers (IEEE-754 fp16 stored in uint16_t)
@@ -287,6 +287,17 @@ float inverse_lerp(float a, float b, float x)
   return (d != 0.0) ? ((x - a) / d) : 0.0;
 }
 
+float safe_powf(float a, float b)
+{
+  if (b == 0.0) {
+    return 1.0;
+  }
+  if (a <= 0.0) {
+    return 0.0;
+  }
+  return pow(a, b);
+}
+
 float copysignf(float mag, float sgn)
 {
   return (sgn < 0.0) ? -abs(mag) : abs(mag);
@@ -324,7 +335,7 @@ float fast_erff(float x)
   if (a >= 12.3) {
     return copysignf(1.0, x);
   }
-  float b = 1.0 - (1.0 - a);
+  float b = a;
   float r = (((((a6 * b + a5) * b + a4) * b + a3) * b + a2) * b + a1) * b + 1.0;
   float s = r * r;
   float t = s * s;
@@ -554,7 +565,14 @@ vec3 ensure_finite_v3(vec3 v)
 
 float power_heuristic(float a, float b)
 {
-  return (a * a) / (a * a + b * b);
+  float m = max(abs(a), abs(b));
+  if (m <= 0.0 || !isfinite_f(m)) {
+    return 0.0;
+  }
+  float ra = a / m;
+  float rb = b / m;
+  float ra2 = ra * ra;
+  return ra2 / (ra2 + rb * rb);
 }
 
 /* Affine 4x3 Transform (3 rows of vec4, matching ccl::Transform) */

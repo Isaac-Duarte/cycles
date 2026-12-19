@@ -59,7 +59,7 @@ bool hwrt_intersect_shadow_opaque(vec3 ray_P,
                                   int light_obj,
                                   int light_prim)
 {
-  if (ray_tmin >= ray_tmax) {
+  if (!bvh_ray_valid(ray_P, ray_D, ray_tmin) || ray_tmin >= ray_tmax) {
     return false;
   }
   U32Buf prim_off_buf = U32Buf(params.arrays.object_prim_offset);
@@ -102,7 +102,7 @@ bool hwrt_intersect_shadow_all(int sh,
                                out uint out_num_hits)
 {
   out_num_hits = 0u;
-  if (ray_tmin >= ray_tmax) {
+  if (!bvh_ray_valid(ray_P, ray_D, ray_tmin) || ray_tmin >= ray_tmax) {
     return false;
   }
 

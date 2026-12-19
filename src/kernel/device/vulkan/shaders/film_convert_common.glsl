@@ -28,7 +28,7 @@ float film_transparency_to_alpha(float transparency)
   return saturatef(1.0 - transparency);
 }
 
-float film_get_scale(VkExtFilmConvert kfc, uint64_t buf_addr)
+float film_get_scale(VulkanFilmConvert kfc, uint64_t buf_addr)
 {
   if (kfc.pass_sample_count == PASS_UNUSED) {
     return kfc.scale;
@@ -40,7 +40,7 @@ float film_get_scale(VkExtFilmConvert kfc, uint64_t buf_addr)
   return kfc.scale;
 }
 
-float film_get_scale_exposure(VkExtFilmConvert kfc, uint64_t buf_addr)
+float film_get_scale_exposure(VulkanFilmConvert kfc, uint64_t buf_addr)
 {
   if (kfc.pass_sample_count == PASS_UNUSED) {
     return kfc.scale_exposure;
@@ -49,7 +49,7 @@ float film_get_scale_exposure(VkExtFilmConvert kfc, uint64_t buf_addr)
   return (kfc.pass_use_exposure != 0) ? (scale * kfc.exposure) : scale;
 }
 
-bool film_get_scale_and_scale_exposure(VkExtFilmConvert kfc,
+bool film_get_scale_and_scale_exposure(VulkanFilmConvert kfc,
                                        uint64_t buf_addr,
                                        out float scale,
                                        out float scale_exposure)
@@ -110,7 +110,7 @@ float film_read_f(uint64_t buf_addr, int pass_off)
   return F32Buf(buf_addr + uint64_t(pass_off) * 4ul).v[0];
 }
 
-vec3 film_calculate_shadow_catcher(VkExtFilmConvert kfc, uint64_t buf_addr)
+vec3 film_calculate_shadow_catcher(VulkanFilmConvert kfc, uint64_t buf_addr)
 {
   if (kfc.is_denoised != 0) {
     float scale, scale_exp;
@@ -133,7 +133,7 @@ vec3 film_calculate_shadow_catcher(VkExtFilmConvert kfc, uint64_t buf_addr)
   return mix(vec3(1.0), shadow_catcher, alpha);
 }
 
-vec4 film_calculate_shadow_catcher_matte_with_shadow(VkExtFilmConvert kfc, uint64_t buf_addr)
+vec4 film_calculate_shadow_catcher_matte_with_shadow(VulkanFilmConvert kfc, uint64_t buf_addr)
 {
   float scale, scale_exp;
   if (!film_get_scale_and_scale_exposure(kfc, buf_addr, scale, scale_exp)) {
@@ -153,7 +153,7 @@ vec4 film_calculate_shadow_catcher_matte_with_shadow(VkExtFilmConvert kfc, uint6
   return vec4(color_matte, alpha_matte);
 }
 
-vec4 film_eval_pass_pixel(int variant, VkExtFilmConvert kfc, uint64_t buf_addr, out int out_comps)
+vec4 film_eval_pass_pixel(int variant, VulkanFilmConvert kfc, uint64_t buf_addr, out int out_comps)
 {
   vec4 p = vec4(0.0, 0.0, 0.0, 1.0);
   out_comps = 4;
@@ -294,11 +294,13 @@ void film_convert_run_float(int variant)
   /* int rgba_stride = arg_int(9); */
 
   int render_pixel_index = int(gl_GlobalInvocationID.x);
-  if (render_pixel_index >= num_pixels || width <= 0 || pixels_ptr == 0ul || render_buffer == 0ul) {
+  if (render_pixel_index >= num_pixels || width <= 0 || kfc_bda == 0ul || pixels_ptr == 0ul ||
+      render_buffer == 0ul)
+  {
     return;
   }
 
-  VkExtFilmConvert kfc = VkExtFilmConvertBuf(kfc_bda).v;
+  VulkanFilmConvert kfc = VkExtFilmConvertBuf(kfc_bda).v;
   int y = render_pixel_index / width;
   int x = render_pixel_index - y * width;
 
@@ -334,11 +336,13 @@ void film_convert_run_half_rgba(int variant, int input_channels)
   int rgba_stride = arg_int(8);
 
   int render_pixel_index = int(gl_GlobalInvocationID.x);
-  if (render_pixel_index >= num_pixels || width <= 0 || rgba_ptr == 0ul || render_buffer == 0ul) {
+  if (render_pixel_index >= num_pixels || width <= 0 || kfc_bda == 0ul || rgba_ptr == 0ul ||
+      render_buffer == 0ul)
+  {
     return;
   }
 
-  VkExtFilmConvert kfc = VkExtFilmConvertBuf(kfc_bda).v;
+  VulkanFilmConvert kfc = VkExtFilmConvertBuf(kfc_bda).v;
   int y = render_pixel_index / width;
   int x = render_pixel_index - y * width;
 
@@ -368,7 +372,9 @@ void film_convert_run_half_rgba(int variant, int input_channels)
   uint h01 = packHalf2x16(c.xy);
   uint h23 = packHalf2x16(c.zw);
 
-  uint64_t out_addr = rgba_ptr + uint64_t(rgba_offset + y * rgba_stride + x) * 8ul;
+  uint64_t out_addr = rgba_ptr +
+                      (uint64_t(rgba_offset) + uint64_t(y) * uint64_t(rgba_stride) + uint64_t(x)) *
+                          8ul;
   U32Buf out_buf = U32Buf(out_addr);
   out_buf.v[0] = h01;
   out_buf.v[1] = h23;

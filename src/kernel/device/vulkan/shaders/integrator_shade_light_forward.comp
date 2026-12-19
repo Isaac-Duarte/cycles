@@ -36,6 +36,11 @@ bool is_light_visible_to_path(uint shader_bits, uint path_visibility)
   {
     return false;
   }
+  if ((shader_bits & SHADER_EXCLUDE_SCATTER) != 0u &&
+      (path_visibility & PATH_RAY_VISIBILITY_VOLUME_SCATTER) != 0u)
+  {
+    return false;
+  }
   return true;
 }
 
@@ -89,6 +94,8 @@ void main()
         sd.shader_flag = ShaderBuf(params.arrays.shaders).v[sd.shader & int(SHADER_MASK)].flags;
         sd.object_flag = U32Buf(params.arrays.object_flag).v[kl.object_id];
         sd.backfacing = false;
+        sd.ray_bounces = uvec4(0u);
+        sd.rng_info = uvec3(0u);
         svm_eval_surface(sd, PATH_RAY_VISIBILITY_NONE, PATH_RAY_EMISSION);
         shader_eval = g_svm_emission;
       }

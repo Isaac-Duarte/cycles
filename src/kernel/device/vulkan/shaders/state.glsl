@@ -514,6 +514,9 @@ void integrator_state_move(int to_s, int from_s)
   copy_vec3(params.state_ext.subsurface_N, to_s, from_s);
   copy_half3(params.state_ext.subsurface_albedo, to_s, from_s);
   copy_u16(params.state_ext.subsurface_anisotropy, to_s, from_s);
+  copy_u16(params.state_ext.shadow_link_dedicated_light_weight, to_s, from_s);
+  copy_i32(params.state_ext.shadow_link_last_isect_prim, to_s, from_s);
+  copy_i32(params.state_ext.shadow_link_last_isect_object, to_s, from_s);
   uint vstack_sz = min(params.data_ext.integrator.volume_stack_size, 32u);
   for (uint vi = 0u; vi < vstack_sz; ++vi) {
     copy_i32(params.state_ext.volume_stack_object[vi], to_s, from_s);
@@ -524,7 +527,7 @@ void integrator_state_move(int to_s, int from_s)
 
   if ((state_get_mnee(to_s) & PATH_MNEE_SAMPLED) != 0u) {
     int slot = state_get_mnee_shadow_state(to_s);
-    if (slot >= 0) {
+    if (slot >= 0 && params.state.shadow_isect_prim[2] != 0ul) {
       I32Buf(params.state.shadow_isect_prim[2]).v[slot] = to_s;
     }
   }
@@ -573,9 +576,6 @@ void integrator_shadow_state_move(int to_s, int from_s)
   copy_vec3(params.state_ext.shadow_path_unshadowed_throughput, to_s, from_s);
   copy_half3(params.state_ext.shadow_path_pass_diffuse_weight, to_s, from_s);
   copy_half3(params.state_ext.shadow_path_pass_glossy_weight, to_s, from_s);
-  copy_u16(params.state_ext.shadow_link_dedicated_light_weight, to_s, from_s);
-  copy_i32(params.state_ext.shadow_link_last_isect_prim, to_s, from_s);
-  copy_i32(params.state_ext.shadow_link_last_isect_object, to_s, from_s);
   uint vstack_sz = min(params.data_ext.integrator.volume_stack_size, 32u);
   for (uint vi = 0u; vi < vstack_sz; ++vi) {
     copy_i32(params.state_ext.shadow_volume_stack_object[vi], to_s, from_s);
@@ -584,7 +584,9 @@ void integrator_shadow_state_move(int to_s, int from_s)
 
   shadow_set_queued_kernel(from_s, 0u);
 
-  if (shadow_get_queued_kernel(to_s) == DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING) {
+  if (shadow_get_queued_kernel(to_s) == DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING &&
+      params.state.shadow_isect_prim[2] != 0ul)
+  {
     int main_s = I32Buf(params.state.shadow_isect_prim[2]).v[to_s];
     if (main_s >= 0) {
       state_set_mnee_shadow_state(main_s, to_s);

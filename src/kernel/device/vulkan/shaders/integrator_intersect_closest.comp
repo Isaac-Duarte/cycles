@@ -75,7 +75,7 @@ void main()
 
   bool hit = false;
   if (params.data_ext.integrator.bvh_use_hwrt != 0u) {
-    if (ray_tmin < ray_tmax) {
+    if (bvh_ray_valid(ray_P, ray_D, ray_tmin) && ray_tmin < ray_tmax) {
       U32Buf prim_off_buf = U32Buf(params.arrays.object_prim_offset);
       rayQueryEXT rq;
       rayQueryInitializeEXT(rq, vk_tlas, 0u, visibility & 0xFFu, ray_P, ray_tmin, ray_D, ray_tmax);

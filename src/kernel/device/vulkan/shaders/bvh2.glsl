@@ -26,7 +26,9 @@ vec3 bvh_clamp_direction(vec3 dir)
 
 bool bvh_ray_valid(vec3 P, vec3 D, float tmin)
 {
-  return isfinite_f(P.x) && isfinite_f(D.x) && dot(D, D) != 0.0 && tmin < FLT_MAX;
+  return isfinite_f(P.x) && isfinite_f(P.y) && isfinite_f(P.z) &&
+         isfinite_f(D.x) && isfinite_f(D.y) && isfinite_f(D.z) &&
+         dot(D, D) != 0.0 && isfinite_f(tmin) && tmin < FLT_MAX;
 }
 
 /* Watertight Plucker triangle intersection (matches src/util/math_intersect.h) */
@@ -122,6 +124,7 @@ bool ray_triangle_intersect_self(vec3 ray_P, vec3 ray_D, vec3 v_a, vec3 v_b, vec
 }
 
 int bvh_aligned_node_intersect(Vec4Buf bvh_nodes,
+                               vec4 cnodes,
                                vec3 P,
                                vec3 idir,
                                float tmin,
@@ -131,7 +134,6 @@ int bvh_aligned_node_intersect(Vec4Buf bvh_nodes,
                                out float dist0,
                                out float dist1)
 {
-  vec4 cnodes = bvh_nodes.v[node_addr + 0];
   vec4 node0 = bvh_nodes.v[node_addr + 1];
   vec4 node1 = bvh_nodes.v[node_addr + 2];
   vec4 node2 = bvh_nodes.v[node_addr + 3];
@@ -194,6 +196,7 @@ bool bvh_unaligned_child_intersect(Vec4Buf bvh_nodes,
 }
 
 int bvh_node_intersect(Vec4Buf bvh_nodes,
+                       vec4 cnodes,
                        vec3 P,
                        vec3 dir,
                        vec3 idir,
@@ -204,7 +207,6 @@ int bvh_node_intersect(Vec4Buf bvh_nodes,
                        out float dist0,
                        out float dist1)
 {
-  vec4 cnodes = bvh_nodes.v[node_addr];
   if ((floatBitsToUint(cnodes.x) & PATH_RAY_VISIBILITY_NODE_UNALIGNED) != 0u) {
     int mask = 0;
     if (bvh_unaligned_child_intersect(bvh_nodes, P, dir, tmin, tmax, node_addr, 0, dist0)) {
@@ -220,7 +222,7 @@ int bvh_node_intersect(Vec4Buf bvh_nodes,
     return mask;
   }
   return bvh_aligned_node_intersect(
-      bvh_nodes, P, idir, tmin, tmax, node_addr, visibility, dist0, dist1);
+      bvh_nodes, cnodes, P, idir, tmin, tmax, node_addr, visibility, dist0, dist1);
 }
 
 /* Closest-hit (or opaque shadow early-exit when visibility has PATH_RAY_VISIBILITY_SHADOW_OPAQUE) */
@@ -276,7 +278,7 @@ bool bvh2_intersect(vec3 ray_P,
         vec4 cnodes = bvh_nodes.v[node_addr];
         float dist0, dist1;
         int traverse_mask = bvh_node_intersect(
-            bvh_nodes, P, dir, idir, ray_tmin, isect.t, node_addr, visibility, dist0, dist1);
+            bvh_nodes, cnodes, P, dir, idir, ray_tmin, isect.t, node_addr, visibility, dist0, dist1);
 
         node_addr = floatBitsToInt(cnodes.z);
         int node_addr_child1 = floatBitsToInt(cnodes.w);
@@ -287,9 +289,8 @@ bool bvh2_intersect(vec3 ray_P,
             node_addr = node_addr_child1;
             node_addr_child1 = tmp;
           }
-          ++stack_ptr;
-          if (stack_ptr < BVH_STACK_SIZE) {
-            traversal_stack[stack_ptr] = node_addr_child1;
+          if (stack_ptr + 1 < BVH_STACK_SIZE) {
+            traversal_stack[++stack_ptr] = node_addr_child1;
           }
         }
         else if (traverse_mask == 2) {
@@ -355,9 +356,8 @@ bool bvh2_intersect(vec3 ray_P,
               transform_direction(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], ray_D));
           idir = 1.0 / dir;
 
-          ++stack_ptr;
-          if (stack_ptr < BVH_STACK_SIZE) {
-            traversal_stack[stack_ptr] = ENTRYPOINT_SENTINEL;
+          if (stack_ptr + 1 < BVH_STACK_SIZE) {
+            traversal_stack[++stack_ptr] = ENTRYPOINT_SENTINEL;
           }
           node_addr = int(object_node_buf.v[object]);
         }
@@ -395,8 +395,8 @@ bool bvh2_intersect_shadow_all(int sh,
                                out uint out_num_hits)
 {
   out_num_hits = 0u;
-  if (params.arrays.bvh_nodes == 0ul || params.arrays.bvh_leaf_nodes == 0ul ||
-      ray_tmin >= ray_tmax)
+  if (!bvh_ray_valid(ray_P, ray_D, ray_tmin) || params.arrays.bvh_nodes == 0ul ||
+      params.arrays.bvh_leaf_nodes == 0ul || ray_tmin >= ray_tmax)
   {
     return false;
   }
@@ -433,8 +433,8 @@ bool bvh2_intersect_shadow_all(int sh,
       while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
         vec4 cnodes = bvh_nodes_buf.v[node_addr + 0];
         float d0, d1;
-        int mask = bvh_aligned_node_intersect(
-            bvh_nodes_buf, P, idir, ray_tmin, ray_tmax, node_addr, visibility, d0, d1);
+        int mask = bvh_node_intersect(
+            bvh_nodes_buf, cnodes, P, dir, idir, ray_tmin, ray_tmax, node_addr, visibility, d0, d1);
 
         int child0 = floatBitsToInt(cnodes.z);
         int child1 = floatBitsToInt(cnodes.w);
@@ -442,16 +442,14 @@ bool bvh2_intersect_shadow_all(int sh,
         if (mask == 3) {
           if (d1 < d0) {
             node_addr = child1;
-            ++stack_ptr;
-            if (stack_ptr < BVH_STACK_SIZE) {
-              traversal_stack[stack_ptr] = child0;
+            if (stack_ptr + 1 < BVH_STACK_SIZE) {
+              traversal_stack[++stack_ptr] = child0;
             }
           }
           else {
             node_addr = child0;
-            ++stack_ptr;
-            if (stack_ptr < BVH_STACK_SIZE) {
-              traversal_stack[stack_ptr] = child1;
+            if (stack_ptr + 1 < BVH_STACK_SIZE) {
+              traversal_stack[++stack_ptr] = child1;
             }
           }
         }
@@ -478,7 +476,7 @@ bool bvh2_intersect_shadow_all(int sh,
           node_addr = traversal_stack[stack_ptr];
           --stack_ptr;
 
-          if ((leaf_type & uint(PRIMITIVE_TRIANGLE)) != 0u) {
+          if ((leaf_type & uint(PRIMITIVE_ALL)) == uint(PRIMITIVE_TRIANGLE)) {
             for (; prim_addr < prim_addr2; ++prim_addr) {
               if ((prim_vis_buf.v[prim_addr] & visibility) == 0u) {
                 continue;
@@ -580,9 +578,8 @@ bool bvh2_intersect_shadow_all(int sh,
               transform_direction(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], ray_D));
           idir = 1.0 / dir;
 
-          ++stack_ptr;
-          if (stack_ptr < BVH_STACK_SIZE) {
-            traversal_stack[stack_ptr] = ENTRYPOINT_SENTINEL;
+          if (stack_ptr + 1 < BVH_STACK_SIZE) {
+            traversal_stack[++stack_ptr] = ENTRYPOINT_SENTINEL;
           }
           node_addr = int(object_node_buf.v[object]);
         }
@@ -619,8 +616,8 @@ bool bvh2_intersect_local(vec3 ray_P,
   isect.object = OBJECT_NONE;
   isect.type = PRIMITIVE_NONE;
 
-  if (params.arrays.bvh_nodes == 0ul || params.arrays.bvh_leaf_nodes == 0ul ||
-      local_object == OBJECT_NONE || ray_tmin >= ray_tmax)
+  if (!bvh_ray_valid(ray_P, ray_D, ray_tmin) || params.arrays.bvh_nodes == 0ul ||
+      params.arrays.bvh_leaf_nodes == 0ul || local_object == OBJECT_NONE || ray_tmin >= ray_tmax)
   {
     return false;
   }
@@ -656,20 +653,18 @@ bool bvh2_intersect_local(vec3 ray_P,
     while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
       vec4 cnodes = bvh_nodes_buf.v[node_addr + 0];
       float d0, d1;
-      int mask = bvh_aligned_node_intersect(
-          bvh_nodes_buf, P, idir, ray_tmin, isect.t, node_addr, 0xFFFFFFFFu, d0, d1);
+      int mask = bvh_node_intersect(
+          bvh_nodes_buf, cnodes, P, dir, idir, ray_tmin, isect.t, node_addr, 0xFFFFFFFFu, d0, d1);
       int child0 = floatBitsToInt(cnodes.z);
       int child1 = floatBitsToInt(cnodes.w);
       if (mask == 3) {
         if (d1 < d0) {
           node_addr = child1;
-          ++stack_ptr;
-          if (stack_ptr < BVH_STACK_SIZE) traversal_stack[stack_ptr] = child0;
+          if (stack_ptr + 1 < BVH_STACK_SIZE) traversal_stack[++stack_ptr] = child0;
         }
         else {
           node_addr = child0;
-          ++stack_ptr;
-          if (stack_ptr < BVH_STACK_SIZE) traversal_stack[stack_ptr] = child1;
+          if (stack_ptr + 1 < BVH_STACK_SIZE) traversal_stack[++stack_ptr] = child1;
         }
       }
       else if (mask == 1) {

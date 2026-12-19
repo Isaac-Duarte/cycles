@@ -67,6 +67,8 @@ void main()
       sd.shader_flag = ShaderBuf(params.arrays.shaders).v[sd.shader & int(SHADER_MASK)].flags;
       sd.object_flag = U32Buf(params.arrays.object_flag).v[light_obj];
       sd.backfacing = false;
+      sd.ray_bounces = uvec4(0u);
+      sd.rng_info = uvec3(0u);
     }
   }
 

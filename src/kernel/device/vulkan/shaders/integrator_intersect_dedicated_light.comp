@@ -89,7 +89,7 @@ void main()
 
     bool hit = false;
     if (params.data_ext.integrator.bvh_use_hwrt != 0u) {
-      if (cur_tmin < ray_tmax) {
+      if (bvh_ray_valid(ray_P, ray_D, cur_tmin) && cur_tmin < ray_tmax) {
         U32Buf prim_off_buf = U32Buf(params.arrays.object_prim_offset);
         rayQueryEXT rq;
         rayQueryInitializeEXT(
@@ -245,7 +245,7 @@ void main()
       }
       else if (kl.type == LIGHT_SUN && ray_tmax >= FLT_MAX * 0.5) {
         float half_angle = kl.u[0];
-        if (half_angle > 0.0 && dot(ray_D, normalize(kl.co)) >= cos(half_angle)) {
+        if (half_angle > 0.0 && dot(ray_D, -safe_normalize(kl.co)) >= cos(half_angle)) {
           t_hit = FLT_MAX;
           hit = true;
         }

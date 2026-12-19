@@ -36,7 +36,7 @@ void main()
   uint packed_num_hits = shadow_get_packed_num_hits(sh);
   uint num_hits = packed_num_hits & 0xFFFu;
   uint num_recorded = min(num_hits, 4u);
-  bool has_remaining = (num_hits >= 4u);
+  bool has_remaining = (num_hits > 4u);
   bool has_volumes = ((params.data.kernel_features & VKEXT_KERNEL_FEATURE_VOLUME) != 0ul);
   vec3 throughput = shadow_get_throughput(sh);
 

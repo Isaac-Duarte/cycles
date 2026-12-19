@@ -12,6 +12,9 @@ shared int s_totals[256];
 
 void main()
 {
+  if (gl_WorkGroupID.x != 0u) {
+    return;
+  }
   uint64_t counter_ptr = arg_ptr(0);
   uint64_t prefix_sum_ptr = arg_ptr(1);
   int num_values = arg_int(2);

@@ -193,16 +193,16 @@ void main()
     U32Buf nodes = U32Buf(params.arrays.svm_nodes);
     int offset = shader_id * 4;
 
-    for (int iter = 0; iter < 512; ++iter) {
+    for (int iter = 0; iter < 4096; ++iter) {
       uint node_type = nodes.v[offset++];
       switch (node_type) {
       case VNODE_END:
-        iter = 512;
+        iter = 4096;
         break;
       case VNODE_SHADER_JUMP: {
         int off_disp = int(nodes.v[offset + 2]);
         if (off_disp <= 0) {
-          iter = 512;
+          iter = 4096;
         }
         else {
           offset = off_disp;
@@ -421,11 +421,23 @@ void main()
         else if (mtype == 3u) r = (b != 0.0) ? (a / b) : 0.0;
         else if (mtype == 4u) r = sin(a);
         else if (mtype == 5u) r = cos(a);
-        else if (mtype == 10u) r = pow(max(a, 0.0), b);
+        else if (mtype == 10u) r = safe_powf(max(a, 0.0), b);
+        else if (mtype == 11u) r = (a > 0.0 && b > 0.0 && b != 1.0) ? (log(a) / log(b)) : 0.0;
         else if (mtype == 12u) r = min(a, b);
         else if (mtype == 13u) r = max(a, b);
+        else if (mtype == 14u) r = floor(a + 0.5);
+        else if (mtype == 15u) r = (a < b) ? 1.0 : 0.0;
+        else if (mtype == 16u) r = (a > b) ? 1.0 : 0.0;
+        else if (mtype == 17u) r = safe_fmod_f(a, b);
         else if (mtype == 18u) r = abs(a);
-        else if (mtype == 22u) r = safe_sqrtf(a);
+        else if (mtype == 19u) r = atan(a, b);
+        else if (mtype == 20u) r = floor(a);
+        else if (mtype == 21u) r = ceil(a);
+        else if (mtype == 22u) r = a - floor(a);
+        else if (mtype == 23u) r = safe_sqrtf(a);
+        else if (mtype == 24u) r = (a > 0.0) ? inversesqrt(a) : 0.0;
+        else if (mtype == 25u) r = (a == 0.0) ? 0.0 : sign(a);
+        else if (mtype == 26u) r = exp(a);
         else if (mtype == 36u) r = a * b + c;
         vol_stack_set(out_off, r);
         break;
@@ -533,7 +545,7 @@ void main()
         break;
       }
       default:
-        iter = 512;
+        iter = 4096;
         break;
       }
     }

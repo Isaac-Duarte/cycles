@@ -175,7 +175,7 @@ void vol_stack_set3(uint off, vec3 v)
 
 float vol_load_in_f(uint bits)
 {
-  if ((bits & VOL_SVM_INPUT_STACK_OFFSET_MASK) == VOL_SVM_INPUT_STACK_OFFSET_MASK) {
+  if ((bits >> 8u) == (VOL_SVM_INPUT_STACK_OFFSET_MASK >> 8u)) {
     return vol_stack_get(bits & 0xFFu);
   }
   return uintBitsToFloat(bits);
@@ -184,7 +184,7 @@ float vol_load_in_f(uint bits)
 vec3 vol_load_in_v3(U32Buf nodes, int off)
 {
   uint b0 = nodes.v[off];
-  if ((b0 & VOL_SVM_INPUT_STACK_OFFSET_MASK) == VOL_SVM_INPUT_STACK_OFFSET_MASK) {
+  if ((b0 >> 8u) == (VOL_SVM_INPUT_STACK_OFFSET_MASK >> 8u)) {
     return vol_stack_get3(b0 & 0xFFu);
   }
   return vec3(uintBitsToFloat(b0),
@@ -527,7 +527,7 @@ void svm_eval_volume_entry(vec3 P,
   /* Entry jump table: 1 uint opcode + 3 uints SVMNodeShaderJump = 4 uints per shader */
   int offset = (shader & int(SHADER_MASK)) * 4;
 
-  for (int iter = 0; iter < 512; ++iter) {
+  for (int iter = 0; iter < 4096; ++iter) {
     uint node_type = nodes.v[offset++];
 
     switch (node_type) {
@@ -951,22 +951,23 @@ void svm_eval_volume_entry(vec3 P,
       else if (mtype == 4u) r = sin(a);
       else if (mtype == 5u) r = cos(a);
       else if (mtype == 6u) r = tan(a);
-      else if (mtype == 10u) r = pow(max(a, 0.0), b);
+      else if (mtype == 10u) r = safe_powf(max(a, 0.0), b);
       else if (mtype == 11u) r = (a > 0.0 && b > 0.0 && b != 1.0) ? (log(a) / log(b)) : 0.0;
       else if (mtype == 12u) r = min(a, b);
       else if (mtype == 13u) r = max(a, b);
-      else if (mtype == 14u) r = (a < b) ? 1.0 : 0.0;
-      else if (mtype == 15u) r = (a > b) ? 1.0 : 0.0;
-      else if (mtype == 16u) r = (b != 0.0) ? mod(a, b) : 0.0;
-      else if (mtype == 17u) r = floor(a + 0.5);
+      else if (mtype == 14u) r = floor(a + 0.5);
+      else if (mtype == 15u) r = (a < b) ? 1.0 : 0.0;
+      else if (mtype == 16u) r = (a > b) ? 1.0 : 0.0;
+      else if (mtype == 17u) r = safe_fmod_f(a, b);
       else if (mtype == 18u) r = abs(a);
-      else if (mtype == 19u) r = floor(a);
-      else if (mtype == 20u) r = ceil(a);
-      else if (mtype == 21u) r = a - floor(a);
-      else if (mtype == 22u) r = safe_sqrtf(a);
-      else if (mtype == 23u) r = (a > 0.0) ? inversesqrt(a) : 0.0;
-      else if (mtype == 24u) r = (a > 0.0) ? 1.0 : ((a < 0.0) ? -1.0 : 0.0);
-      else if (mtype == 25u) r = exp(a);
+      else if (mtype == 19u) r = atan(a, b);
+      else if (mtype == 20u) r = floor(a);
+      else if (mtype == 21u) r = ceil(a);
+      else if (mtype == 22u) r = a - floor(a);
+      else if (mtype == 23u) r = safe_sqrtf(a);
+      else if (mtype == 24u) r = (a > 0.0) ? inversesqrt(a) : 0.0;
+      else if (mtype == 25u) r = (a == 0.0) ? 0.0 : sign(a);
+      else if (mtype == 26u) r = exp(a);
       else if (mtype == 36u) r = a * b + c;
       vol_stack_set(out_off, r);
       break;
@@ -1096,23 +1097,25 @@ void svm_eval_volume_entry(vec3 P,
       float from_max = vol_load_in_f(nodes.v[offset + 3]);
       float to_min = vol_load_in_f(nodes.v[offset + 4]);
       float to_max = vol_load_in_f(nodes.v[offset + 5]);
-      /* float steps = vol_load_in_f(nodes.v[offset + 6]); */
-      uint u7 = nodes.v[offset + 7];
-      uint use_clamp = u7 & 0xFFu;
-      uint out_off = (u7 >> 8u) & 0xFFu;
+      float steps = vol_load_in_f(nodes.v[offset + 6]);
+      uint out_off = nodes.v[offset + 7] & 0xFFu;
       offset += 8;
-      float denom = from_max - from_min;
-      float t = (denom != 0.0) ? ((val - from_min) / denom) : 0.0;
-      if (use_clamp != 0u || rtype >= 2u) {
-        t = clamp(t, 0.0, 1.0);
+      float res = 0.0;
+      if (from_max != from_min) {
+        float fac = (val - from_min) / (from_max - from_min);
+        if (rtype == 1u) {
+          fac = (steps > 0.0) ? (floor(fac * (steps + 1.0)) / steps) : 0.0;
+        }
+        else if (rtype == 2u) {
+          float t = saturatef((from_min > from_max) ? (1.0 - (val - from_max) / (from_min - from_max)) : fac);
+          fac = t * t * (3.0 - 2.0 * t);
+        }
+        else if (rtype == 3u) {
+          fac = (from_min > from_max) ? (1.0 - smootherstep_f(from_max, from_min, val)) : smootherstep_f(from_min, from_max, val);
+        }
+        res = to_min + fac * (to_max - to_min);
       }
-      if (rtype == 2u) {
-        t = t * t * (3.0 - 2.0 * t);
-      }
-      else if (rtype == 3u) {
-        t = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
-      }
-      vol_stack_set(out_off, to_min + t * (to_max - to_min));
+      vol_stack_set(out_off, res);
       break;
     }
     case VNODE_INVERT: {
@@ -1128,7 +1131,7 @@ void svm_eval_volume_entry(vec3 P,
       float g = vol_load_in_f(nodes.v[offset + 3]);
       uint out_off = nodes.v[offset + 4] & 0xFFu;
       offset += 5;
-      vol_stack_set3(out_off, pow(max(col, vec3(0.0)), vec3(g)));
+      vol_stack_set3(out_off, vec3(safe_powf(col.x, g), safe_powf(col.y, g), safe_powf(col.z, g)));
       break;
     }
     case VNODE_SEPARATE_VECTOR:
@@ -1225,8 +1228,10 @@ void svm_eval_volume_entry(vec3 P,
     case VNODE_HSV:
     case VNODE_TEX_IMAGE_BOX:
     case VNODE_TEX_IMAGE_BOX_DERIVATIVE:
-    case VNODE_VECTOR_DISPLACEMENT:
       offset += 8;
+      break;
+    case VNODE_VECTOR_DISPLACEMENT:
+      offset += 9;
       break;
     default:
       return;
@@ -1660,12 +1665,11 @@ bool vol_lamp_sample_pos(int lamp,
     return in_volume_segment || (ls.pdf > 0.0);
   }
   else if (kl.type == LIGHT_SUN) {
-    vec3 sun_dir = normalize(kl.co);
-    ls.D = sun_dir;
-    ls.Ng = -sun_dir;
-    ls.P = -sun_dir;
+    float unused;
+    ls.Ng = sample_uniform_cone(kl.co, kl.u[1], rand, unused, ls.pdf);
+    ls.P = ls.Ng;
+    ls.D = -ls.Ng;
     ls.t = FLT_MAX;
-    ls.pdf = kl.u[3];
     ls.eval_fac = kl.u[4];
     return ls.pdf > 0.0;
   }

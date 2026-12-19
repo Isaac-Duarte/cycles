@@ -680,13 +680,17 @@ void integrate_direct_light(int state,
   shadow_set_ray_tmax(sh, ray_tmax);
   shadow_set_ray_dP(sh, mnee_ray_dP);
   shadow_set_ray_dD(sh, mnee_ray_dD);
-  shadow_set_ray_time(sh, 0.5);
+  shadow_set_ray_time(sh, state_get_ray_time(state));
   shadow_set_ray_self_light_object(sh, ls.object);
   shadow_set_ray_self_light_prim(sh, ls.prim);
 
   /* Match state_util.h:114 — store self.object/prim in shadow_isect[3] for intersect_shadow */
-  I32Buf(params.state.shadow_isect_object[3]).v[sh] = self_obj;
-  I32Buf(params.state.shadow_isect_prim[3]).v[sh] = self_prim;
+  if (params.state.shadow_isect_object[3] != 0ul) {
+    I32Buf(params.state.shadow_isect_object[3]).v[sh] = self_obj;
+  }
+  if (params.state.shadow_isect_prim[3] != 0ul) {
+    I32Buf(params.state.shadow_isect_prim[3]).v[sh] = self_prim;
+  }
 
   shadow_set_render_pixel_index(sh, state_get_render_pixel_index(state));
   shadow_set_sample(sh, sample_idx);
