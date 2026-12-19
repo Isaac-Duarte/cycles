@@ -4,18 +4,22 @@
 
 #version 460
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
 
 #include "bvh2.glsl"
 #include "rng.glsl"
 #include "state.glsl"
 
 layout(set = 0, binding = 1) uniform accelerationStructureEXT vk_tlas;
+layout(set = 0, binding = 4) uniform accelerationStructureEXT vk_blas[];
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 const int BSSRDF_MAX_BOUNCES = 256;
 const int SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL = 9;
 const float VOLUME_THROUGHPUT_EPSILON = 1e-6;
+const uint VULKAN_MAX_BINDLESS_BLAS = 4096u;
+const uint64_t VULKAN_PARAMS_HAS_BINDLESS_BLAS_OFFSET = 4464ul;
 
 void subsurface_random_walk_remap_legacy(
     float albedo, float d, float g, out float sigma_t, out float alpha)
@@ -178,6 +182,7 @@ bool sss_intersect_local(vec3 ray_P,
                          float ray_tmax,
                          int local_object,
                          int self_prim,
+                         bool use_bindless_blas,
                          out BvhIntersection isect)
 {
   isect.t = ray_tmax;
@@ -196,6 +201,57 @@ bool sss_intersect_local(vec3 ray_P,
                               (self_prim - int(prim_off_buf.v[local_object])) :
                               PRIM_NONE;
     rayQueryEXT rq;
+    if (use_bindless_blas) {
+      /* Trace per-object 1-instance world-space TLAS directly (zero other-object traversal). */
+      if (self_local_prim == PRIM_NONE) {
+        /* Opaque fast path for bounce > 0 random-walk steps (zero candidate suspends). */
+        rayQueryInitializeEXT(rq,
+                              vk_blas[nonuniformEXT(local_object)],
+                              gl_RayFlagsOpaqueEXT,
+                              0xFFu,
+                              ray_P,
+                              ray_tmin,
+                              ray_D,
+                              ray_tmax);
+        while (rayQueryProceedEXT(rq)) {
+        }
+      }
+      else {
+        /* Bounce 0 entry-triangle exclusion on single-object AS. */
+        rayQueryInitializeEXT(rq,
+                              vk_blas[nonuniformEXT(local_object)],
+                              gl_RayFlagsNoOpaqueEXT,
+                              0xFFu,
+                              ray_P,
+                              ray_tmin,
+                              ray_D,
+                              ray_tmax);
+        while (rayQueryProceedEXT(rq)) {
+          if (rayQueryGetIntersectionTypeEXT(rq, false) ==
+              gl_RayQueryCandidateIntersectionTriangleEXT)
+          {
+            if (rayQueryGetIntersectionPrimitiveIndexEXT(rq, false) == self_local_prim) {
+              continue;
+            }
+            rayQueryConfirmIntersectionEXT(rq);
+          }
+        }
+      }
+      if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        int hit_prim = int(prim_off_buf.v[local_object]) +
+                       rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        isect.t = rayQueryGetIntersectionTEXT(rq, true);
+        isect.u = bary.x;
+        isect.v = bary.y;
+        isect.object = local_object;
+        isect.prim = hit_prim;
+        isect.type = PRIMITIVE_TRIANGLE;
+        return true;
+      }
+      return false;
+    }
+
     rayQueryInitializeEXT(
         rq, vk_tlas, gl_RayFlagsNoOpaqueEXT, 0xFFu, ray_P, ray_tmin, ray_D, ray_tmax);
     while (rayQueryProceedEXT(rq)) {
@@ -283,6 +339,11 @@ void main()
   float anisotropy_org = anisotropy;
   float guided_fraction_org = 1.0 - max(0.5, pow(abs(anisotropy), 0.125));
 
+  bool use_bindless_blas = (pc.params_bda != 0ul) &&
+                           (U32Buf(pc.params_bda + VULKAN_PARAMS_HAS_BINDLESS_BLAS_OFFSET).v[0] !=
+                            0u) &&
+                           (object != OBJECT_NONE) && (uint(object) < VULKAN_MAX_BINDLESS_BLAS);
+
   bool hit = false;
   bool have_opposite_interface = false;
   float opposite_distance = 0.0;
@@ -366,7 +427,8 @@ void main()
       self_prim = PRIM_NONE;
     }
 
-    hit = sss_intersect_local(ray_P, ray_D, 0.0, ray_tmax, object, self_prim, ss_isect);
+    hit = sss_intersect_local(
+        ray_P, ray_D, 0.0, ray_tmax, object, self_prim, use_bindless_blas, ss_isect);
     if (hit) {
       ray_tmax = ss_isect.t;
     }
