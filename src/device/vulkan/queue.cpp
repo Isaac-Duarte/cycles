@@ -216,11 +216,13 @@ bool VulkanDeviceQueue::enqueue(const DeviceKernel kernel,
 
   debug_enqueue_begin(kernel, work_size);
 
-  const VulkanDeviceKernels &kernels = vk_device_->kernels();
-  VkPipeline pipeline = kernels.pipeline(kernel);
+  VulkanDeviceKernels &kernels = vk_device_->kernels();
+  VkPipeline pipeline = kernels.get_or_load_pipeline(vk_device_, kernel);
   if (pipeline == VK_NULL_HANDLE) {
-    vk_device_->set_error(string_printf("Vulkan: Kernel \"%s\" is not loaded (missing .spv).",
-                                        device_kernel_as_string(kernel)));
+    if (!vk_device_->have_error()) {
+      vk_device_->set_error(string_printf("Vulkan: Kernel \"%s\" is not loaded (missing .spv).",
+                                          device_kernel_as_string(kernel)));
+    }
     return false;
   }
 

@@ -121,11 +121,14 @@ void device_vulkan_info(vector<DeviceInfo> &devices)
     const bool has_mnee_shader = path_exists(
         path_join(shader_dir, "integrator_intersect_mnee.spv"));
 
-    /* Gate HWRT on CYCLES_VULKAN_HWRT (default 0 until rayQueryEXT shaders land). */
-    bool use_hwrt = false;
+    /* Enable hardware ray tracing by default whenever VK_KHR_acceleration_structure and
+     * VK_KHR_ray_query are supported; allow CYCLES_VULKAN_HWRT=0 to force BVH2. */
+    bool use_hwrt = support.has_hwrt;
     if (support.has_hwrt) {
       if (const char *env_hwrt = getenv("CYCLES_VULKAN_HWRT")) {
-        use_hwrt = (atoi(env_hwrt) != 0);
+        if (env_hwrt[0] != '\0') {
+          use_hwrt = (atoi(env_hwrt) != 0);
+        }
       }
     }
 

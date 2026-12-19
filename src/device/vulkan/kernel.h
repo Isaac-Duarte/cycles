@@ -8,8 +8,12 @@
 
 #  include <vulkan/vulkan.h>
 
+#  include <atomic>
+
 #  include "device/kernel.h"
 #  include "kernel/device/vulkan/params.h"
+#  include "util/string.h"
+#  include "util/thread.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -25,6 +29,9 @@ class VulkanDeviceKernels {
 
   bool load(VulkanDevice *device, uint64_t kernel_features);
 
+  /* Thread-safe pipeline lookup with lazy compilation on first use for non-preloaded kernels. */
+  VkPipeline get_or_load_pipeline(VulkanDevice *device, DeviceKernel kernel);
+
   VkDescriptorSetLayout descriptor_set_layout() const
   {
     return descriptor_set_layout_;
@@ -37,6 +44,9 @@ class VulkanDeviceKernels {
 
   VkPipeline pipeline(const DeviceKernel kernel) const
   {
+    if (!loaded_[static_cast<int>(kernel)].load(std::memory_order_acquire)) {
+      return VK_NULL_HANDLE;
+    }
     return pipelines_[static_cast<int>(kernel)];
   }
 
@@ -47,16 +57,31 @@ class VulkanDeviceKernels {
 
   bool available(const DeviceKernel kernel) const
   {
-    return pipelines_[static_cast<int>(kernel)] != VK_NULL_HANDLE;
+    return loaded_[static_cast<int>(kernel)].load(std::memory_order_acquire);
   }
 
  private:
-  bool load_kernel(VulkanDevice *device, const string &shader_dir, DeviceKernel kernel);
+  bool load_kernel_locked(VulkanDevice *device,
+                          const string &shader_dir,
+                          DeviceKernel kernel,
+                          bool log_timing = false);
+  void save_pipeline_cache(VkDevice vk_device);
+
+  static string resolve_shader_dir();
   static bool is_core_kernel(DeviceKernel kernel);
+  static bool should_preload_kernel(DeviceKernel kernel, uint64_t kernel_features);
 
   VkDescriptorSetLayout descriptor_set_layout_ = VK_NULL_HANDLE;
   VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+  string pipeline_cache_path_;
+  size_t initial_cache_size_ = 0;
+  bool pipeline_cache_dirty_ = false;
+  string shader_dir_;
+
+  mutable thread_mutex kernel_mutex_;
   VkPipeline pipelines_[DEVICE_KERNEL_NUM] = {};
+  std::atomic<bool> loaded_[DEVICE_KERNEL_NUM];
   uint32_t local_sizes_[DEVICE_KERNEL_NUM] = {};
 };
 

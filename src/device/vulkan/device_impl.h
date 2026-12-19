@@ -110,6 +110,10 @@ class VulkanDevice : public Device {
   {
     return kernels_;
   }
+  VulkanDeviceKernels &kernels()
+  {
+    return kernels_;
+  }
 
   void get_device_memory_info(size_t &total, size_t &free) const;
   bool find_mem(device_ptr ptr, VulkanMem &out_mem) const;

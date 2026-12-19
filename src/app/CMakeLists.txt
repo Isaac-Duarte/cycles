@@ -142,6 +142,30 @@ if(WITH_CYCLES_STANDALONE)
   add_test(
     NAME cycles_version
     COMMAND ${app_install_dir}/$<TARGET_FILE_NAME:cycles> --version)
+
+  if(WITH_CYCLES_DEVICE_VULKAN)
+    add_test(
+      NAME cycles_vulkan_list_devices
+      COMMAND $<TARGET_FILE:cycles> --list-devices)
+    set_tests_properties(cycles_vulkan_list_devices PROPERTIES
+      PASS_REGULAR_EXPRESSION "VULKAN"
+      ENVIRONMENT "CYCLES_VULKAN_SHADER_DIR=${CMAKE_BINARY_DIR}/src/kernel/device/vulkan")
+
+    if(EXISTS "${PROJECT_SOURCE_DIR}/examples/scene_cube_surface.xml")
+      add_test(
+        NAME cycles_vulkan_smoke
+        COMMAND $<TARGET_FILE:cycles>
+          --background
+          --device VULKAN
+          --samples 4
+          --width 128
+          --height 128
+          --output "${CMAKE_CURRENT_BINARY_DIR}/cycles_vulkan_smoke.png"
+          "${PROJECT_SOURCE_DIR}/examples/scene_cube_surface.xml")
+      set_tests_properties(cycles_vulkan_smoke PROPERTIES
+        ENVIRONMENT "CYCLES_VULKAN_SHADER_DIR=${CMAKE_BINARY_DIR}/src/kernel/device/vulkan")
+    endif()
+  endif()
 endif()
 
 if(WITH_CYCLES_PRECOMPUTE)
