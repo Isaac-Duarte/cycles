@@ -10,11 +10,13 @@ set(VULKAN_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 set(VULKAN_SHADER_HEADERS
   ${VULKAN_SHADER_DIR}/common.glsl
   ${VULKAN_SHADER_DIR}/params.glsl
+  ${VULKAN_SHADER_DIR}/params_ext.glsl
   ${VULKAN_SHADER_DIR}/rng.glsl
   ${VULKAN_SHADER_DIR}/state.glsl
   ${VULKAN_SHADER_DIR}/bvh2.glsl
   ${VULKAN_SHADER_DIR}/svm.glsl
   ${VULKAN_SHADER_DIR}/light.glsl
+  ${VULKAN_SHADER_DIR}/volume.glsl
 )
 
 set(VULKAN_COMPUTE_SHADERS
@@ -22,11 +24,14 @@ set(VULKAN_COMPUTE_SHADERS
   integrator_init_from_camera
   integrator_intersect_closest
   integrator_intersect_shadow
+  integrator_intersect_volume_stack
   integrator_shade_background
   integrator_shade_surface
   integrator_shade_shadow
   integrator_shade_light_nee
   integrator_shade_light_forward
+  integrator_shade_volume
+  integrator_shade_volume_ray_marching
   integrator_queued_paths_array
   integrator_queued_shadow_paths_array
   integrator_active_paths_array
@@ -41,7 +46,10 @@ set(VULKAN_COMPUTE_SHADERS
   adaptive_sampling_convergence_check
   adaptive_sampling_filter_x
   adaptive_sampling_filter_y
+  volume_guiding_filter_x
+  volume_guiding_filter_y
   shader_eval_background
+  shader_eval_volume_density
 )
 
 set(VULKAN_SPV_OUTPUTS "")

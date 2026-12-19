@@ -1,0 +1,140 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "volume.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+bool vol_triangle_is_backfacing(int object, int prim, vec3 ray_D)
+{
+  vec3 v0, v1, v2;
+  triangle_world_vertices(object, prim, v0, v1, v2);
+  uint oflag = U32Buf(params.arrays.object_flag).v[object];
+  vec3 Ng = cross(v1 - v0, v2 - v0);
+  if ((oflag & SD_OBJECT_NEGATIVE_SCALE) != 0u) {
+    Ng = -Ng;
+  }
+  return dot(Ng, -ray_D) < 0.0;
+}
+
+void main()
+{
+  uint64_t path_index_ptr = arg_ptr(0);
+  int work_size = arg_int(1);
+
+  int global_index = int(gl_GlobalInvocationID.x);
+  if (global_index >= work_size) {
+    return;
+  }
+
+  int state = (path_index_ptr != 0ul) ? I32Buf(path_index_ptr).v[global_index] : global_index;
+
+  vec3 ray_P = state_get_ray_P(state);
+  vec3 ray_D = vec3(0.0, 0.0, 1.0);
+  float ray_tmin = 0.0;
+  float ray_tmax = FLT_MAX;
+  int self_obj = OBJECT_NONE;
+  int self_prim = PRIM_NONE;
+
+  uint path_flag = state_get_flag(state);
+  int stack_index = 0;
+  int enclosed_index = 0;
+
+  int max_stack = int(min(params_data_ext.integrator.volume_stack_size, VKEXT_MAX_VOLUME_STACK_SIZE));
+  if (max_stack < 1) {
+    max_stack = 1;
+  }
+
+  /* Push world background volume if present and not in shadow catcher pass */
+  if (params.data.background.volume_shader != SHADER_NONE &&
+      (path_flag & PATH_RAY_SHADOW_CATCHER_PASS) == 0u && stack_index < max_stack - 1)
+  {
+    volume_stack_write(
+        state, stack_index, params.data.background.object_index, params.data.background.volume_shader);
+    ++stack_index;
+  }
+
+  /* Trace upward ray to discover enclosing volume meshes */
+  int enclosed_volumes[32];
+  int max_steps = max_stack * 2;
+
+  for (int step = 0; step < max_steps && stack_index < max_stack - 1 && enclosed_index < 31; ++step)
+  {
+    BvhIntersection isect;
+    if (!bvh2_intersect(ray_P,
+                        ray_D,
+                        ray_tmin,
+                        ray_tmax,
+                        PATH_RAY_VISIBILITY_CAMERA,
+                        self_obj,
+                        self_prim,
+                        OBJECT_NONE,
+                        PRIM_NONE,
+                        false,
+                        isect))
+    {
+      break;
+    }
+
+    int raw_shader = int(U32Buf(params.arrays.tri_shader).v[isect.prim]);
+    int shader_id = raw_shader & int(SHADER_MASK);
+    int shader_flags = ShaderBuf(params.arrays.shaders).v[shader_id].flags;
+    uint obj_flags = U32Buf(params.arrays.object_flag).v[isect.object];
+
+    if ((obj_flags & VKEXT_SD_OBJECT_HAS_VOLUME) != 0u && (shader_flags & VKEXT_SD_HAS_VOLUME) != 0) {
+      bool backfacing = vol_triangle_is_backfacing(isect.object, isect.prim, ray_D);
+      if (backfacing) {
+        bool need_add = true;
+        for (int i = 0; i < enclosed_index; ++i) {
+          if (enclosed_volumes[i] == isect.object) {
+            need_add = false;
+            break;
+          }
+        }
+        if (need_add) {
+          for (int i = 0; i < stack_index; ++i) {
+            if (volume_stack_read(state, i).object == isect.object) {
+              need_add = false;
+              break;
+            }
+          }
+        }
+        if (need_add) {
+          volume_stack_write(state, stack_index, isect.object, raw_shader);
+          ++stack_index;
+        }
+      }
+      else {
+        enclosed_volumes[enclosed_index] = isect.object;
+        ++enclosed_index;
+      }
+    }
+
+    ray_tmin = intersection_t_offset(isect.t);
+    self_obj = isect.object;
+    self_prim = isect.prim;
+  }
+
+  /* Write stack terminator */
+  volume_stack_write(state, stack_index, OBJECT_NONE, SHADER_NONE);
+
+  /* Queue next kernel */
+  if ((path_flag & PATH_RAY_SHADOW_CATCHER_PASS) != 0u) {
+    int isect_prim = state_get_isect_prim(state);
+    if (isect_prim != PRIM_NONE) {
+      int raw_sh = int(U32Buf(params.arrays.tri_shader).v[isect_prim]);
+      integrator_path_next_sorted(state,
+                                  DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK,
+                                  DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE,
+                                  uint(raw_sh & int(SHADER_MASK)));
+      return;
+    }
+  }
+
+  integrator_path_next(state,
+                       DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK,
+                       DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+}

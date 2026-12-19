@@ -1,0 +1,91 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "params_ext.glsl"
+#include "state.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const float GAUSS_W[11] = float[11](0.0012273699895602,
+                                    0.0084674212370284,
+                                    0.0379843612914121,
+                                    0.1108921888487800,
+                                    0.2108379677336155,
+                                    0.2611813817992076,
+                                    0.2108379677336155,
+                                    0.1108921888487800,
+                                    0.0379843612914121,
+                                    0.0084674212370284,
+                                    0.0012273699895602);
+
+void main()
+{
+  uint64_t render_buffer = arg_ptr(0);
+  int sx = arg_int(1);
+  int sy = arg_int(2);
+  int sw = arg_int(3);
+  int sh = arg_int(4);
+  int offset = arg_int(5);
+  int stride = arg_int(6);
+
+  int work_index = int(gl_GlobalInvocationID.x);
+  if (sw <= 0 || sh <= 0) {
+    return;
+  }
+  int y_local = work_index / sw;
+  int x_local = work_index - y_local * sw;
+  if (y_local >= sh) {
+    return;
+  }
+
+  int pass_scatter = params_data_ext.film.pass_volume_scatter;
+  int pass_transmit = params_data_ext.film.pass_volume_transmit;
+  int pass_sample_count = params.data.film.pass_sample_count;
+  if (pass_scatter == PASS_UNUSED || pass_transmit == PASS_UNUSED ||
+      pass_sample_count == PASS_UNUSED || render_buffer == 0ul)
+  {
+    return;
+  }
+
+  int pass_scatter_denoised, pass_transmit_denoised;
+  volume_guiding_denoised_offsets(pass_scatter_denoised, pass_transmit_denoised);
+  if (pass_scatter_denoised == PASS_UNUSED || pass_transmit_denoised == PASS_UNUSED) {
+    return;
+  }
+
+  int center_x = sx + x_local;
+  int row_y = sy + y_local;
+  int min_x = sx;
+  int max_x = sx + sw;
+
+  vec3 scatter = vec3(0.0);
+  vec3 transmit = vec3(0.0);
+
+  for (int dx = 0; dx < 11; ++dx) {
+    int x = center_x + dx - 5;
+    if (x < min_x || x >= max_x) {
+      continue;
+    }
+
+    uint pix_idx = uint(offset + x + row_y * stride);
+    uint64_t pbase = film_pixel_base_addr(render_buffer, pix_idx);
+    uint sc = U32Buf(pbase + uint64_t(pass_sample_count) * 4ul).v[0];
+    if (sc == 0u) {
+      continue;
+    }
+    float weight = GAUSS_W[dx] / float(sc);
+
+    F32Buf sb = F32Buf(pbase + uint64_t(pass_scatter) * 4ul);
+    F32Buf tb = F32Buf(pbase + uint64_t(pass_transmit) * 4ul);
+    scatter += vec3(sb.v[0], sb.v[1], sb.v[2]) * weight;
+    transmit += vec3(tb.v[0], tb.v[1], tb.v[2]) * weight;
+  }
+
+  uint center_idx = uint(offset + center_x + row_y * stride);
+  uint64_t cbase = film_pixel_base_addr(render_buffer, center_idx);
+  U32Buf(cbase + uint64_t(pass_scatter_denoised) * 4ul).v[0] = rgb_to_rgbe_u32(scatter);
+  U32Buf(cbase + uint64_t(pass_transmit_denoised) * 4ul).v[0] = rgb_to_rgbe_u32(transmit);
+}

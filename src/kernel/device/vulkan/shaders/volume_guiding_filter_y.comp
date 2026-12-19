@@ -1,0 +1,99 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "params_ext.glsl"
+#include "state.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const float GAUSS_W[11] = float[11](0.0012273699895602,
+                                    0.0084674212370284,
+                                    0.0379843612914121,
+                                    0.1108921888487800,
+                                    0.2108379677336155,
+                                    0.2611813817992076,
+                                    0.2108379677336155,
+                                    0.1108921888487800,
+                                    0.0379843612914121,
+                                    0.0084674212370284,
+                                    0.0012273699895602);
+
+void main()
+{
+  uint64_t render_buffer = arg_ptr(0);
+  int sx = arg_int(1);
+  int sy = arg_int(2);
+  int sw = arg_int(3);
+  int sh = arg_int(4);
+  int offset = arg_int(5);
+  int stride = arg_int(6);
+
+  int x_local = int(gl_GlobalInvocationID.x);
+  if (x_local >= sw || sh <= 0 || render_buffer == 0ul) {
+    return;
+  }
+
+  int pass_scatter_denoised, pass_transmit_denoised;
+  volume_guiding_denoised_offsets(pass_scatter_denoised, pass_transmit_denoised);
+  if (pass_scatter_denoised == PASS_UNUSED || pass_transmit_denoised == PASS_UNUSED) {
+    return;
+  }
+
+  int col_x = sx + x_local;
+  int min_y = sy;
+  int max_y = sy + sh;
+
+  vec3 scatter_neighbors[11];
+  vec3 transmit_neighbors[11];
+
+  for (int i = 0; i < 11; ++i) {
+    int y = min_y + i;
+    if (i >= 5 || y < min_y || y >= max_y) {
+      scatter_neighbors[i] = vec3(0.0);
+      transmit_neighbors[i] = vec3(0.0);
+    }
+    else {
+      uint pix_idx = uint(offset + col_x + y * stride);
+      uint64_t pbase = film_pixel_base_addr(render_buffer, pix_idx);
+      scatter_neighbors[i] = rgbe_u32_to_rgb(
+          U32Buf(pbase + uint64_t(pass_scatter_denoised) * 4ul).v[0]);
+      transmit_neighbors[i] = rgbe_u32_to_rgb(
+          U32Buf(pbase + uint64_t(pass_transmit_denoised) * 4ul).v[0]);
+    }
+  }
+
+  int index = 5;
+  for (int y = min_y; y < max_y; ++y) {
+    int next_y = y + 5;
+    if (next_y < min_y || next_y >= max_y) {
+      scatter_neighbors[index] = vec3(0.0);
+      transmit_neighbors[index] = vec3(0.0);
+    }
+    else {
+      uint pix_idx = uint(offset + col_x + next_y * stride);
+      uint64_t pbase = film_pixel_base_addr(render_buffer, pix_idx);
+      scatter_neighbors[index] = rgbe_u32_to_rgb(
+          U32Buf(pbase + uint64_t(pass_scatter_denoised) * 4ul).v[0]);
+      transmit_neighbors[index] = rgbe_u32_to_rgb(
+          U32Buf(pbase + uint64_t(pass_transmit_denoised) * 4ul).v[0]);
+    }
+
+    index = (index + 1) % 11;
+
+    vec3 scatter = vec3(0.0);
+    vec3 transmit = vec3(0.0);
+    for (int i = 0; i < 11; ++i) {
+      int k = (index + i) % 11;
+      scatter += GAUSS_W[i] * scatter_neighbors[k];
+      transmit += GAUSS_W[i] * transmit_neighbors[k];
+    }
+
+    uint pix_idx = uint(offset + col_x + y * stride);
+    uint64_t pbase = film_pixel_base_addr(render_buffer, pix_idx);
+    U32Buf(pbase + uint64_t(pass_scatter_denoised) * 4ul).v[0] = rgb_to_rgbe_u32(abs(scatter));
+    U32Buf(pbase + uint64_t(pass_transmit_denoised) * 4ul).v[0] = rgb_to_rgbe_u32(abs(transmit));
+  }
+}

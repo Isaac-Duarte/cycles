@@ -1,0 +1,433 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "volume.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+  uint64_t path_index_ptr = arg_ptr(0);
+  uint64_t render_buffer = arg_ptr(1);
+  int work_size = arg_int(2);
+
+  int global_index = int(gl_GlobalInvocationID.x);
+  if (global_index >= work_size) {
+    return;
+  }
+
+  int state = (path_index_ptr != 0ul) ? I32Buf(path_index_ptr).v[global_index] : global_index;
+
+  /* Setup ray & intersection segment */
+  vec3 ray_P = state_get_ray_P(state);
+  vec3 ray_D = state_get_ray_D(state);
+  float ray_tmin = state_get_ray_tmin(state);
+  int isect_prim = state_get_isect_prim(state);
+  float ray_tmax = (isect_prim != PRIM_NONE) ? state_get_isect_t(state) : FLT_MAX;
+
+  if (isect_prim == PRIM_NONE) {
+    volume_stack_clean(state);
+  }
+
+  uint path_flag = state_get_flag(state);
+  uint path_visibility = state_get_visibility(state);
+  int bounce = int(state_get_bounce(state));
+  if (bounce == 0) {
+    path_flag |= VKEXT_PATH_RAY_VOLUME_PRIMARY_TRANSMIT;
+    state_set_flag(state, path_flag);
+  }
+
+  if (volume_stack_is_empty(state) || ray_tmax <= ray_tmin) {
+    volume_next_kernel_after_attenuated(state, DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME);
+    return;
+  }
+
+  uint pixel_index = state_get_render_pixel_index(state);
+  uint sample_idx = state_get_sample(state);
+  uint rng_pixel = state_get_rng_pixel(state);
+  uint rng_offset = state_get_rng_offset(state);
+  vec3 init_throughput = state_get_throughput(state);
+  int vol_object = volume_stack_read(state, 0).object;
+
+  /* Direct light sampling setup (equiangular / distance / MIS) */
+  VkVolLightSample ls;
+  ls.emitter_id = -1;
+  ls.P = vec3(0.0);
+  ls.t = FLT_MAX;
+  int direct_method = VOLUME_SAMPLE_NONE;
+  float eq_tmin = ray_tmin;
+  float eq_tmax = ray_tmax;
+
+  if ((path_flag & VKEXT_PATH_RAY_TERMINATE) == 0u && params.data.integrator.use_direct_light != 0) {
+    vec3 rand_light = path_rng_3D(rng_pixel, sample_idx, rng_offset + uint(PRNG_LIGHT));
+    if (vol_light_sample(rand_light, ray_P + ray_D * ray_tmin, bounce, true, ls) &&
+        vol_clip_valid_ray_segment(ray_P, ray_D, ls, eq_tmin, eq_tmax))
+    {
+      direct_method = (ls.t != FLT_MAX) ? volume_stack_sample_method(state) : VOLUME_SAMPLE_DISTANCE;
+    }
+    else {
+      ls.emitter_id = -1;
+    }
+  }
+
+  float rscatter = path_rng_1D(rng_pixel, sample_idx, rng_offset + uint(VKEXT_PRNG_VOLUME_SCATTER_DISTANCE));
+  bool use_mis = (direct_method == VOLUME_SAMPLE_MIS);
+  if (use_mis) {
+    if (rscatter < 0.5) {
+      rscatter *= 2.0;
+      direct_method = VOLUME_SAMPLE_DISTANCE;
+    }
+    else {
+      rscatter = (rscatter - 0.5) * 2.0;
+      direct_method = VOLUME_SAMPLE_EQUIANGULAR;
+    }
+  }
+
+  bool direct_scatter = false;
+  vec3 direct_throughput = (direct_method == VOLUME_SAMPLE_NONE) ? vec3(0.0) : init_throughput;
+  float direct_t = ray_tmin;
+  VkVolPhases direct_phases;
+  direct_phases.num = 0;
+
+  bool indirect_scatter = false;
+  vec3 indirect_throughput = init_throughput;
+  float indirect_t = ray_tmin;
+  VkVolPhases indirect_phases;
+  indirect_phases.num = 0;
+
+  float equiangular_pdf = 0.0;
+  float distance_pdf = 0.0;
+  if (direct_method == VOLUME_SAMPLE_EQUIANGULAR) {
+    direct_t = volume_equiangular_sample(ray_P, ray_D, ls.P, eq_tmin, eq_tmax, rscatter, equiangular_pdf);
+  }
+
+  vec3 accum_emission = vec3(0.0);
+  float optical_depth = 0.0;
+
+  if (volume_stack_is_homogeneous(state)) {
+    /* ----------------------------------------------------------------
+     * Homogeneous Volume Analytical Integration
+     */
+    vec3 P0 = ray_P + ray_D * ray_tmin;
+    float ray_len = ray_tmax - ray_tmin;
+    bool has_coeff = volume_shader_sample_stack(
+        state, P0, -ray_D, ray_len, path_visibility, path_flag, true);
+
+    if (has_coeff) {
+      vec3 sigma_t = g_vol_sigma_t;
+      vec3 sigma_s = g_vol_sigma_s;
+      vec3 emission = g_vol_emission;
+      optical_depth = reduce_max_v3(sigma_t) * ray_len;
+
+      if (!is_zero_v3(emission)) {
+        accum_emission = init_throughput * volume_emission_integrate(sigma_t, emission, ray_len);
+      }
+
+      vec3 transmittance = volume_color_transmittance(sigma_t, ray_len);
+      if ((path_flag & VKEXT_PATH_RAY_TERMINATE) != 0u || is_zero_v3(sigma_s)) {
+        indirect_throughput *= transmittance;
+      }
+      else {
+        float rchannel = path_rng_1D(rng_pixel, sample_idx, rng_offset + uint(VKEXT_PRNG_VOLUME_RESERVOIR));
+        vec3 albedo = volume_safe_divide_color(sigma_s, sigma_t, 0.0);
+        vec3 ms_albedo = albedo * (vec3(1.0) - transmittance) * init_throughput;
+
+        /* Indirect scatter vs transmit */
+        vec3 channel_pdf;
+        int channel = volume_sample_channel(
+            ms_albedo + transmittance, init_throughput, rchannel, channel_pdf);
+        vec3 scatter_prob = vec3(1.0) - transmittance;
+        float sp_ch = volume_channel_get(scatter_prob, channel);
+
+        if (rscatter < sp_ch && sp_ch > 0.0) {
+          float r_ind = rscatter / sp_ch;
+          float sigma_ch = volume_channel_get(sigma_t, channel);
+          float dt = sample_exponential_bounded(r_ind, sigma_ch, 0.0, ray_len);
+          indirect_scatter = (ray_len > 0.0);
+          indirect_t = ray_tmin + dt;
+          vec3 dpdf = pdf_exponential_bounded(dt, sigma_t, 0.0, ray_len);
+          float ind_pdf = dot(dpdf * scatter_prob, channel_pdf);
+          vec3 tr = volume_color_transmittance(sigma_t, dt);
+          indirect_throughput = (ind_pdf > VKEXT_VOLUME_SAMPLE_PDF_CUTOFF) ?
+                                    (indirect_throughput * sigma_s * tr / ind_pdf) :
+                                    vec3(0.0);
+          vol_copy_global_phases(indirect_phases);
+        }
+        else {
+          float tr_pdf = dot(vec3(1.0) - scatter_prob, channel_pdf);
+          indirect_throughput = (tr_pdf > 0.0) ? (indirect_throughput * transmittance / tr_pdf) :
+                                                 vec3(0.0);
+          rscatter = (sp_ch < 1.0) ? ((rscatter - sp_ch) / (1.0 - sp_ch)) : 0.0;
+        }
+
+        /* Direct scatter */
+        if (direct_method != VOLUME_SAMPLE_NONE && eq_tmax > eq_tmin) {
+          vol_copy_global_phases(direct_phases);
+          float eq_dmin = eq_tmin - ray_tmin;
+          float eq_dmax = eq_tmax - ray_tmin;
+          vec3 d_ch_pdf;
+          int d_ch = volume_sample_channel(ms_albedo, init_throughput, rchannel, d_ch_pdf);
+
+          if (direct_method == VOLUME_SAMPLE_DISTANCE) {
+            float sigma_ch = volume_channel_get(sigma_t, d_ch);
+            float dt = sample_exponential_bounded(rscatter, sigma_ch, eq_dmin, eq_dmax);
+            direct_t = ray_tmin + dt;
+            vec3 dpdf = pdf_exponential_bounded(dt, sigma_t, eq_dmin, eq_dmax);
+            distance_pdf = dot(dpdf, d_ch_pdf);
+            if (distance_pdf > VKEXT_VOLUME_SAMPLE_PDF_CUTOFF) {
+              vec3 tr = volume_color_transmittance(sigma_t, dt);
+              direct_scatter = true;
+              direct_throughput *= sigma_s * tr / distance_pdf;
+            }
+          }
+          else if (equiangular_pdf > VKEXT_VOLUME_SAMPLE_PDF_CUTOFF) {
+            float dt = direct_t - ray_tmin;
+            vec3 tr = volume_color_transmittance(sigma_t, dt);
+            direct_scatter = true;
+            direct_throughput *= sigma_s * tr / equiangular_pdf;
+            if (use_mis) {
+              distance_pdf = dot(pdf_exponential_bounded(dt, sigma_t, eq_dmin, eq_dmax), d_ch_pdf);
+            }
+          }
+
+          if (direct_scatter && use_mis) {
+            if (direct_method == VOLUME_SAMPLE_DISTANCE) {
+              float eq_pdf = volume_equiangular_pdf(ray_P, ray_D, ls.P, eq_tmin, eq_tmax, direct_t);
+              direct_throughput *= 2.0 * power_heuristic(distance_pdf, eq_pdf);
+            }
+            else {
+              direct_throughput *= 2.0 * power_heuristic(equiangular_pdf, distance_pdf);
+            }
+          }
+        }
+      }
+    }
+  }
+  else {
+    /* ----------------------------------------------------------------
+     * Heterogeneous Volume Integration (Octree Null-Scattering / Delta Tracking)
+     */
+    bool have_octree = (params.arrays.volume_tree_nodes != 0ul &&
+                        params.arrays.volume_tree_roots != 0ul &&
+                        params.arrays.volume_tree_root_ids != 0ul);
+    uint lcg = hash_uint3(rng_pixel ^ 0xe35fad82u, rng_offset, sample_idx);
+
+    float t_cur = ray_tmin;
+    float t_limit = min(ray_tmax, ray_tmin + 1e6);
+    vec3 tp = init_throughput;
+    bool eq_pending = (direct_method == VOLUME_SAMPLE_EQUIANGULAR &&
+                       equiangular_pdf > VKEXT_VOLUME_SAMPLE_PDF_CUTOFF && direct_t >= ray_tmin &&
+                       direct_t <= t_limit);
+    bool eq_eval_now = false;
+    vec3 eq_tp = init_throughput;
+    float eq_sigma_maj = 1.0;
+    int max_iter = max(params_data_ext.integrator.volume_max_steps, 256);
+
+    for (int iter = 0; iter < max_iter; ++iter) {
+      float sigma_maj = 1.0;
+      float t_eval = t_cur;
+
+      if (!eq_eval_now) {
+        if (t_cur >= t_limit) {
+          break;
+        }
+        float t_exit = t_limit;
+        if (have_octree) {
+          sigma_maj = vol_octree_query_majorant(state, ray_P, ray_D, t_cur, t_limit, t_exit);
+          t_exit = min(max(t_exit, t_cur + 1e-5), t_limit);
+        }
+        else {
+          float obj_step = volume_stack_step_size(state);
+          sigma_maj = (obj_step > 0.0 && obj_step < FLT_MAX * 0.5) ? (1.0 / obj_step) : 1.0;
+        }
+
+        if (sigma_maj <= 1e-6) {
+          if (eq_pending && direct_t >= t_cur && direct_t <= t_exit) {
+            eq_pending = false;
+          }
+          t_cur = t_exit;
+          continue;
+        }
+
+        lcg = lcg * 1664525u + 1013904223u;
+        float u_step = max(1.0 - uint_to_unit_float(lcg), 1e-7);
+        float dt = -log(u_step) / sigma_maj;
+        float t_next = t_cur + dt;
+
+        if (eq_pending && direct_t >= t_cur && direct_t <= min(t_next, t_exit)) {
+          eq_pending = false;
+          eq_eval_now = true;
+          eq_sigma_maj = sigma_maj;
+          t_eval = direct_t;
+        }
+        else if (t_next >= t_exit) {
+          optical_depth += sigma_maj * (t_exit - t_cur);
+          t_cur = t_exit;
+          continue;
+        }
+        else {
+          optical_depth += sigma_maj * dt;
+          t_cur = t_next;
+          t_eval = t_cur;
+        }
+      }
+      else {
+        t_eval = direct_t;
+      }
+
+      vec3 P_eval = ray_P + ray_D * t_eval;
+      bool has_val = volume_shader_sample_stack(
+          state, P_eval, -ray_D, t_limit - ray_tmin, path_visibility, path_flag, true);
+
+      if (eq_eval_now) {
+        eq_eval_now = false;
+        if (has_val && reduce_max_v3(g_vol_sigma_s) > 0.0) {
+          direct_scatter = true;
+          direct_throughput = eq_tp * g_vol_sigma_s / equiangular_pdf;
+          vol_copy_global_phases(direct_phases);
+          if (use_mis) {
+            direct_throughput *= 2.0 * power_heuristic(equiangular_pdf, eq_sigma_maj);
+          }
+        }
+        continue;
+      }
+
+      if (!has_val) {
+        continue;
+      }
+
+      vec3 sigma_t = g_vol_sigma_t;
+      vec3 sigma_s = g_vol_sigma_s;
+      vec3 sigma_a = max(sigma_t - sigma_s, vec3(0.0));
+      float local_maj = max(sigma_maj, reduce_max_v3(sigma_t));
+      vec3 sigma_n = max(vec3(local_maj) - sigma_t, vec3(0.0));
+
+      if (!is_zero_v3(g_vol_emission)) {
+        accum_emission += tp * g_vol_emission / local_maj;
+      }
+
+      float p_scatter = clamp(average_v3(sigma_s) / local_maj, 0.0, 1.0);
+      float p_absorb = clamp(average_v3(sigma_a) / local_maj, 0.0, 1.0 - p_scatter);
+      float p_null = max(1.0 - p_scatter - p_absorb, 0.0);
+
+      lcg = lcg * 1664525u + 1013904223u;
+      float u_evt = uint_to_unit_float(lcg);
+
+      if ((path_flag & VKEXT_PATH_RAY_TERMINATE) == 0u && u_evt < p_scatter && p_scatter > 0.0) {
+        vec3 w_s = sigma_s / (local_maj * p_scatter);
+        indirect_scatter = true;
+        indirect_t = t_cur;
+        indirect_throughput = tp * w_s;
+        vol_copy_global_phases(indirect_phases);
+
+        if (direct_method == VOLUME_SAMPLE_DISTANCE) {
+          direct_scatter = true;
+          direct_t = t_cur;
+          direct_throughput = indirect_throughput;
+          vol_copy_global_phases(direct_phases);
+          if (use_mis) {
+            float eq_pdf = volume_equiangular_pdf(ray_P, ray_D, ls.P, eq_tmin, eq_tmax, t_cur);
+            direct_throughput *= 2.0 * power_heuristic(local_maj * p_scatter, eq_pdf);
+          }
+        }
+        break;
+      }
+      else if (u_evt < p_scatter + p_absorb) {
+        tp = vec3(0.0);
+        break;
+      }
+      else if (p_null > 0.0) {
+        vec3 ratio = sigma_n / (local_maj * p_null);
+        tp *= ratio;
+        eq_tp *= ratio;
+        if (reduce_max_v3(tp) < VKEXT_VOLUME_THROUGHPUT_EPSILON) {
+          tp = vec3(0.0);
+          break;
+        }
+      }
+      else {
+        tp = vec3(0.0);
+        break;
+      }
+    }
+
+    if (!indirect_scatter) {
+      indirect_throughput = tp;
+    }
+  }
+
+  /* Write volume emission */
+  if (!is_zero_v3(accum_emission) &&
+      (params.data.integrator.filter_closures & FILTER_CLOSURE_EMISSION) == 0)
+  {
+    vec3 contrib = film_clamp_light(accum_emission, bounce - 1);
+    film_write_combined(render_buffer, pixel_index, sample_idx, contrib);
+  }
+
+  if (bounce == 0) {
+    state_set_optical_depth(state, state_get_optical_depth(state) + optical_depth);
+  }
+
+  /* Continuation probability & termination */
+  float cont_prob = ((path_flag & PATH_RAY_TERMINATE_IN_NEXT_VOLUME) != 0u) ?
+                        0.0 :
+                        state_get_continuation_prob(state);
+  if (cont_prob <= 0.0) {
+    integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME);
+    return;
+  }
+
+  /* Direct light NEE at direct_t */
+  if (direct_scatter) {
+    vec3 direct_P = ray_P + ray_D * direct_t;
+    vol_integrate_direct_light(state,
+                               direct_P,
+                               -ray_D,
+                               direct_phases,
+                               direct_throughput / cont_prob,
+                               rng_pixel,
+                               sample_idx,
+                               rng_offset,
+                               bounce,
+                               ls);
+  }
+
+  /* Indirect light scatter or transmit */
+  if (indirect_scatter) {
+    indirect_throughput /= cont_prob;
+  }
+  state_set_throughput(state, indirect_throughput);
+
+  if (indirect_scatter) {
+    vec3 scatter_P = ray_P + ray_D * indirect_t;
+    if (vol_integrate_indirect_scatter(state,
+                                       scatter_P,
+                                       ray_P,
+                                       ray_D,
+                                       ray_tmin,
+                                       ray_tmax,
+                                       indirect_phases,
+                                       rng_pixel,
+                                       sample_idx,
+                                       rng_offset,
+                                       vol_object))
+    {
+      integrator_path_next(state,
+                           DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME,
+                           DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+      return;
+    }
+    integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME);
+    return;
+  }
+
+  if (reduce_max_v3(indirect_throughput) <= 0.0) {
+    integrator_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME);
+    return;
+  }
+
+  volume_next_kernel_after_attenuated(state, DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME);
+}

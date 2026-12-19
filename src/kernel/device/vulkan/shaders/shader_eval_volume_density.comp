@@ -1,0 +1,92 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "volume.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+  uint64_t input_ptr = arg_ptr(0);
+  uint64_t output_ptr = arg_ptr(1);
+  /* uint64_t cache_miss_ptr = arg_ptr(2); */
+  int offset = arg_int(3);
+  int work_size = arg_int(4);
+
+  int i = int(gl_GlobalInvocationID.x);
+  if (i >= work_size) {
+    return;
+  }
+
+  int idx = offset + i;
+  ShaderEvalInputBuf in_buf = ShaderEvalInputBuf(input_ptr);
+  KernelShaderEvalInput in1 = in_buf.v[idx * 2 + 1];
+  int shader = in1.object;
+  if (shader == SHADER_NONE) {
+    return;
+  }
+
+  KernelShaderEvalInput in0 = in_buf.v[idx * 2 + 0];
+  int object = in0.object;
+  vec3 ray_P = vec3(intBitsToFloat(in0.prim), in0.u, in0.v);
+  vec3 voxel_size = vec3(intBitsToFloat(in1.prim), in1.u, in1.v);
+
+  bool homogeneous = volume_entry_is_homogeneous(object, shader);
+  int num_samples = homogeneous ? 1 : 16;
+
+  bool need_tfm = (object != OBJECT_NONE) &&
+                  ((U32Buf(params.arrays.object_flag).v[object] & SD_OBJECT_TRANSFORM_APPLIED) == 0u);
+  vec4 tfm0 = vec4(1.0, 0.0, 0.0, 0.0);
+  vec4 tfm1 = vec4(0.0, 1.0, 0.0, 0.0);
+  vec4 tfm2 = vec4(0.0, 0.0, 1.0, 0.0);
+  if (need_tfm) {
+    KernelObject kobj = ObjectBuf(params.arrays.objects).v[object];
+    tfm0 = kobj.tfm[0];
+    tfm1 = kobj.tfm[1];
+    tfm2 = kobj.tfm[2];
+  }
+
+  float emin = FLT_MAX;
+  float emax = -FLT_MAX;
+
+  for (int s = 0; s < num_samples; ++s) {
+    uint sample_idx = uint(s + idx * num_samples);
+    vec3 rand_p = path_rng_3D(0xffffffffu, sample_idx, uint(VKEXT_PRNG_BAKE_VOLUME_DENSITY_EVAL));
+    vec3 P = ray_P + rand_p * voxel_size;
+    if (need_tfm) {
+      P = transform_point(tfm0, tfm1, tfm2, P);
+    }
+
+    g_vol_sigma_t = vec3(0.0);
+    g_vol_sigma_s = vec3(0.0);
+    g_vol_emission = vec3(0.0);
+    g_vol_num_phases = 0;
+
+    svm_eval_volume_entry(
+        P, vec3(0.0), 0.0, object, shader, PATH_RAY_VISIBILITY_CAMERA, PATH_RAY_FLAG_NONE, false);
+
+    float sigma = reduce_max_v3(g_vol_sigma_t);
+    float emission = reduce_max_v3(g_vol_emission);
+    float val = max(sigma, emission);
+    if (!isfinite_f(val)) {
+      val = 0.0;
+    }
+    emin = min(emin, val);
+    emax = max(emax, val);
+  }
+
+  if (emin > emax) {
+    emin = 0.0;
+    emax = 0.0;
+  }
+
+  float scale = volume_object_density(object);
+  float inv_scale = (scale > 0.0) ? (1.0 / scale) : 1.0;
+
+  F32Buf out_buf = F32Buf(output_ptr);
+  out_buf.v[idx * 2 + 0] = emin * inv_scale;
+  out_buf.v[idx * 2 + 1] = emax * inv_scale;
+}
