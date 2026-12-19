@@ -43,11 +43,22 @@ class VulkanDeviceQueue : public DeviceQueue {
 
   bool ensure_recording();
   void insert_barrier(bool dst_is_transfer);
+  VkCommandBuffer active_cmd_buf() const
+  {
+    return cmd_bufs_[ring_idx_];
+  }
+
+  static constexpr uint32_t CMD_RING_SIZE = 4;
 
   VulkanDevice *vk_device_ = nullptr;
   VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
-  VkCommandBuffer cmd_buf_ = VK_NULL_HANDLE;
-  VkFence fence_ = VK_NULL_HANDLE;
+  VkCommandBuffer cmd_bufs_[CMD_RING_SIZE] = {};
+  uint64_t slot_timeline_[CMD_RING_SIZE] = {};
+  bool slot_needs_reset_[CMD_RING_SIZE] = {};
+  uint32_t ring_idx_ = 0;
+
+  VkSemaphore timeline_sem_ = VK_NULL_HANDLE;
+  uint64_t timeline_value_ = 0;
 
   bool recording_ = false;
   bool has_commands_ = false;

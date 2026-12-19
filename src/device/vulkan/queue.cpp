@@ -14,6 +14,7 @@
 #  include "util/math_base.h"
 #  include "util/string.h"
 
+#  include <chrono>
 #  include <cstdlib>
 #  include <cstring>
 
@@ -46,22 +47,28 @@ VulkanDeviceQueue::VulkanDeviceQueue(VulkanDevice *device)
   alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
   alloc_info.commandPool = cmd_pool_;
   alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  alloc_info.commandBufferCount = 1;
+  alloc_info.commandBufferCount = CMD_RING_SIZE;
 
-  res = vkAllocateCommandBuffers(vk_device_->vk_device(), &alloc_info, &cmd_buf_);
+  res = vkAllocateCommandBuffers(vk_device_->vk_device(), &alloc_info, cmd_bufs_);
   if (res != VK_SUCCESS) {
     vk_device_->set_error(
         string_printf("Vulkan: vkAllocateCommandBuffers failed (%s)", vk_result_string(res)));
     return;
   }
 
-  VkFenceCreateInfo fence_info{};
-  fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+  VkSemaphoreTypeCreateInfo sem_type_info{};
+  sem_type_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+  sem_type_info.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+  sem_type_info.initialValue = 0;
 
-  res = vkCreateFence(vk_device_->vk_device(), &fence_info, nullptr, &fence_);
+  VkSemaphoreCreateInfo sem_info{};
+  sem_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+  sem_info.pNext = &sem_type_info;
+
+  res = vkCreateSemaphore(vk_device_->vk_device(), &sem_info, nullptr, &timeline_sem_);
   if (res != VK_SUCCESS) {
     vk_device_->set_error(
-        string_printf("Vulkan: vkCreateFence failed (%s)", vk_result_string(res)));
+        string_printf("Vulkan: vkCreateSemaphore(timeline) failed (%s)", vk_result_string(res)));
     return;
   }
 }
@@ -76,8 +83,8 @@ VulkanDeviceQueue::~VulkanDeviceQueue()
     synchronize();
   }
   else {
-    if (recording_ && cmd_buf_ != VK_NULL_HANDLE) {
-      vkEndCommandBuffer(cmd_buf_);
+    if (recording_ && active_cmd_buf() != VK_NULL_HANDLE) {
+      vkEndCommandBuffer(active_cmd_buf());
       recording_ = false;
       has_commands_ = false;
     }
@@ -86,14 +93,24 @@ VulkanDeviceQueue::~VulkanDeviceQueue()
     }
   }
 
-  if (fence_ != VK_NULL_HANDLE) {
-    vkDestroyFence(vk_device_->vk_device(), fence_, nullptr);
-    fence_ = VK_NULL_HANDLE;
+  if (timeline_sem_ != VK_NULL_HANDLE) {
+    if (timeline_value_ > 0 && !vk_device_->have_error()) {
+      VkSemaphoreWaitInfo wait_info{};
+      wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+      wait_info.semaphoreCount = 1;
+      wait_info.pSemaphores = &timeline_sem_;
+      wait_info.pValues = &timeline_value_;
+      vkWaitSemaphores(vk_device_->vk_device(), &wait_info, UINT64_MAX);
+    }
+    vkDestroySemaphore(vk_device_->vk_device(), timeline_sem_, nullptr);
+    timeline_sem_ = VK_NULL_HANDLE;
   }
   if (cmd_pool_ != VK_NULL_HANDLE) {
     vkDestroyCommandPool(vk_device_->vk_device(), cmd_pool_, nullptr);
     cmd_pool_ = VK_NULL_HANDLE;
-    cmd_buf_ = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < CMD_RING_SIZE; i++) {
+      cmd_bufs_[i] = VK_NULL_HANDLE;
+    }
   }
 }
 
@@ -181,24 +198,51 @@ bool VulkanDeviceQueue::ensure_recording()
     return true;
   }
 
-  VkResult res = vkResetCommandBuffer(cmd_buf_, 0);
-  if (res != VK_SUCCESS) {
-    vk_device_->set_error(
-        string_printf("Vulkan: vkResetCommandBuffer failed (%s)", vk_result_string(res)));
-    return false;
+  VkCommandBuffer cmd = active_cmd_buf();
+  if (slot_needs_reset_[ring_idx_]) {
+    const uint64_t required_val = slot_timeline_[ring_idx_];
+    if (required_val > 0) {
+      uint64_t completed = 0;
+      VkResult wait_res = vkGetSemaphoreCounterValue(
+          vk_device_->vk_device(), timeline_sem_, &completed);
+      if (wait_res == VK_SUCCESS && completed < required_val) {
+        VkSemaphoreWaitInfo wait_info{};
+        wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        wait_info.semaphoreCount = 1;
+        wait_info.pSemaphores = &timeline_sem_;
+        wait_info.pValues = &required_val;
+        wait_res = vkWaitSemaphores(vk_device_->vk_device(), &wait_info, UINT64_MAX);
+      }
+      if (wait_res != VK_SUCCESS) {
+        vk_device_->mark_queue_dirty();
+        vk_device_->set_error(string_printf("Vulkan: Waiting for ring slot %u failed (%s)",
+                                            ring_idx_,
+                                            vk_result_string(wait_res)));
+        return false;
+      }
+    }
+
+    VkResult reset_res = vkResetCommandBuffer(cmd, 0);
+    if (reset_res != VK_SUCCESS) {
+      vk_device_->set_error(
+          string_printf("Vulkan: vkResetCommandBuffer failed (%s)", vk_result_string(reset_res)));
+      return false;
+    }
+    slot_needs_reset_[ring_idx_] = false;
   }
 
   VkCommandBufferBeginInfo begin_info{};
   begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-  res = vkBeginCommandBuffer(cmd_buf_, &begin_info);
+  VkResult res = vkBeginCommandBuffer(cmd, &begin_info);
   if (res != VK_SUCCESS) {
     vk_device_->set_error(
         string_printf("Vulkan: vkBeginCommandBuffer failed (%s)", vk_result_string(res)));
     return false;
   }
 
+  slot_needs_reset_[ring_idx_] = true;
   recording_ = true;
   has_commands_ = false;
   descriptor_set_bound_ = false;
@@ -238,7 +282,7 @@ void VulkanDeviceQueue::insert_barrier(const bool dst_is_transfer)
     dep.memoryBarrierCount = 1;
     dep.pMemoryBarriers = &barrier;
 
-    vkCmdPipelineBarrier2(cmd_buf_, &dep);
+    vkCmdPipelineBarrier2(active_cmd_buf(), &dep);
   }
   else {
     VkPipelineStageFlags src_stage = 0;
@@ -259,7 +303,7 @@ void VulkanDeviceQueue::insert_barrier(const bool dst_is_transfer)
                                 (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) :
                                 (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
-    vkCmdPipelineBarrier(cmd_buf_,
+    vkCmdPipelineBarrier(active_cmd_buf(),
                          src_stage,
                          dst_is_transfer ? VK_PIPELINE_STAGE_TRANSFER_BIT :
                                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -376,10 +420,11 @@ bool VulkanDeviceQueue::enqueue(const DeviceKernel kernel,
 
   insert_barrier(/*dst_is_transfer=*/false);
 
-  vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+  VkCommandBuffer cmd = active_cmd_buf();
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
   if (!descriptor_set_bound_) {
     VkDescriptorSet params_set = vk_device_->params_descriptor_set();
-    vkCmdBindDescriptorSets(cmd_buf_,
+    vkCmdBindDescriptorSets(cmd,
                             VK_PIPELINE_BIND_POINT_COMPUTE,
                             kernels.pipeline_layout(),
                             0,
@@ -389,14 +434,14 @@ bool VulkanDeviceQueue::enqueue(const DeviceKernel kernel,
                             nullptr);
     descriptor_set_bound_ = true;
   }
-  vkCmdPushConstants(cmd_buf_,
+  vkCmdPushConstants(cmd,
                      kernels.pipeline_layout(),
                      VK_SHADER_STAGE_COMPUTE_BIT,
                      0,
                      sizeof(VulkanPushArgs),
                      &push);
 
-  vkCmdDispatch(cmd_buf_, group_count, 1, 1);
+  vkCmdDispatch(cmd, group_count, 1, 1);
   has_commands_ = true;
   pending_compute_write_ = true;
 
@@ -423,7 +468,8 @@ bool VulkanDeviceQueue::synchronize()
     return true;
   }
 
-  VkResult res = vkEndCommandBuffer(cmd_buf_);
+  VkCommandBuffer cmd = active_cmd_buf();
+  VkResult res = vkEndCommandBuffer(cmd);
   recording_ = false;
   descriptor_set_bound_ = false;
   pending_compute_write_ = false;
@@ -442,31 +488,69 @@ bool VulkanDeviceQueue::synchronize()
 
   const thread_scoped_lock lock(vk_device_->queue_mutex);
 
-  res = vkResetFences(vk_device_->vk_device(), 1, &fence_);
-  if (res != VK_SUCCESS) {
-    vk_device_->set_error(
-        string_printf("Vulkan: vkResetFences failed (%s)", vk_result_string(res)));
-    return false;
-  }
+  const uint64_t signal_value = ++timeline_value_;
+
+  VkTimelineSemaphoreSubmitInfo timeline_info{};
+  timeline_info.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+  timeline_info.signalSemaphoreValueCount = 1;
+  timeline_info.pSignalSemaphoreValues = &signal_value;
 
   VkSubmitInfo submit{};
   submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submit.pNext = &timeline_info;
   submit.commandBufferCount = 1;
-  submit.pCommandBuffers = &cmd_buf_;
+  submit.pCommandBuffers = &cmd;
+  submit.signalSemaphoreCount = 1;
+  submit.pSignalSemaphores = &timeline_sem_;
 
-  res = vkQueueSubmit(vk_device_->vk_queue(), 1, &submit, fence_);
+  res = vkQueueSubmit(vk_device_->vk_queue(), 1, &submit, VK_NULL_HANDLE);
   if (res != VK_SUCCESS) {
+    timeline_value_--;
     vk_device_->set_error(
         string_printf("Vulkan: vkQueueSubmit failed (%s)", vk_result_string(res)));
     return false;
   }
 
-  res = vkWaitForFences(vk_device_->vk_device(), 1, &fence_, VK_TRUE, UINT64_MAX);
+  slot_timeline_[ring_idx_] = signal_value;
+  ring_idx_ = (ring_idx_ + 1) % CMD_RING_SIZE;
+
+  /* Brief user-space poll (~40 us) to avoid kernel sleep latency on short dispatches. */
+  uint64_t counter = 0;
+  res = vkGetSemaphoreCounterValue(vk_device_->vk_device(), timeline_sem_, &counter);
+  if (res == VK_SUCCESS && counter < signal_value) {
+    const auto spin_start = std::chrono::steady_clock::now();
+    constexpr auto max_spin = std::chrono::microseconds(40);
+    while (counter < signal_value) {
+      res = vkGetSemaphoreCounterValue(vk_device_->vk_device(), timeline_sem_, &counter);
+      if (res != VK_SUCCESS || counter >= signal_value) {
+        break;
+      }
+      if (std::chrono::steady_clock::now() - spin_start >= max_spin) {
+        break;
+      }
+    }
+  }
   if (res != VK_SUCCESS) {
     vk_device_->mark_queue_dirty();
-    vk_device_->set_error(
-        string_printf("Vulkan: vkWaitForFences failed (%s)", vk_result_string(res)));
+    vk_device_->set_error(string_printf("Vulkan: vkGetSemaphoreCounterValue failed (%s)",
+                                        vk_result_string(res)));
     return false;
+  }
+
+  if (counter < signal_value) {
+    VkSemaphoreWaitInfo wait_info{};
+    wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    wait_info.semaphoreCount = 1;
+    wait_info.pSemaphores = &timeline_sem_;
+    wait_info.pValues = &signal_value;
+
+    res = vkWaitSemaphores(vk_device_->vk_device(), &wait_info, UINT64_MAX);
+    if (res != VK_SUCCESS) {
+      vk_device_->mark_queue_dirty();
+      vk_device_->set_error(
+          string_printf("Vulkan: vkWaitSemaphores failed (%s)", vk_result_string(res)));
+      return false;
+    }
   }
 
   debug_synchronize();
@@ -502,7 +586,7 @@ void VulkanDeviceQueue::zero_to_device(device_memory &mem)
   insert_barrier(/*dst_is_transfer=*/true);
 
   /* Record in-order GPU zero-fill (alloc_size is guaranteed 16-byte aligned). */
-  vkCmdFillBuffer(cmd_buf_, vk_mem.buffer, 0, vk_mem.alloc_size, 0);
+  vkCmdFillBuffer(active_cmd_buf(), vk_mem.buffer, 0, vk_mem.alloc_size, 0);
   has_commands_ = true;
   pending_transfer_write_ = true;
 }
@@ -543,7 +627,7 @@ void VulkanDeviceQueue::copy_to_device(device_memory &mem)
       return;
     }
     insert_barrier(/*dst_is_transfer=*/true);
-    vkCmdUpdateBuffer(cmd_buf_, vk_mem.buffer, 0, size, mem.host_pointer);
+    vkCmdUpdateBuffer(active_cmd_buf(), vk_mem.buffer, 0, size, mem.host_pointer);
     has_commands_ = true;
     pending_transfer_write_ = true;
     return;

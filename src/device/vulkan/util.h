@@ -112,6 +112,7 @@ struct VulkanPhysicalDeviceSupport {
   uint32_t compute_queue_family = UINT32_MAX;
   bool has_atomic_float_add = false;
   bool has_synchronization2 = false;
+  bool has_timeline_semaphore = false;
   bool has_bindless_textures = false;
   bool has_hwrt = false;
   uint32_t subgroup_size = 32;
@@ -226,6 +227,11 @@ inline VulkanPhysicalDeviceSupport vulkan_check_physical_device(VkPhysicalDevice
     out.unsupported_reason = "Missing scalarBlockLayout";
     return out;
   }
+  if (!vk12_feats.timelineSemaphore) {
+    out.unsupported_reason = "Missing timelineSemaphore";
+    return out;
+  }
+  out.has_timeline_semaphore = true;
   if (!feats2.features.shaderInt64 || !feats2.features.shaderInt16) {
     out.unsupported_reason = "Missing shaderInt64 or shaderInt16";
     return out;

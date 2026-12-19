@@ -56,8 +56,9 @@ void VulkanDevice::wait_queue_idle()
     return;
   }
   const thread_scoped_lock lock(queue_mutex);
-  /* All normal vkQueueSubmit calls synchronously vkWaitForFences while holding queue_mutex,
-   * so acquiring queue_mutex alone already guarantees idle unless a previous wait failed. */
+  /* All normal vkQueueSubmit calls synchronously wait on their fence or timeline semaphore
+   * while holding queue_mutex, so acquiring queue_mutex alone guarantees idle unless a
+   * previous wait failed. */
   if (queue_dirty_.exchange(false, std::memory_order_acq_rel)) {
     vkQueueWaitIdle(vk_queue_);
   }
@@ -313,6 +314,7 @@ bool VulkanDevice::init_vulkan()
   vk12_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
   vk12_feats.bufferDeviceAddress = VK_TRUE;
   vk12_feats.scalarBlockLayout = VK_TRUE;
+  vk12_feats.timelineSemaphore = support_.has_timeline_semaphore ? VK_TRUE : VK_FALSE;
   vk12_feats.shaderInt8 = VK_TRUE;
   vk12_feats.storageBuffer8BitAccess = VK_TRUE;
   if (support_.has_bindless_textures) {
