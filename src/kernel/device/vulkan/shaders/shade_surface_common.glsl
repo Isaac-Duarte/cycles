@@ -11,7 +11,7 @@
 #include "state.glsl"
 #include "svm.glsl"
 
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 void vk_cleanup_mnee_pending(int state)
 {
@@ -121,6 +121,7 @@ void vk_microfacet_fresnel(VkClosure sc,
 {
   uint sc_type = closure_get_type(sc);
   uint sc_fresnel = closure_get_fresnel_type(sc);
+  float sc_ior = closure_get_ior(sc);
   bool has_refl = !closure_is_refraction(sc_type);
   bool has_trans = closure_is_glass(sc_type) || !has_refl;
   refl_w = has_refl ? vec3(1.0) : vec3(0.0);
@@ -128,26 +129,27 @@ void vk_microfacet_fresnel(VkClosure sc,
   cos_HO = 0.0;
 
   if (sc_fresnel == VK_FRESNEL_F82) {
-    refl_w = has_refl ? fresnel_f82(cos_HI, sc.color, sc.f90_or_b) : vec3(0.0);
+    refl_w = has_refl ? fresnel_f82(cos_HI, closure_get_color(sc), closure_get_f90_or_b(sc)) :
+                        vec3(0.0);
     trans_w = vec3(0.0);
   }
   else if (sc_fresnel == VK_FRESNEL_GEN_SCHLICK) {
-    float F_d = fresnel_dielectric_t(cos_HI, sc.ior, cos_HO);
-    float F0_ior = F0_from_ior(sc.ior);
+    float F_d = fresnel_dielectric_t(cos_HI, sc_ior, cos_HO);
+    float F0_ior = F0_from_ior(sc_ior);
     float s = saturatef(inverse_lerp(F0_ior, 1.0, F_d));
-    vec3 F_col = mix(sc.color, vec3(1.0), s);
+    vec3 F_col = mix(closure_get_color(sc), vec3(1.0), s);
     refl_w *= F_col;
     if (has_trans) {
-      trans_w = (vec3(1.0) - F_col) * sc.f90_or_b;
+      trans_w = (vec3(1.0) - F_col) * closure_get_f90_or_b(sc);
     }
   }
   else if (sc_fresnel == VK_FRESNEL_DIELECTRIC) {
-    float F = fresnel_dielectric_t(cos_HI, sc.ior, cos_HO);
+    float F = fresnel_dielectric_t(cos_HI, sc_ior, cos_HO);
     refl_w *= F;
     trans_w *= (1.0 - F);
   }
   else {
-    if (has_trans && fresnel_dielectric_t(cos_HI, sc.ior, cos_HO) >= 1.0) {
+    if (has_trans && fresnel_dielectric_t(cos_HI, sc_ior, cos_HO) >= 1.0) {
       trans_w = vec3(0.0);
     }
   }
@@ -401,17 +403,20 @@ void eval_surface_bsdf_nee(VkShaderData sd,
       float NdotL = cosNO_sc;
       if (NdotL > 0.0) {
         float pdf_c = NdotL * M_1_PI_F;
-        vec3 eval_c = bsdf_oren_nayar_intensity(sc.color, sc.roughness, sc.N, sd.wi, wo);
+        vec3 eval_c = bsdf_oren_nayar_intensity(
+            closure_get_color(sc), closure_get_roughness(sc), sc.N, sd.wi, wo);
         bsdf_eval += sc.weight * eval_c * shadow_fac;
         bsdf_pdf += pick_prob * pdf_c;
       }
     }
     else if ((SPEC_SVM_FEATURES & SVM_FEAT_GLOSSY_GLASS) != 0u && sc_type == VK_BSDF_SHEEN) {
       if (cosNO_sc > 0.0) {
-        vec3 B = cross(sc.N, sc.T);
-        vec3 lo = vec3(dot(sc.T, wo), dot(B, wo), cosNO_sc);
-        float a = sc.roughness;
-        float b = sc.alpha_y;
+        vec3 sc_T = closure_get_T(sc);
+        vec3 B = cross(sc.N, sc_T);
+        vec3 lo = vec3(dot(sc_T, wo), dot(B, wo), cosNO_sc);
+        vec2 ab = closure_get_roughness_xy(sc);
+        float a = ab.x;
+        float b = ab.y;
         float len2 = sqr(a * lo.x + b * lo.z) + sqr(a * lo.y) + sqr(lo.z);
         float val = M_1_PI_F * lo.z * sqr(a / max(len2, 1e-12));
         bsdf_eval += sc.weight * (val * shadow_fac);
@@ -430,8 +435,9 @@ void eval_surface_bsdf_nee(VkShaderData sd,
              (closure_is_glossy(sc_type) || closure_is_glass(sc_type) ||
               closure_is_refraction(sc_type)))
     {
-      float ax = sc.roughness;
-      float ay = sc.alpha_y;
+      vec2 axy = closure_get_roughness_xy(sc);
+      float ax = axy.x;
+      float ay = axy.y;
       if (alpha_is_almost_specular(ax, ay)) {
         continue;
       }
@@ -445,7 +451,8 @@ void eval_surface_bsdf_nee(VkShaderData sd,
         continue;
       }
 
-      vec3 H = is_trans ? -(sc.ior * wo + sd.wi) : (sd.wi + wo);
+      float sc_ior = closure_get_ior(sc);
+      vec3 H = is_trans ? -(sc_ior * wo + sd.wi) : (sd.wi + wo);
       float len_H = length(H);
       if (len_H <= 1e-7) {
         continue;
@@ -477,7 +484,7 @@ void eval_surface_bsdf_nee(VkShaderData sd,
       }
       else {
         vec3 X, Y;
-        make_orthonormals_tangent(sc.N, sc.T, X, Y);
+        make_orthonormals_tangent(sc.N, closure_get_T(sc), X, Y);
         vec3 lH = vec3(dot(X, H), dot(Y, H), cos_NH);
         vec3 lI = vec3(dot(X, sd.wi), dot(Y, sd.wi), cos_NI);
         vec3 lO = vec3(dot(X, wo), dot(Y, wo), cos_NO);
@@ -487,7 +494,7 @@ void eval_surface_bsdf_nee(VkShaderData sd,
       }
 
       float common_fac = (D / cos_NI) *
-                         (is_trans ? (sqr(sc.ior * inv_len_H) * abs(cos_HI * dot(H, wo))) : 0.25);
+                         (is_trans ? (sqr(sc_ior * inv_len_H) * abs(cos_HI * dot(H, wo))) : 0.25);
       float pdf_reflect = average_v3(refl_w) / coeff_sum;
       float lobe_pdf = is_trans ? (1.0 - pdf_reflect) : pdf_reflect;
       float pdf_c = common_fac * lobe_pdf / (1.0 + lambdaI);
@@ -517,9 +524,10 @@ void integrate_direct_light(int state,
   bool has_eval = false;
   for (int i = 0; i < g_svm_num_closures; ++i) {
     uint t = closure_get_type(g_svm_closures[i]);
+    vec2 rxy = closure_get_roughness_xy(g_svm_closures[i]);
     if (closure_is_diffuse(t) || t == VK_BSDF_TRANSLUCENT || t == VK_BSDF_SHEEN ||
         ((closure_is_glossy(t) || closure_is_glass(t) || closure_is_refraction(t)) &&
-         !alpha_is_almost_specular(g_svm_closures[i].roughness, g_svm_closures[i].alpha_y)))
+         !alpha_is_almost_specular(rxy.x, rxy.y)))
     {
       has_eval = true;
       break;
@@ -837,8 +845,9 @@ void main()
       for (int i = 0; i < g_svm_num_closures; ++i) {
         uint ct = closure_get_type(g_svm_closures[i]);
         if (closure_is_glossy(ct) || closure_is_glass(ct) || closure_is_refraction(ct)) {
-          g_svm_closures[i].roughness = max(g_svm_closures[i].roughness, blur_rough);
-          g_svm_closures[i].alpha_y = max(g_svm_closures[i].alpha_y, blur_rough);
+          vec2 rxy = closure_get_roughness_xy(g_svm_closures[i]);
+          closure_set_roughness_xy(
+              g_svm_closures[i], max(rxy.x, blur_rough), max(rxy.y, blur_rough));
         }
       }
     }
@@ -926,8 +935,8 @@ void main()
         make_orthonormals(sc.N, X, Y);
         float alpha = (sc_fresnel == CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID) ?
                           1.0 :
-                          max(sc.roughness, 1e-4);
-        float neta = 1.0 / max(sc.ior, 1.001);
+                          max(closure_get_roughness(sc), 1e-4);
+        float neta = 1.0 / max(closure_get_ior(sc), 1.001);
         vec3 lI = vec3(dot(X, sd.wi), dot(Y, sd.wi), cos_NI);
         vec3 lH = microfacet_ggx_sample_vndf(lI, alpha, alpha, rand_sss);
         vec3 H = normalize(lH.x * X + lH.y * Y + lH.z * sc.N);
@@ -952,20 +961,21 @@ void main()
     }
 
     /* Apply Cycles bssrdf_setup_radius scaling (bssrdf.h:76) */
-    vec3 eff_rad = sc.f90_or_b;
+    vec3 sc_col = closure_get_color(sc);
+    vec3 eff_rad = closure_get_f90_or_b(sc);
     if (sc_fresnel == CLOSURE_BSSRDF_BURLEY_ID ||
         sc_fresnel == CLOSURE_BSSRDF_RANDOM_WALK_LEGACY_ID)
     {
       eff_rad *= 0.25 * M_1_PI_F;
     }
     else if (sc_fresnel == CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID) {
-      float ior_s = max(sc.ior, 1.001);
+      float ior_s = max(closure_get_ior(sc), 1.001);
       float inv_eta = 1.0 / ior_s;
       float F_dr = inv_eta * (-1.440 * inv_eta + 0.710) + 0.668 + 0.0636 * ior_s;
       float fourthirdA = (4.0 / 3.0) * (1.0 + F_dr) / max(1.0 - F_dr, 1e-5);
-      vec3 ap = vec3(bssrdf_dipole_compute_alpha_prime(sc.color.x, fourthirdA),
-                     bssrdf_dipole_compute_alpha_prime(sc.color.y, fourthirdA),
-                     bssrdf_dipole_compute_alpha_prime(sc.color.z, fourthirdA));
+      vec3 ap = vec3(bssrdf_dipole_compute_alpha_prime(sc_col.x, fourthirdA),
+                     bssrdf_dipole_compute_alpha_prime(sc_col.y, fourthirdA),
+                     bssrdf_dipole_compute_alpha_prime(sc_col.z, fourthirdA));
       eff_rad *= sqrt(max(3.0 * (vec3(1.0) - ap), vec3(0.0)));
     }
 
@@ -985,10 +995,10 @@ void main()
     state_set_flag(state, path_flag);
     state_set_visibility(state, path_visibility & ~PATH_RAY_VISIBILITY_CAMERA);
 
-    state_set_subsurface_albedo(state, sc.color);
+    state_set_subsurface_albedo(state, sc_col);
     state_set_subsurface_radius(state, eff_rad);
     state_set_subsurface_N(state, sd.N);
-    state_set_subsurface_anisotropy(state, sc.alpha_y);
+    state_set_subsurface_anisotropy(state, closure_get_alpha_y(sc));
 
     integrator_path_next(state, CURRENT_SURFACE_KERNEL, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE);
     return;
@@ -1023,7 +1033,8 @@ void main()
       bsdf_weight = (sc.weight * bump_shadow) / pick_prob;
     }
     else {
-      vec3 eval_on = bsdf_oren_nayar_intensity(sc.color, sc.roughness, sc.N, sd.wi, wo);
+      vec3 eval_on = bsdf_oren_nayar_intensity(
+          closure_get_color(sc), closure_get_roughness(sc), sc.N, sd.wi, wo);
       bsdf_weight = (sc.weight * eval_on * bump_shadow) / (bsdf_pdf * pick_prob);
     }
     bsdf_pdf *= pick_prob;
@@ -1045,11 +1056,13 @@ void main()
   else if (sc_type == VK_BSDF_SHEEN) {
     vec2 disk = sample_uniform_disk(rand_bsdf.xy);
     float diskZ = safe_sqrtf(1.0 - dot(disk, disk));
-    float a = sc.roughness;
-    float b = sc.alpha_y;
+    vec2 ab = closure_get_roughness_xy(sc);
+    float a = ab.x;
+    float b = ab.y;
     vec3 lo = normalize(vec3(disk.x - diskZ * b, disk.y, diskZ * a));
-    vec3 B = cross(sc.N, sc.T);
-    wo = normalize(lo.x * sc.T + lo.y * B + lo.z * sc.N);
+    vec3 sc_T = closure_get_T(sc);
+    vec3 B = cross(sc.N, sc_T);
+    wo = normalize(lo.x * sc_T + lo.y * B + lo.z * sc.N);
     if (dot(wo, sd.Ng) <= 0.0) {
       vk_surface_terminate(state);
       return;
@@ -1075,8 +1088,10 @@ void main()
       return;
     }
 
-    float ax = sc.roughness;
-    float ay = sc.alpha_y;
+    vec2 axy = closure_get_roughness_xy(sc);
+    float ax = axy.x;
+    float ay = axy.y;
+    float sc_ior = closure_get_ior(sc);
     sampled_alpha = sqrt(ax * ay);
     bool is_beckmann = closure_is_beckmann(sc_type);
     bool m_singular = alpha_is_almost_specular(ax, ay);
@@ -1091,7 +1106,7 @@ void main()
         make_orthonormals(sc.N, X, Y);
       }
       else {
-        make_orthonormals_tangent(sc.N, sc.T, X, Y);
+        make_orthonormals_tangent(sc.N, closure_get_T(sc), X, Y);
       }
       local_I = vec3(dot(X, sd.wi), dot(Y, sd.wi), cos_NI);
       local_H = is_beckmann ? microfacet_beckmann_sample_vndf(local_I, ax, ay, rand_bsdf.xy) :
@@ -1116,7 +1131,7 @@ void main()
 
     float pdf_reflect = average_v3(refl_w) / coeff_sum;
     bool do_refract = (rand_lobe >= pdf_reflect);
-    float m_inv_eta = safe_divide(1.0, sc.ior);
+    float m_inv_eta = safe_divide(1.0, sc_ior);
 
     if (do_refract) {
       wo = normalize((m_inv_eta * cos_HI + cos_HO) * H - m_inv_eta * sd.wi);
@@ -1140,7 +1155,7 @@ void main()
 
     vec3 lobe_coeff = do_refract ? trans_w : refl_w;
     float lobe_pdf = do_refract ? (1.0 - pdf_reflect) : pdf_reflect;
-    if (do_refract && abs(sc.ior - 1.0) < 1e-4) {
+    if (do_refract && abs(sc_ior - 1.0) < 1e-4) {
       m_singular = true;
     }
 

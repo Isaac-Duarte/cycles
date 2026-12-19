@@ -22,7 +22,7 @@ const uint VOL_SVM_INPUT_STACK_OFFSET_MASK = 0x7FC00000u;
 #ifdef VULKAN_SHADERS_SVM_GLSL
 #  define VOL_SHARED_STACK s_svm_stack
 #else
-shared float s_vol_stack[SPEC_SVM_STACK_SIZE][64];
+shared float s_vol_stack[SPEC_SVM_STACK_SIZE][32];
 #  define VOL_SHARED_STACK s_vol_stack
 #endif
 

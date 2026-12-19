@@ -6,7 +6,7 @@
 
 #include "volume.glsl"
 
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 const uint DISP_SPACE_TANGENT = 0u;
 const uint DISP_SPACE_OBJECT = 1u;

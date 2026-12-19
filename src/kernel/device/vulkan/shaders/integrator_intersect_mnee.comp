@@ -13,7 +13,7 @@
 
 layout(set = 0, binding = 1) uniform accelerationStructureEXT vk_tlas;
 
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 const int MNEE_MAX_ITERATIONS = 64;
 const int MNEE_MAX_INTERSECTION_COUNT = 10;
@@ -585,14 +585,16 @@ vec3 mnee_eval_bsdf_contribution(VkClosure sc, vec3 wi, vec3 wo)
     return vec3(0.0);
   }
 
-  vec3 Ht = safe_normalize(-(sc.ior * wo + wi));
+  float sc_ior = closure_get_ior(sc);
+  vec3 Ht = safe_normalize(-(sc_ior * wo + wi));
   float cosHI = dot(Ht, wi);
   float cosThetaM = dot(sc.N, Ht);
   if (abs(cosThetaM) < 1e-7) {
     return vec3(0.0);
   }
 
-  float alpha2 = sc.roughness * sc.alpha_y;
+  vec2 rxy = closure_get_roughness_xy(sc);
+  float alpha2 = rxy.x * rxy.y;
   uint sc_type = closure_get_type(sc);
   uint sc_fresnel = closure_get_fresnel_type(sc);
   bool is_beckmann = (sc_type == VK_BSDF_GLASS_BECKMANN || sc_type == VK_BSDF_REFRACTION_BECKMANN);
@@ -601,18 +603,18 @@ vec3 mnee_eval_bsdf_contribution(VkClosure sc, vec3 wi, vec3 wo)
 
   vec3 trans_w = vec3(1.0);
   if (sc_fresnel == VK_FRESNEL_GEN_SCHLICK) {
-    float F_d = mnee_fresnel_dielectric(cosHI, sc.ior);
-    float F0_ior = F0_from_ior(sc.ior);
+    float F_d = mnee_fresnel_dielectric(cosHI, sc_ior);
+    float F0_ior = F0_from_ior(sc_ior);
     float s = saturatef(inverse_lerp(F0_ior, 1.0, F_d));
-    vec3 F_col = mix(sc.color, vec3(1.0), s);
-    trans_w = (vec3(1.0) - F_col) * sc.f90_or_b;
+    vec3 F_col = mix(closure_get_color(sc), vec3(1.0), s);
+    trans_w = (vec3(1.0) - F_col) * closure_get_f90_or_b(sc);
   }
   else if (sc_fresnel == VK_FRESNEL_DIELECTRIC) {
-    float F = mnee_fresnel_dielectric(cosHI, sc.ior);
+    float F = mnee_fresnel_dielectric(cosHI, sc_ior);
     trans_w = vec3(1.0 - F);
   }
   else {
-    if (mnee_fresnel_dielectric(cosHI, sc.ior) >= 1.0) {
+    if (mnee_fresnel_dielectric(cosHI, sc_ior) >= 1.0) {
       trans_w = vec3(0.0);
     }
   }
@@ -878,14 +880,16 @@ void main()
             }
 
             if (phase == 0) {
-              float eta = sd_v.backfacing ? (1.0 / max(sc_ref.ior, 1e-5)) : sc_ref.ior;
+              float sc_ref_ior = closure_get_ior(sc_ref);
+              vec2 sc_ref_rxy = closure_get_roughness_xy(sc_ref);
+              float eta = sd_v.backfacing ? (1.0 / max(sc_ref_ior, 1e-5)) : sc_ref_ior;
               vec2 h = vec2(0.0);
-              if (sc_ref.roughness > 0.0 && sc_ref.alpha_y > 0.0) {
+              if (sc_ref_rxy.x > 0.0 && sc_ref_rxy.y > 0.0) {
                 vec2 bsdf_uv = path_rng_2D(
                     rng_pixel, sample_idx, rng_offset + uint(PRNG_SURFACE_BSDF));
                 h = mnee_sample_bsdf_dh(closure_get_type(sc_ref),
-                                        sc_ref.roughness,
-                                        sc_ref.alpha_y,
+                                        sc_ref_rxy.x,
+                                        sc_ref_rxy.y,
                                         bsdf_uv.x,
                                         bsdf_uv.y);
               }

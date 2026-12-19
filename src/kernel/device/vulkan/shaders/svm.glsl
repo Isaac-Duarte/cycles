@@ -23,7 +23,7 @@ const uint SVM_INPUT_STACK_OFFSET_MASK = 0x7FC00000u;
 /* Transposed workgroup shared SVM stack: [slot][lane] eliminates 32-way bank
  * conflicts and specializes depth via SPEC_SVM_STACK_SIZE (e.g. 32 slots = 8 KiB,
  * doubling AGX3c occupancy). All shaders including svm.glsl must use local_size_x = 64. */
-shared float s_svm_stack[SPEC_SVM_STACK_SIZE][64];
+shared float s_svm_stack[SPEC_SVM_STACK_SIZE][32];
 
 const uint NODE_END = 0u;
 const uint NODE_SHADER_JUMP = 1u;
@@ -210,26 +210,88 @@ const uint VK_FRESNEL_DIELECTRIC = 1u;
 const uint VK_FRESNEL_GEN_SCHLICK = 2u;
 const uint VK_FRESNEL_F82 = 3u;
 
+/* Octahedral unit-vector packing into snorm2x16 (0x80008000u sentinel = zero vector). */
+uint vk_oct_pack_unit(vec3 v)
+{
+  if (dot(v, v) < 1e-12) {
+    return 0x80008000u;
+  }
+  vec2 p = v.xy / max(abs(v.x) + abs(v.y) + abs(v.z), 1e-12);
+  if (v.z < 0.0) {
+    vec2 s = vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    p = (1.0 - abs(p.yx)) * s;
+  }
+  return packSnorm2x16(p);
+}
+
+vec3 vk_oct_unpack_unit(uint bits)
+{
+  if (bits == 0x80008000u) {
+    return vec3(0.0);
+  }
+  vec2 p = unpackSnorm2x16(bits);
+  vec3 v = vec3(p.x, p.y, 1.0 - abs(p.x) - abs(p.y));
+  if (v.z < 0.0) {
+    vec2 s = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+    v.xy = (1.0 - abs(v.yx)) * s;
+  }
+  return normalize(v);
+}
+
+/* Compact 52-byte BSDF closure (fp32 weight/N/sample_weight, fp16 color/f90/roughness/ior,
+ * snorm2x16 octahedral tangent) to keep private TPS scratch <= 416 B even at 8 closures. */
 struct VkClosure {
-  uint type_fresnel; /* low 16 bits: VK_BSDF_* type; high 16 bits: fresnel/sss type */
-  vec3 weight;
-  vec3 color;     /* Oren-Nayar albedo / F0 / reflection tint */
-  vec3 f90_or_b;  /* F90 / F82 B term / transmission tint for glass / BSSRDF radius */
-  vec3 N;
-  vec3 T;         /* Tangent (anisotropic microfacet or sheen LTC) */
-  float roughness; /* raw roughness for Oren-Nayar / alpha_x for Microfacet / transformA for Sheen */
-  float alpha_y;   /* alpha_y for Microfacet / transformB for Sheen */
-  float ior;
-  float sample_weight;
+  uint type_fresnel_ior; /* bits 0..7: VK_BSDF_*; 8..15: fresnel/sss; 16..31: fp16 ior */
+  vec3 weight;           /* fp32 HDR closure weight */
+  vec3 N;                /* fp32 shading normal */
+  float sample_weight;   /* fp32 closure sampling weight */
+  uvec4 packed_cf;       /* .x: color.xy, .y: color.z|f90.x, .z: f90.yz, .w: roughness|alpha_y */
+  uint packed_T;         /* octahedral snorm2x16 unit tangent */
 };
 
 uint closure_get_type(VkClosure sc)
 {
-  return sc.type_fresnel & 0xFFFFu;
+  return sc.type_fresnel_ior & 0xFFu;
 }
 uint closure_get_fresnel_type(VkClosure sc)
 {
-  return sc.type_fresnel >> 16u;
+  return (sc.type_fresnel_ior >> 8u) & 0xFFu;
+}
+float closure_get_ior(VkClosure sc)
+{
+  return unpackHalf2x16(sc.type_fresnel_ior >> 16u).x;
+}
+vec3 closure_get_color(VkClosure sc)
+{
+  vec2 xy = unpackHalf2x16(sc.packed_cf.x);
+  vec2 z0 = unpackHalf2x16(sc.packed_cf.y);
+  return vec3(xy.x, xy.y, z0.x);
+}
+vec3 closure_get_f90_or_b(VkClosure sc)
+{
+  vec2 z0 = unpackHalf2x16(sc.packed_cf.y);
+  vec2 yz = unpackHalf2x16(sc.packed_cf.z);
+  return vec3(z0.y, yz.x, yz.y);
+}
+vec2 closure_get_roughness_xy(VkClosure sc)
+{
+  return unpackHalf2x16(sc.packed_cf.w);
+}
+float closure_get_roughness(VkClosure sc)
+{
+  return unpackHalf2x16(sc.packed_cf.w).x;
+}
+float closure_get_alpha_y(VkClosure sc)
+{
+  return unpackHalf2x16(sc.packed_cf.w).y;
+}
+void closure_set_roughness_xy(inout VkClosure sc, float rx, float ry)
+{
+  sc.packed_cf.w = packHalf2x16(vec2(rx, ry));
+}
+vec3 closure_get_T(VkClosure sc)
+{
+  return vk_oct_unpack_unit(sc.packed_T);
 }
 
 struct VkShaderData {
@@ -1141,16 +1203,16 @@ void svm_add_closure_ext(uint type,
   }
   if (g_svm_num_closures < int(SPEC_MAX_CLOSURES)) {
     int idx = g_svm_num_closures++;
-    g_svm_closures[idx].type_fresnel = (type & 0xFFFFu) | ((fresnel_type & 0xFFFFu) << 16u);
+    g_svm_closures[idx].type_fresnel_ior = (type & 0xFFu) | ((fresnel_type & 0xFFu) << 8u) |
+                                           (uint(float_to_half_u16(ior)) << 16u);
     g_svm_closures[idx].weight = weight;
-    g_svm_closures[idx].color = color;
-    g_svm_closures[idx].f90_or_b = f90_or_b;
     g_svm_closures[idx].N = N;
-    g_svm_closures[idx].T = T;
-    g_svm_closures[idx].roughness = roughness;
-    g_svm_closures[idx].alpha_y = alpha_y;
-    g_svm_closures[idx].ior = ior;
     g_svm_closures[idx].sample_weight = sample_weight;
+    g_svm_closures[idx].packed_cf = uvec4(packHalf2x16(color.xy),
+                                          packHalf2x16(vec2(color.z, f90_or_b.x)),
+                                          packHalf2x16(f90_or_b.yz),
+                                          packHalf2x16(vec2(roughness, alpha_y)));
+    g_svm_closures[idx].packed_T = vk_oct_pack_unit(T);
   }
 }
 
