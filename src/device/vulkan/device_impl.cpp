@@ -539,6 +539,34 @@ void VulkanDevice::mem_copy_from(
   }
 }
 
+void VulkanDevice::mem_or_from_device(device_memory &mem)
+{
+  const size_t size = mem.memory_size();
+  if (size == 0 || !mem.host_pointer || !mem.device_pointer) {
+    return;
+  }
+
+  VulkanMem vk_mem;
+  if (!find_mem(mem.device_pointer, vk_mem)) {
+    return;
+  }
+
+  uint8_t *dst = static_cast<uint8_t *>(mem.host_pointer);
+  const uint8_t *src = static_cast<const uint8_t *>(vk_mem.mapped);
+  for (size_t i = 0; i < size; i++) {
+    dst[i] |= src[i];
+  }
+}
+
+void VulkanDevice::set_film_convert(const KernelFilmConvert &kfc)
+{
+  if (!params_mapped_) {
+    return;
+  }
+  static_assert(sizeof(VulkanFilmConvert) == sizeof(KernelFilmConvert));
+  memcpy(&params_mapped_->film_convert, &kfc, sizeof(VulkanFilmConvert));
+}
+
 void VulkanDevice::mem_zero(device_memory &mem)
 {
   if (!mem.device_pointer) {
@@ -680,6 +708,127 @@ void VulkanDevice::unpack_kernel_data(const KernelData &kd)
   dst.integrator.filter_closures = kd.integrator.filter_closures;
   dst.integrator.pixel_jitter_x = kd.integrator.pixel_jitter.x;
   dst.integrator.pixel_jitter_y = kd.integrator.pixel_jitter.y;
+
+  /* Wave 4+ extended KernelData fields (append-only block at offset 2144). */
+  VulkanKernelDataExt &ext = params_mapped_->data_ext;
+  memset(&ext, 0, sizeof(ext));
+
+  /* KernelTables */
+  ext.tables.filter_table_offset = kd.tables.filter_table_offset;
+  ext.tables.ggx_E = kd.tables.ggx_E;
+  ext.tables.ggx_Eavg = kd.tables.ggx_Eavg;
+  ext.tables.ggx_glass_E = kd.tables.ggx_glass_E;
+  ext.tables.ggx_glass_Eavg = kd.tables.ggx_glass_Eavg;
+  ext.tables.ggx_glass_inv_E = kd.tables.ggx_glass_inv_E;
+  ext.tables.ggx_glass_inv_Eavg = kd.tables.ggx_glass_inv_Eavg;
+  ext.tables.sheen_ltc = kd.tables.sheen_ltc;
+  ext.tables.ggx_gen_schlick_ior_s = kd.tables.ggx_gen_schlick_ior_s;
+  ext.tables.ggx_gen_schlick_s = kd.tables.ggx_gen_schlick_s;
+  ext.tables.thin_film_table = kd.tables.thin_film_table;
+
+  /* CameraExt */
+  ext.cam.use_dof_or_motion_blur = kd.cam.use_dof_or_motion_blur;
+  ext.cam.num_motion_steps = kd.cam.num_motion_steps;
+  ext.cam.have_perspective_motion = kd.cam.have_perspective_motion;
+  ext.cam.shutter_table_offset = kd.cam.shutter_table_offset;
+  ext.cam.panorama_type = kd.cam.panorama_type;
+  ext.cam.rolling_shutter_type = kd.cam.rolling_shutter_type;
+  ext.cam.motion_position = kd.cam.motion_position;
+  ext.cam.fisheye_fov = kd.cam.fisheye_fov;
+  ext.cam.fisheye_lens = kd.cam.fisheye_lens;
+  ext.cam.fisheye_lens_polynomial_bias = kd.cam.fisheye_lens_polynomial_bias;
+  ext.cam.rolling_shutter_duration = kd.cam.rolling_shutter_duration;
+  memcpy(ext.cam.equirectangular_range, &kd.cam.equirectangular_range, sizeof(ext.cam.equirectangular_range));
+  memcpy(ext.cam.fisheye_lens_polynomial_coefficients,
+         &kd.cam.fisheye_lens_polynomial_coefficients,
+         sizeof(ext.cam.fisheye_lens_polynomial_coefficients));
+  memcpy(ext.cam.central_cylindrical_range,
+         &kd.cam.central_cylindrical_range,
+         sizeof(ext.cam.central_cylindrical_range));
+  ext.cam.interocular_offset = kd.cam.interocular_offset;
+  ext.cam.convergence_distance = kd.cam.convergence_distance;
+  ext.cam.pole_merge_angle_from = kd.cam.pole_merge_angle_from;
+  ext.cam.pole_merge_angle_to = kd.cam.pole_merge_angle_to;
+  memcpy(ext.cam.ndctoworld, &kd.cam.ndctoworld, sizeof(ext.cam.ndctoworld));
+  memcpy(ext.cam.worldtoscreen, &kd.cam.worldtoscreen, sizeof(ext.cam.worldtoscreen));
+  memcpy(ext.cam.worldtondc, &kd.cam.worldtondc, sizeof(ext.cam.worldtondc));
+  memcpy(ext.cam.perspective_pre, &kd.cam.perspective_pre, sizeof(ext.cam.perspective_pre));
+  memcpy(ext.cam.perspective_post, &kd.cam.perspective_post, sizeof(ext.cam.perspective_post));
+
+  /* IntegratorExt */
+  ext.integrator.ao_bounces = kd.integrator.ao_bounces;
+  ext.integrator.ao_bounces_distance = kd.integrator.ao_bounces_distance;
+  ext.integrator.ao_bounces_factor = kd.integrator.ao_bounces_factor;
+  ext.integrator.ao_additive_factor = kd.integrator.ao_additive_factor;
+  ext.integrator.differential_widen_scale = kd.integrator.differential_widen_scale;
+  ext.integrator.use_caustics = kd.integrator.use_caustics;
+  ext.integrator.blue_noise_sequence_length = kd.integrator.blue_noise_sequence_length;
+  ext.integrator.use_volumes = kd.integrator.use_volumes;
+  ext.integrator.volume_ray_marching = kd.integrator.volume_ray_marching;
+  ext.integrator.volume_max_steps = kd.integrator.volume_max_steps;
+  ext.integrator.has_shadow_catcher = kd.integrator.has_shadow_catcher;
+  ext.integrator.direct_light_sampling_type = kd.integrator.direct_light_sampling_type;
+  ext.integrator.background_map_dD = kd.background.map_dD;
+  ext.integrator.bvh_curve_subdivisions = kd.bvh.curve_subdivisions;
+  ext.integrator.bvh_use_hwrt = 0;
+  ext.integrator.volume_stack_size = kd.volume_stack_size;
+
+  /* FilmExt */
+  memcpy(ext.film.rec709_to_r, &kd.film.rec709_to_r, sizeof(ext.film.rec709_to_r));
+  memcpy(ext.film.rec709_to_g, &kd.film.rec709_to_g, sizeof(ext.film.rec709_to_g));
+  memcpy(ext.film.rec709_to_b, &kd.film.rec709_to_b, sizeof(ext.film.rec709_to_b));
+  memcpy(ext.film.white_xyz, &kd.film.white_xyz, sizeof(ext.film.white_xyz));
+  ext.film.pass_roughness = kd.film.pass_roughness;
+  ext.film.pass_motion = kd.film.pass_motion;
+  ext.film.pass_motion_weight = kd.film.pass_motion_weight;
+  ext.film.pass_object_id = kd.film.pass_object_id;
+  ext.film.pass_material_id = kd.film.pass_material_id;
+  ext.film.pass_glossy_color = kd.film.pass_glossy_color;
+  ext.film.pass_transmission_color = kd.film.pass_transmission_color;
+  ext.film.pass_diffuse_direct = kd.film.pass_diffuse_direct;
+  ext.film.pass_diffuse_indirect = kd.film.pass_diffuse_indirect;
+  ext.film.pass_glossy_direct = kd.film.pass_glossy_direct;
+  ext.film.pass_glossy_indirect = kd.film.pass_glossy_indirect;
+  ext.film.pass_transmission_direct = kd.film.pass_transmission_direct;
+  ext.film.pass_transmission_indirect = kd.film.pass_transmission_indirect;
+  ext.film.pass_volume_direct = kd.film.pass_volume_direct;
+  ext.film.pass_volume_indirect = kd.film.pass_volume_indirect;
+  ext.film.pass_volume_scatter = kd.film.pass_volume_scatter;
+  ext.film.pass_volume_transmit = kd.film.pass_volume_transmit;
+  ext.film.pass_volume_majorant = kd.film.pass_volume_majorant;
+  ext.film.pass_volume_majorant_sample_count = kd.film.pass_volume_majorant_sample_count;
+  ext.film.pass_ao = kd.film.pass_ao;
+  ext.film.pass_mist = kd.film.pass_mist;
+  ext.film.mist_start = kd.film.mist_start;
+  ext.film.mist_inv_depth = kd.film.mist_inv_depth;
+  ext.film.mist_falloff = kd.film.mist_falloff;
+  ext.film.pass_aov_color = kd.film.pass_aov_color;
+  ext.film.pass_aov_value = kd.film.pass_aov_value;
+  ext.film.pass_lightgroup = kd.film.pass_lightgroup;
+  ext.film.pass_shadow_catcher = kd.film.pass_shadow_catcher;
+  ext.film.pass_shadow_catcher_sample_count = kd.film.pass_shadow_catcher_sample_count;
+  ext.film.pass_shadow_catcher_matte = kd.film.pass_shadow_catcher_matte;
+  ext.film.pass_denoising_albedo = kd.film.pass_denoising_albedo;
+  ext.film.pass_denoising_normal = kd.film.pass_denoising_normal;
+  ext.film.pass_denoising_roughness = kd.film.pass_denoising_roughness;
+  ext.film.pass_denoising_depth = kd.film.pass_denoising_depth;
+  ext.film.pass_cryptomatte = kd.film.pass_cryptomatte;
+  ext.film.cryptomatte_passes = kd.film.cryptomatte_passes;
+  ext.film.cryptomatte_depth = kd.film.cryptomatte_depth;
+  ext.film.denoising_pass_flag = kd.film.denoising_pass_flag;
+  ext.film.use_approximate_shadow_catcher = kd.film.use_approximate_shadow_catcher;
+
+  /* SceneExt */
+  ext.scene.scene_time = kd.scene_time.time;
+  ext.scene.scene_frame = kd.scene_time.frame;
+  ext.scene.bake_use = kd.bake.use;
+  ext.scene.bake_object_index = kd.bake.object_index;
+  ext.scene.bake_tri_offset = kd.bake.tri_offset;
+  ext.scene.bake_use_camera = kd.bake.use_camera;
+  ext.scene.image_mip_bias = kd.image.mip_bias;
+  for (uint32_t i = 0; i < VULKAN_LIGHT_LINK_SET_MAX; i++) {
+    ext.scene.light_link_sets[i] = kd.light_link_sets[i].light_tree_root;
+  }
 }
 
 void VulkanDevice::unpack_integrator_state(const IntegratorStateGPU &st)
@@ -784,6 +933,40 @@ void VulkanDevice::unpack_integrator_state(const IntegratorStateGPU &st)
   dst.next_main_path_index = ptr_to_u64(st.next_main_path_index);
   dst.sort_partition_key_offsets = ptr_to_u64(st.sort_partition_key_offsets);
   dst.sort_partition_divisor = st.sort_partition_divisor;
+
+  /* Wave 4+ extended IntegratorStateGPU SoA fields (append-only block at offset 3200). */
+  VulkanIntegratorStateExt &ext = params_mapped_->state_ext;
+  memset(&ext, 0, sizeof(ext));
+
+  ext.path_portal_bounce = ptr_to_u64(st.path.portal_bounce);
+  ext.path_mnee_shadow_state = ptr_to_u64(st.path.mnee_shadow_state);
+  ext.path_mis_ray_object = ptr_to_u64(st.path.mis_ray_object);
+  ext.path_pass_diffuse_weight = ptr_to_u64(st.path.pass_diffuse_weight);
+  ext.path_pass_glossy_weight = ptr_to_u64(st.path.pass_glossy_weight);
+  ext.path_denoising_feature_throughput = ptr_to_u64(st.path.denoising_feature_throughput);
+
+#  ifndef __INTEGRATOR_GPU_PACKED_STATE__
+  ext.subsurface_radius = ptr_to_u64(st.subsurface.radius);
+  ext.subsurface_N = ptr_to_u64(st.subsurface.N);
+  ext.subsurface_albedo = ptr_to_u64(st.subsurface.albedo);
+  ext.subsurface_anisotropy = ptr_to_u64(st.subsurface.anisotropy);
+#  endif
+
+  for (uint32_t i = 0; i < VULKAN_MAX_VOLUME_STACK_SIZE; i++) {
+    ext.volume_stack_object[i] = ptr_to_u64(st.volume_stack[i].object);
+    ext.volume_stack_shader[i] = ptr_to_u64(st.volume_stack[i].shader);
+    ext.shadow_volume_stack_object[i] = ptr_to_u64(st.shadow_volume_stack[i].object);
+    ext.shadow_volume_stack_shader[i] = ptr_to_u64(st.shadow_volume_stack[i].shader);
+  }
+
+  ext.shadow_path_portal_bounce = ptr_to_u64(st.shadow_path.portal_bounce);
+  ext.shadow_path_unshadowed_throughput = ptr_to_u64(st.shadow_path.unshadowed_throughput);
+  ext.shadow_path_pass_diffuse_weight = ptr_to_u64(st.shadow_path.pass_diffuse_weight);
+  ext.shadow_path_pass_glossy_weight = ptr_to_u64(st.shadow_path.pass_glossy_weight);
+
+  ext.shadow_link_dedicated_light_weight = ptr_to_u64(st.shadow_link.dedicated_light_weight);
+  ext.shadow_link_last_isect_prim = ptr_to_u64(st.shadow_link.last_isect_prim);
+  ext.shadow_link_last_isect_object = ptr_to_u64(st.shadow_link.last_isect_object);
 }
 
 void VulkanDevice::const_copy_to(const char *name, void *host, const size_t size)

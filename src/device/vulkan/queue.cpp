@@ -241,6 +241,16 @@ bool VulkanDeviceQueue::enqueue(const DeviceKernel kernel,
         push.args[i] = static_cast<uint64_t>(val);
         break;
       }
+      case DeviceKernelArguments::KERNEL_FILM_CONVERT: {
+        if (has_commands_) {
+          if (!synchronize()) {
+            return false;
+          }
+        }
+        vk_device_->set_film_convert(*static_cast<const KernelFilmConvert *>(args.values[i]));
+        push.args[i] = vk_device_->params_bda() + offsetof(VulkanKernelParams, film_convert);
+        break;
+      }
       default:
         vk_device_->set_error(string_printf("Vulkan: Unsupported argument type %d for kernel %s.",
                                             static_cast<int>(args.types[i]),

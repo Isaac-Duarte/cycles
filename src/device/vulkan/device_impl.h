@@ -45,6 +45,7 @@ class VulkanDevice : public Device {
   void mem_move_to_host(device_memory &mem) override;
   void mem_copy_from(
       device_memory &mem, const size_t y, size_t w, const size_t h, size_t elem) override;
+  void mem_or_from_device(device_memory &mem) override;
   void mem_zero(device_memory &mem) override;
   void mem_free(device_memory &mem) override;
 
@@ -83,6 +84,7 @@ class VulkanDevice : public Device {
   void get_device_memory_info(size_t &total, size_t &free) const;
   bool find_mem(device_ptr ptr, VulkanMem &out_mem) const;
   void global_alloc(device_memory &mem);
+  void set_film_convert(const KernelFilmConvert &kfc);
 
   /* Queue submission mutex (a single VulkanDevice may have short-lived queues). */
   thread_mutex queue_mutex;
