@@ -419,4 +419,111 @@ vec3 surface_ray_offset(int object, int prim, vec3 ray_P, vec3 ray_D, vec3 Ng)
   return ray_offset(ray_P, Ng);
 }
 
+/* Shadow terminator geometry offset (src/kernel/light/sample.h:168-256) */
+vec3 shadow_ray_smooth_surface_offset(int object,
+                                      int prim,
+                                      float su,
+                                      float sv,
+                                      uint object_flag,
+                                      vec3 Ng)
+{
+  if (params.arrays.attributes_normal == 0ul) {
+    return vec3(0.0);
+  }
+  KernelObject kobj = ObjectBuf(params.arrays.objects).v[object];
+  uvec3 vidx = Uvec3Buf(params.arrays.tri_vindex).v[prim];
+  Vec3Buf verts = Vec3Buf(params.arrays.tri_verts);
+  vec3 V0 = verts.v[kobj.position_offset + int(vidx.x)];
+  vec3 V1 = verts.v[kobj.position_offset + int(vidx.y)];
+  vec3 V2 = verts.v[kobj.position_offset + int(vidx.z)];
+
+  int i0, i1, i2;
+  if ((object_flag & SD_OBJECT_HAS_CORNER_NORMALS) != 0u) {
+    i0 = prim * 3 + 0;
+    i1 = prim * 3 + 1;
+    i2 = prim * 3 + 2;
+  }
+  else {
+    i0 = int(vidx.x);
+    i1 = int(vidx.y);
+    i2 = int(vidx.z);
+  }
+  U32Buf norms = U32Buf(params.arrays.attributes_normal);
+  vec3 N0 = decode_packed_normal(norms.v[kobj.normal_offset + i0]);
+  vec3 N1 = decode_packed_normal(norms.v[kobj.normal_offset + i1]);
+  vec3 N2 = decode_packed_normal(norms.v[kobj.normal_offset + i2]);
+
+  float u = 1.0 - su - sv;
+  float v = su;
+  float w = sv;
+  vec3 P = V0 * u + V1 * v + V2 * w;
+  vec3 n = N0 * u + N1 * v + N2 * w;
+
+  if ((object_flag & SD_OBJECT_TRANSFORM_APPLIED) == 0u) {
+    n = transform_direction(kobj.tfm[0], kobj.tfm[1], kobj.tfm[2], n);
+  }
+
+  float a = dot(N2 - N0, V0 - V2);
+  float b = dot(N2 - N1, V1 - V2);
+  float c = dot(N1 - N0, V1 - V0);
+  float h = a * u * (u - 1.0) + (a + b + c) * u * v + b * v * (v - 1.0);
+
+  if (dot(n, Ng) > 0.0) {
+    float h0 = max(max(dot(V1 - V0, N0), dot(V2 - V0, N0)), 0.0);
+    float h1 = max(max(dot(V0 - V1, N1), dot(V2 - V1, N1)), 0.0);
+    float h2 = max(max(dot(V0 - V2, N2), dot(V1 - V2, N2)), 0.0);
+    h0 = max(dot(V0 - P, N0) + h0, 0.0);
+    h1 = max(dot(V1 - P, N1) + h1, 0.0);
+    h2 = max(dot(V2 - P, N2) + h2, 0.0);
+    h = max(min(min(h0, h1), h2), h * 0.5);
+  }
+  else {
+    float h0 = max(max(dot(V0 - V1, N0), dot(V0 - V2, N0)), 0.0);
+    float h1 = max(max(dot(V1 - V0, N1), dot(V1 - V2, N1)), 0.0);
+    float h2 = max(max(dot(V2 - V0, N2), dot(V2 - V1, N2)), 0.0);
+    h0 = max(dot(P - V0, N0) + h0, 0.0);
+    h1 = max(dot(P - V1, N1) + h1, 0.0);
+    h2 = max(dot(P - V2, N2) + h2, 0.0);
+    h = min(-min(min(h0, h1), h2), h * 0.5);
+  }
+  return n * h;
+}
+
+vec3 shadow_ray_offset_terminator(int object,
+                                  int prim,
+                                  int shader,
+                                  uint object_flag,
+                                  float su,
+                                  float sv,
+                                  vec3 P,
+                                  vec3 N,
+                                  vec3 Ng,
+                                  vec3 L,
+                                  out bool skip_self)
+{
+  skip_self = true;
+  if ((uint(shader) & SHADER_SMOOTH_NORMAL) == 0u) {
+    return P;
+  }
+  float offset_cutoff = ObjectBuf(params.arrays.objects).v[object].shadow_terminator_geometry_offset;
+  if (offset_cutoff <= 0.0) {
+    return P;
+  }
+  float NL = dot(N, L);
+  bool transmit = (NL < 0.0);
+  if (NL < 0.0) {
+    NL = -NL;
+  }
+  vec3 eff_Ng = transmit ? -Ng : Ng;
+  float NgL = dot(eff_Ng, L);
+  float offset_amount = (NL < offset_cutoff) ?
+                            clamp(2.0 - (NgL + NL) / offset_cutoff, 0.0, 1.0) :
+                            clamp(1.0 - NgL / offset_cutoff, 0.0, 1.0);
+  if (offset_amount > 0.0) {
+    P += shadow_ray_smooth_surface_offset(object, prim, su, sv, object_flag, eff_Ng) * offset_amount;
+    skip_self = (NgL > 0.0);
+  }
+  return P;
+}
+
 #endif /* VULKAN_SHADERS_BVH2_GLSL */

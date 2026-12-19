@@ -25,200 +25,625 @@ struct VkLightSample {
 };
 
 /* --------------------------------------------------------------------
- * Light Tree Sampling & Exact Matching MIS PDF
+ * Helpers for Local Triangle Vertices & Spot Light Transform
  */
 
-bool light_tree_sample_emitter(float rand,
-                               out int emitter_id,
-                               out int mesh_object,
-                               out float pdf_selection)
+void triangle_local_vertices(int object, int prim, out vec3 v0, out vec3 v1, out vec3 v2)
 {
-  emitter_id = -1;
-  mesh_object = OBJECT_NONE;
-  pdf_selection = 1.0;
+  int pos_off = ObjectBuf(params.arrays.objects).v[object].position_offset;
+  uvec3 vidx = Uvec3Buf(params.arrays.tri_vindex).v[prim];
+  Vec3Buf verts = Vec3Buf(params.arrays.tri_verts);
+  v0 = verts.v[pos_off + int(vidx.x)];
+  v1 = verts.v[pos_off + int(vidx.y)];
+  v2 = verts.v[pos_off + int(vidx.z)];
+}
+
+vec3 spot_light_to_local(KernelLight kl, vec3 ray)
+{
+  KernelObject kobj = ObjectBuf(params.arrays.objects).v[kl.object_id];
+  vec3 tr = safe_normalize(transform_direction(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], ray));
+  tr.z = -tr.z;
+  return tr;
+}
+
+float spot_light_attenuation(KernelLight kl, vec3 local_ray)
+{
+  return smoothstepf((local_ray.z - kl.u[5]) * kl.u[7]);
+}
+
+/* --------------------------------------------------------------------
+ * Light Tree Importance & Sampling (matches src/kernel/light/tree.h)
+ */
+
+float light_tree_cos_bound_subtended_angle(vec3 bmin, vec3 bmax, vec3 c_pos, vec3 P)
+{
+  vec3 dp = P - c_pos;
+  vec3 dr = bmax - c_pos;
+  float d2 = dot(dp, dp);
+  float r2 = dot(dr, dr);
+  return (d2 <= r2) ? -1.0 : safe_sqrtf(1.0 - r2 / d2);
+}
+
+void light_tree_to_local_space(int object_id, inout vec3 P, inout vec3 N)
+{
+  uint obj_flag = U32Buf(params.arrays.object_flag).v[object_id];
+  if ((obj_flag & SD_OBJECT_TRANSFORM_APPLIED) == 0u) {
+    KernelObject kobj = ObjectBuf(params.arrays.objects).v[object_id];
+    P = transform_point(kobj.itfm[0], kobj.itfm[1], kobj.itfm[2], P);
+    if (!is_zero_v3(N)) {
+      N = safe_normalize(transform_direction_transposed(kobj.tfm[0], kobj.tfm[1], kobj.tfm[2], N));
+    }
+  }
+}
+
+void light_tree_importance(vec3 N,
+                           bool has_transmission,
+                           vec3 point_to_centroid,
+                           float cos_theta_u,
+                           vec3 bcone_axis,
+                           float bcone_theta_o,
+                           float bcone_theta_e,
+                           float max_dist,
+                           float min_dist,
+                           float energy,
+                           out float max_imp,
+                           out float min_imp)
+{
+  max_imp = 0.0;
+  min_imp = 0.0;
+  if (energy <= 0.0 || min_dist <= 0.0) {
+    return;
+  }
+
+  float sin_theta_u = sin_from_cos(cos_theta_u);
+  float cos_theta_i = has_transmission ? abs(dot(point_to_centroid, N)) :
+                                         dot(point_to_centroid, N);
+  float sin_theta_i = sin_from_cos(cos_theta_i);
+
+  float cos_min_inc = (cos_theta_i >= cos_theta_u) ?
+                          1.0 :
+                          (cos_theta_i * cos_theta_u + sin_theta_i * sin_theta_u);
+  if (!has_transmission && cos_min_inc < 0.0) {
+    return;
+  }
+  float cos_max_inc = max(cos_theta_i * cos_theta_u - sin_theta_i * sin_theta_u, 0.0);
+
+  float cos_theta = dot(bcone_axis, -point_to_centroid);
+  float sin_theta = sin_from_cos(cos_theta);
+  float cos_theta_minus_u = cos_theta * cos_theta_u + sin_theta * sin_theta_u;
+  float cos_theta_o = cos(bcone_theta_o);
+  float sin_theta_o = sin(bcone_theta_o);
+
+  float cos_min_out;
+  if ((cos_theta >= cos_theta_u) || (cos_theta_minus_u >= cos_theta_o)) {
+    cos_min_out = 1.0;
+  }
+  else if ((bcone_theta_o + bcone_theta_e > M_PI_F) ||
+           (cos_theta_minus_u > cos(bcone_theta_o + bcone_theta_e)))
+  {
+    float sin_theta_minus_u = sin_from_cos(cos_theta_minus_u);
+    cos_min_out = cos_theta_minus_u * cos_theta_o + sin_theta_minus_u * sin_theta_o;
+  }
+  else {
+    return;
+  }
+
+  max_imp = abs(cos_min_inc * energy * cos_min_out / (min_dist * min_dist));
+
+  float cos_theta_plus_u = cos_theta * cos_theta_u - sin_theta * sin_theta_u;
+  if (bcone_theta_e - bcone_theta_o >= 0.0 && cos_theta >= 0.0 && cos_theta_u >= 0.0 &&
+      cos_theta_plus_u >= cos(bcone_theta_e - bcone_theta_o) && max_dist > 0.0)
+  {
+    float sin_theta_plus_u = sin_from_cos(cos_theta_plus_u);
+    float cos_max_out = cos_theta_plus_u * cos_theta_o - sin_theta_plus_u * sin_theta_o;
+    min_imp = abs(cos_max_inc * energy * cos_max_out / (max_dist * max_dist));
+  }
+}
+
+void light_tree_node_importance(vec3 P,
+                                vec3 N,
+                                bool has_transmission,
+                                KernelLightTreeNode knode,
+                                out float max_imp,
+                                out float min_imp)
+{
+  max_imp = 0.0;
+  min_imp = 0.0;
+  vec3 pt_to_c;
+  float cos_theta_u;
+  float dist;
+
+  if (uint(knode.type) == LIGHT_TREE_DISTANT) {
+    pt_to_c = -knode.bcone_axis;
+    cos_theta_u = cos(knode.bcone_theta_o + knode.bcone_theta_e);
+    dist = 1.0;
+  }
+  else {
+    vec3 c_pos = 0.5 * (knode.bbox_min + knode.bbox_max);
+    vec3 extent = knode.bbox_max - c_pos;
+    if (!has_transmission && (dot(N, c_pos - P) + dot(abs(N), abs(extent)) <= 0.0)) {
+      return;
+    }
+    pt_to_c = safe_normalize_len(c_pos - P, dist);
+    cos_theta_u = light_tree_cos_bound_subtended_angle(knode.bbox_min, knode.bbox_max, c_pos, P);
+    dist = max(0.5 * length(c_pos - knode.bbox_max), dist);
+  }
+
+  light_tree_importance(N,
+                        has_transmission,
+                        pt_to_c,
+                        cos_theta_u,
+                        knode.bcone_axis,
+                        knode.bcone_theta_o,
+                        knode.bcone_theta_e,
+                        dist,
+                        dist,
+                        knode.energy,
+                        max_imp,
+                        min_imp);
+}
+
+void light_tree_emitter_importance(vec3 P,
+                                   vec3 N,
+                                   bool has_transmission,
+                                   int emitter_index,
+                                   out float max_imp,
+                                   out float min_imp)
+{
+  max_imp = 0.0;
+  min_imp = 0.0;
+
+  KernelLightTreeEmitter ke = LightTreeEmitterBuf(params.arrays.light_tree_emitters).v[emitter_index];
+
+  /* Mesh instance node */
+  if (ke.prim_id >= 0 && ke.object_id == OBJECT_NONE) {
+    KernelLightTreeNode knode = LightTreeNodeBuf(params.arrays.light_tree_nodes).v[ke.extra];
+    light_tree_node_importance(P, N, has_transmission, knode, max_imp, min_imp);
+    return;
+  }
+
+  float theta_o = ke.theta_o;
+  float theta_e = ke.theta_e;
+  float energy = ke.energy;
+  float cos_theta_u = -1.0;
+  vec2 dist = vec2(1.0);
+  vec3 c_pos = vec3(0.0);
+  vec3 axis = vec3(0.0, 0.0, -1.0);
+  vec3 pt_to_c = vec3(0.0);
+  bool is_visible = true;
+
+  if (ke.prim_id < 0) {
+    /* Lamp emitter */
+    KernelLight kl = LightBuf(params.arrays.lights).v[~ke.prim_id];
+    c_pos = kl.co;
+    if (kl.type == LIGHT_POINT) {
+      axis = safe_normalize(P - c_pos);
+      float min_d;
+      pt_to_c = safe_normalize_len(c_pos - P, min_d);
+      dist = vec2(min_d);
+      float rad = kl.u[3];
+      if (floatBitsToInt(kl.u[8]) != 0) {
+        if (min_d > rad) {
+          cos_theta_u = sin_from_cos(rad / min_d);
+          dist.x = min_d / max(cos_theta_u, 1e-6);
+        }
+        else {
+          cos_theta_u = -1.0;
+          dist = vec2(rad / M_SQRT2_F);
+        }
+      }
+      else {
+        float hyp = sqrt(rad * rad + min_d * min_d);
+        cos_theta_u = (hyp > 0.0) ? (min_d / hyp) : 1.0;
+        dist.x = hyp;
+      }
+      theta_o = 0.0;
+    }
+    else if (kl.type == LIGHT_SPOT) {
+      axis = vec3(kl.u[0], kl.u[1], kl.u[2]);
+      float min_d;
+      pt_to_c = safe_normalize_len(c_pos - P, min_d);
+      dist = vec2(min_d);
+      float rad = kl.u[3];
+      if (floatBitsToInt(kl.u[8]) != 0) {
+        cos_theta_u = (min_d > rad) ? sin_from_cos(rad / min_d) : -1.0;
+        dist = (min_d > rad) ? vec2(min_d / max(cos_theta_u, 1e-6), min_d) :
+                               vec2(rad / M_SQRT2_F);
+      }
+      else {
+        float hyp = sqrt(rad * rad + min_d * min_d);
+        cos_theta_u = (hyp > 0.0) ? (min_d / hyp) : 1.0;
+        dist.x = hyp;
+      }
+      float cos_min_out = cos(max(0.0, safe_acosf(dot(axis, -pt_to_c)) - safe_acosf(cos_theta_u)));
+      energy *= smoothstepf((cos_min_out - cos(theta_e)) * kl.u[7]);
+    }
+    else if (kl.type == LIGHT_AREA) {
+      axis = vec3(kl.u[8], kl.u[9], kl.u[10]);
+      float min_d;
+      pt_to_c = safe_normalize_len(c_pos - P, min_d);
+      dist = vec2(min_d);
+      cos_theta_u = 1.0;
+      vec3 eu = vec3(kl.u[0], kl.u[1], kl.u[2]) * kl.u[3];
+      vec3 ev = vec3(kl.u[4], kl.u[5], kl.u[6]) * kl.u[7];
+      for (int i = 0; i < 4; ++i) {
+        vec3 corner = (float(i & 1) - 0.5) * eu + 0.5 * float((i & 2) - 1) * ev + c_pos;
+        float dc;
+        vec3 ptc = safe_normalize_len(corner - P, dc);
+        cos_theta_u = min(cos_theta_u, dot(pt_to_c, ptc));
+        dist.x = max(dist.x, dc);
+      }
+      bool front = dot(axis, pt_to_c) < 0.0;
+      bool above = (dot(N, c_pos - P) + abs(dot(N, eu)) + abs(dot(N, ev))) > 0.0;
+      is_visible = front && above;
+    }
+    else if (kl.type == LIGHT_SUN) {
+      axis = c_pos;
+      cos_theta_u = cos(theta_e);
+      dist = vec2(1.0 / max(cos_theta_u, 1e-6), 1.0);
+      pt_to_c = -c_pos;
+    }
+    else if (kl.type == LIGHT_BACKGROUND) {
+      c_pos = vec3(0.0, 0.0, 1.0);
+      axis = vec3(0.0, 0.0, -1.0);
+      cos_theta_u = -1.0;
+      dist = vec2(1.0);
+      pt_to_c = -c_pos;
+    }
+    else {
+      return;
+    }
+  }
+  else {
+    /* Triangle emitter (in local mesh space) */
+    vec3 v0, v1, v2;
+    triangle_local_vertices(ke.object_id, ke.prim_id, v0, v1, v2);
+    c_pos = (v0 + v1 + v2) * (1.0 / 3.0);
+
+    bool front_only = (ke.extra == EMISSION_SAMPLING_FRONT);
+    bool back_only = (ke.extra == EMISSION_SAMPLING_BACK);
+    if (front_only || back_only) {
+      axis = safe_normalize(cross(v1 - v0, v2 - v0));
+      if (back_only) {
+        axis = -axis;
+      }
+      uint oflag = U32Buf(params.arrays.object_flag).v[ke.object_id];
+      if (((oflag & SD_OBJECT_TRANSFORM_APPLIED) != 0u) && ((oflag & SD_OBJECT_NEGATIVE_SCALE) != 0u))
+      {
+        axis = -axis;
+      }
+    }
+    else {
+      axis = safe_normalize(v0 - v1);
+    }
+
+    float min_d;
+    pt_to_c = safe_normalize_len(c_pos - P, min_d);
+    dist = vec2(min_d);
+    cos_theta_u = 1.0;
+    bool above = false;
+    for (int i = 0; i < 3; ++i) {
+      vec3 corner = (i == 0) ? v0 : ((i == 1) ? v1 : v2);
+      float dc;
+      vec3 ptc = safe_normalize_len(corner - P, dc);
+      cos_theta_u = min(cos_theta_u, dot(pt_to_c, ptc));
+      above = above || (dot(ptc, N) > 0.0);
+      dist.x = max(dist.x, dc);
+    }
+    bool front = (theta_o != 0.0) || (dot(axis, pt_to_c) < 0.0);
+    is_visible = front && above;
+  }
+
+  if (!(is_visible || has_transmission)) {
+    return;
+  }
+
+  light_tree_importance(
+      N, has_transmission, pt_to_c, cos_theta_u, axis, theta_o, theta_e, dist.x, dist.y, energy, max_imp, min_imp);
+}
+
+void sample_reservoir(int cur_idx,
+                      float cur_w,
+                      inout int sel_idx,
+                      inout float sel_w,
+                      inout float tot_w,
+                      inout float rand_u)
+{
+  if (!(cur_w > 0.0)) {
+    return;
+  }
+  tot_w += cur_w;
+  if (sel_idx == -1) {
+    sel_idx = cur_idx;
+    sel_w = cur_w;
+    return;
+  }
+  float thresh = cur_w / tot_w;
+  if (rand_u <= thresh) {
+    sel_idx = cur_idx;
+    sel_w = cur_w;
+    rand_u = rand_u / thresh;
+  }
+  else {
+    rand_u = (rand_u - thresh) / (1.0 - thresh);
+  }
+  rand_u = saturatef(rand_u);
+}
+
+/* Unified Light Tree traversal for both emitter sampling and selection PDF.
+ * Sharing a single inner loop guarantees only one inlined copy of
+ * light_tree_emitter_importance / light_tree_node_importance per shader. */
+bool light_tree_traverse(bool sample_mode,
+                         float rand_in,
+                         vec3 P,
+                         vec3 N,
+                         bool has_transmission,
+                         int target_object,
+                         uint target_emitter_in,
+                         out int out_emitter_id,
+                         out int out_mesh_object,
+                         out float out_pdf)
+{
+  out_emitter_id = -1;
+  out_mesh_object = OBJECT_NONE;
+  out_pdf = 1.0;
 
   if (params.arrays.light_tree_nodes == 0ul || params.arrays.light_tree_emitters == 0ul) {
+    out_pdf = 0.0;
     return false;
   }
 
   LightTreeNodeBuf nodes = LightTreeNodeBuf(params.arrays.light_tree_nodes);
   LightTreeEmitterBuf emitters = LightTreeEmitterBuf(params.arrays.light_tree_emitters);
 
+  int subtree_root = -1;
+  uint bit_trail = 0u;
+  uint target_emitter = target_emitter_in;
+  uint leaf_bit_trail = 0u;
+
+  if (!sample_mode) {
+    KernelLightTreeEmitter ke_target = emitters.v[target_emitter_in];
+    leaf_bit_trail = uint(ke_target.bit_trail);
+    bit_trail = leaf_bit_trail;
+    bool is_tri = (ke_target.prim_id >= 0 && ke_target.object_id != OBJECT_NONE);
+    if (is_tri) {
+      target_emitter = U32Buf(params.arrays.light_to_tree).v[target_object];
+      KernelLightTreeEmitter kmesh = emitters.v[target_emitter];
+      subtree_root = kmesh.extra;
+      KernelLightTreeNode kroot = nodes.v[subtree_root];
+      bit_trail = kroot.bit_trail;
+      if (uint(kroot.type) == LIGHT_TREE_INSTANCE) {
+        subtree_root = kroot.child0;
+      }
+    }
+  }
+
   int node_index = 0;
-  float u = clamp(rand, 0.0, 0.9999999);
+  float u = clamp(rand_in, 0.0, 0.9999999);
+  vec3 local_P = P;
+  vec3 local_N = N;
 
   for (int depth = 0; depth < 64; ++depth) {
     KernelLightTreeNode knode = nodes.v[node_index];
-    uint ntype = uint(knode.type);
+    bool is_leaf = (uint(knode.type) >= LIGHT_TREE_LEAF);
+    int loop_count = is_leaf ? knode.num_emitters : 2;
+    if (loop_count <= 0) {
+      out_pdf = 0.0;
+      return false;
+    }
 
-    if (ntype >= LIGHT_TREE_LEAF) {
-      int count = knode.num_emitters;
-      if (count <= 0) {
-        return false;
+    bool sample_max = false;
+    if (sample_mode && is_leaf) {
+      sample_max = (u > 0.5);
+      if (loop_count > 1) {
+        u = u * 2.0 - float(sample_max);
       }
-      int first = knode.child0;
+    }
 
-      float total_e = 0.0;
-      for (int i = 0; i < count; ++i) {
-        total_e += max(emitters.v[first + i].energy, 0.0);
+    float max_0 = 0.0;
+    float min_0 = 0.0;
+    float max_1 = 0.0;
+    float min_1 = 0.0;
+    float sel_max = 0.0;
+    float sel_min = 0.0;
+    float tot_max = 0.0;
+    float tot_min = 0.0;
+    int selected = -1;
+    int fallback_sel = -1;
+    float fallback_max = 0.0;
+    float fallback_tot = 0.0;
+    float fallback_u = u;
+    int num_pos = 0;
+
+    for (int i = 0; i < loop_count; ++i) {
+      int eval_emitter = -1;
+      KernelLightTreeNode cnode;
+      bool eval_node = false;
+      if (is_leaf) {
+        eval_emitter = knode.child0 + i;
+      }
+      else {
+        int c_idx = (i == 0) ? knode.child0 : knode.child1;
+        cnode = nodes.v[c_idx];
+        if (cnode.num_emitters == 1) {
+          eval_emitter = cnode.child0;
+        }
+        else if (cnode.num_emitters != 0) {
+          eval_node = true;
+        }
       }
 
-      int selected = first + count - 1;
-      float picked_prob = 1.0 / float(count);
-      if (total_e > 0.0) {
-        float target = u * total_e;
-        float accum = 0.0;
-        for (int i = 0; i < count; ++i) {
-          float e = max(emitters.v[first + i].energy, 0.0);
-          if (accum + e >= target && e > 0.0) {
-            selected = first + i;
-            picked_prob = e / total_e;
-            u = clamp((target - accum) / e, 0.0, 0.9999999);
-            break;
-          }
-          accum += e;
+      float imax = 0.0;
+      float imin = 0.0;
+      if (eval_emitter >= 0) {
+        light_tree_emitter_importance(local_P, local_N, has_transmission, eval_emitter, imax, imin);
+      }
+      else if (eval_node) {
+        light_tree_node_importance(local_P, local_N, has_transmission, cnode, imax, imin);
+      }
+
+      if (!is_leaf) {
+        if (i == 0) {
+          max_0 = imax;
+          min_0 = imin;
+        }
+        else {
+          max_1 = imax;
+          min_1 = imin;
         }
       }
       else {
-        int idx = min(int(u * float(count)), count - 1);
-        selected = first + idx;
-        picked_prob = 1.0 / float(count);
-        u = clamp(u * float(count) - float(idx), 0.0, 0.9999999);
-      }
-
-      pdf_selection *= picked_prob;
-
-      KernelLightTreeEmitter ke = emitters.v[selected];
-      if (ke.prim_id >= 0 && ke.object_id == OBJECT_NONE) {
-        /* Mesh instance: descend into triangle subtree */
-        mesh_object = ke.prim_id;
-        node_index = ke.extra;
-        if (uint(nodes.v[node_index].type) == LIGHT_TREE_INSTANCE) {
-          node_index = nodes.v[node_index].child0;
+        int cur = knode.child0 + i;
+        if (imax > 0.0) {
+          ++num_pos;
         }
-        continue;
+        if (sample_mode) {
+          if (sample_max) {
+            sample_reservoir(cur, imax, selected, sel_max, tot_max, u);
+            if (selected == cur) {
+              sel_min = imin;
+            }
+            tot_min += imin;
+          }
+          else {
+            sample_reservoir(cur, imin, selected, sel_min, tot_min, u);
+            if (selected == cur) {
+              sel_max = imax;
+            }
+            tot_max += imax;
+            if (imax > 0.0) {
+              float dummy_w = 0.0;
+              sample_reservoir(cur, 1.0, fallback_sel, dummy_w, fallback_tot, fallback_u);
+              if (fallback_sel == cur) {
+                fallback_max = imax;
+              }
+            }
+          }
+        }
+        else {
+          if (uint(cur) == target_emitter) {
+            sel_max = imax;
+            sel_min = imin;
+          }
+          tot_max += imax;
+          tot_min += imin;
+        }
       }
-
-      emitter_id = selected;
-      return true;
     }
 
-    /* Inner node */
-    int left_idx = knode.child0;
-    int right_idx = knode.child1;
-    float e_l = max(nodes.v[left_idx].energy, 0.0);
-    float e_r = max(nodes.v[right_idx].energy, 0.0);
-    float tot = e_l + e_r;
-    if (tot <= 0.0) {
+    if (is_leaf) {
+      if (sample_mode) {
+        if (num_pos == 0) {
+          out_pdf = 0.0;
+          return false;
+        }
+        if (tot_min == 0.0) {
+          if (sample_max) {
+            sel_min = 1.0;
+            tot_min = float(num_pos);
+          }
+          else {
+            selected = fallback_sel;
+            sel_max = fallback_max;
+            sel_min = 1.0;
+            tot_min = float(num_pos);
+          }
+        }
+        out_pdf *= 0.5 * (sel_max / tot_max + sel_min / tot_min);
+
+        KernelLightTreeEmitter ke = emitters.v[selected];
+        if (ke.prim_id >= 0 && ke.object_id == OBJECT_NONE) {
+          out_mesh_object = ke.prim_id;
+          light_tree_to_local_space(out_mesh_object, local_P, local_N);
+          node_index = ke.extra;
+          if (uint(nodes.v[node_index].type) == LIGHT_TREE_INSTANCE) {
+            node_index = nodes.v[node_index].child0;
+          }
+          continue;
+        }
+        out_emitter_id = selected;
+        return true;
+      }
+      else {
+        if (sel_max <= 0.0) {
+          out_pdf = 0.0;
+          return false;
+        }
+        out_pdf *= 0.5 * (sel_max / tot_max +
+                          ((tot_min > 0.0) ? (sel_min / tot_min) : (1.0 / float(num_pos))));
+        if (subtree_root != -1) {
+          light_tree_to_local_space(target_object, local_P, local_N);
+          node_index = subtree_root;
+          subtree_root = -1;
+          target_emitter = target_emitter_in;
+          bit_trail = leaf_bit_trail;
+          continue;
+        }
+        return true;
+      }
+    }
+
+    float tot_max_c = max_0 + max_1;
+    if (tot_max_c <= 0.0) {
+      out_pdf = 0.0;
       return false;
     }
-    float p_l = e_l / tot;
-    if (u < p_l) {
-      node_index = left_idx;
-      pdf_selection *= p_l;
-      u = (p_l > 0.0) ? clamp(u / p_l, 0.0, 0.9999999) : 0.0;
+    float tot_min_c = min_0 + min_1;
+    float p_max_c = max_0 / tot_max_c;
+    float p_min_c = (tot_min_c > 0.0) ? (min_0 / tot_min_c) :
+                                        (0.5 * (float(max_0 > 0.0) + float(max_1 == 0.0)));
+    float p_l = 0.5 * (p_max_c + p_min_c);
+
+    if (sample_mode) {
+      float discard_w = 0.0;
+      float total_p = p_l;
+      int picked_node = knode.child0;
+      sample_reservoir(knode.child1, 1.0 - p_l, picked_node, discard_w, total_p, u);
+      out_pdf *= (picked_node == knode.child0) ? p_l : (1.0 - p_l);
+      node_index = picked_node;
     }
     else {
-      node_index = right_idx;
-      float p_r = 1.0 - p_l;
-      pdf_selection *= p_r;
-      u = (p_r > 0.0) ? clamp((u - p_l) / p_r, 0.0, 0.9999999) : 0.0;
+      bit_trail >>= uint(knode.bit_skip);
+      bool go_left = (bit_trail & 1u) == 0u;
+      bit_trail >>= 1u;
+      float child_p = go_left ? p_l : (1.0 - p_l);
+      if (child_p <= 0.0) {
+        out_pdf = 0.0;
+        return false;
+      }
+      out_pdf *= child_p;
+      node_index = go_left ? knode.child0 : knode.child1;
     }
   }
+
+  out_pdf = 0.0;
   return false;
 }
 
-float light_tree_selection_pdf(int object_emitter, uint index_emitter)
+bool light_tree_sample_emitter(float rand,
+                               vec3 P,
+                               vec3 N,
+                               bool has_transmission,
+                               out int emitter_id,
+                               out int mesh_object,
+                               out float pdf_selection)
 {
-  if (params.arrays.light_tree_nodes == 0ul || params.arrays.light_tree_emitters == 0ul) {
-    return 0.0;
-  }
+  return light_tree_traverse(
+      true, rand, P, N, has_transmission, OBJECT_NONE, 0u, emitter_id, mesh_object, pdf_selection);
+}
 
-  LightTreeNodeBuf nodes = LightTreeNodeBuf(params.arrays.light_tree_nodes);
-  LightTreeEmitterBuf emitters = LightTreeEmitterBuf(params.arrays.light_tree_emitters);
-  KernelLightTreeEmitter ke = emitters.v[index_emitter];
-
-  bool is_tri = (ke.prim_id >= 0 && ke.object_id != OBJECT_NONE);
-  int subtree_root = -1;
-  uint bit_trail = uint(ke.bit_trail);
-  uint target_emitter = index_emitter;
-
-  if (is_tri) {
-    target_emitter = U32Buf(params.arrays.light_to_tree).v[object_emitter];
-    KernelLightTreeEmitter kmesh = emitters.v[target_emitter];
-    subtree_root = kmesh.extra;
-    KernelLightTreeNode kroot = nodes.v[subtree_root];
-    bit_trail = kroot.bit_trail;
-    if (uint(kroot.type) == LIGHT_TREE_INSTANCE) {
-      subtree_root = kroot.child0;
-    }
-  }
-
-  float pdf = 1.0;
-  int node_index = 0;
-
-  for (int depth = 0; depth < 64; ++depth) {
-    KernelLightTreeNode knode = nodes.v[node_index];
-    uint ntype = uint(knode.type);
-
-    if (ntype >= LIGHT_TREE_LEAF) {
-      int count = knode.num_emitters;
-      int first = knode.child0;
-      float total_e = 0.0;
-      float target_e = 0.0;
-      for (int i = 0; i < count; ++i) {
-        int cur = first + i;
-        float e = max(emitters.v[cur].energy, 0.0);
-        total_e += e;
-        if (uint(cur) == target_emitter) {
-          target_e = e;
-        }
-      }
-
-      if (total_e > 0.0) {
-        if (target_e <= 0.0) {
-          return 0.0;
-        }
-        pdf *= target_e / total_e;
-      }
-      else if (count > 0) {
-        pdf *= 1.0 / float(count);
-      }
-      else {
-        return 0.0;
-      }
-
-      if (subtree_root != -1) {
-        node_index = subtree_root;
-        subtree_root = -1;
-        target_emitter = index_emitter;
-        bit_trail = uint(ke.bit_trail);
-        continue;
-      }
-      return pdf;
-    }
-
-    int left_idx = knode.child0;
-    int right_idx = knode.child1;
-    float e_l = max(nodes.v[left_idx].energy, 0.0);
-    float e_r = max(nodes.v[right_idx].energy, 0.0);
-    float tot = e_l + e_r;
-    if (tot <= 0.0) {
-      return 0.0;
-    }
-    float p_l = e_l / tot;
-
-    bit_trail >>= uint(knode.bit_skip);
-    bool go_left = (bit_trail & 1u) == 0u;
-    bit_trail >>= 1u;
-
-    node_index = go_left ? left_idx : right_idx;
-    pdf *= go_left ? p_l : (1.0 - p_l);
-    if (pdf <= 0.0) {
-      return 0.0;
-    }
-  }
-  return 0.0;
+float light_tree_selection_pdf(vec3 P,
+                               vec3 N,
+                               uint path_flag,
+                               int object_emitter,
+                               uint index_emitter)
+{
+  int dummy_em, dummy_obj;
+  float pdf = 0.0;
+  bool has_transmission = (path_flag & PATH_RAY_MIS_HAD_TRANSMISSION) != 0u;
+  light_tree_traverse(
+      false, 0.0, P, N, has_transmission, object_emitter, index_emitter, dummy_em, dummy_obj, pdf);
+  return pdf;
 }
 
 /* --------------------------------------------------------------------
@@ -245,7 +670,7 @@ int light_distribution_sample_idx(float rand)
 }
 
 /* --------------------------------------------------------------------
- * Triangle & Lamp Light Sampling
+ * Arvo Spherical-Triangle + Area Sampling (matches src/kernel/light/triangle.h)
  */
 
 bool triangle_light_sample_pos(int prim, int object, vec2 rand, vec3 P, inout VkLightSample ls)
@@ -255,6 +680,8 @@ bool triangle_light_sample_pos(int prim, int object, vec2 rand, vec3 P, inout Vk
 
   vec3 e0 = v1 - v0;
   vec3 e1 = v2 - v0;
+  vec3 e2 = v2 - v1;
+  float longest_edge_sq = max(dot(e0, e0), max(dot(e1, e1), dot(e2, e2)));
   vec3 N0 = cross(e0, e1);
 
   uint obj_flag = U32Buf(params.arrays.object_flag).v[object];
@@ -282,30 +709,6 @@ bool triangle_light_sample_pos(int prim, int object, vec2 rand, vec3 P, inout Vk
     return false;
   }
 
-  /* Heitz low-distortion square-to-triangle map */
-  float u = rand.x;
-  float v = rand.y;
-  if (v > u) {
-    u *= 0.5;
-    v -= u;
-  }
-  else {
-    v *= 0.5;
-    u -= v;
-  }
-  float w = 1.0 - u - v;
-  ls.P = w * v0 + u * v1 + v * v2;
-
-  float len_t;
-  ls.D = safe_normalize_len(ls.P - P, len_t);
-  ls.t = len_t;
-
-  float cos_pi = abs(dot(ls.Ng, -ls.D));
-  if (cos_pi <= 0.0 || ls.t <= 0.0) {
-    return false;
-  }
-
-  ls.pdf = (ls.t * ls.t) / (cos_pi * area);
   ls.eval_fac = 1.0;
   ls.object = object;
   ls.prim = prim;
@@ -313,12 +716,75 @@ bool triangle_light_sample_pos(int prim, int object, vec2 rand, vec3 P, inout Vk
   ls.type = LIGHT_TRIANGLE;
   ls.group = ObjectBuf(params.arrays.objects).v[object].lightgroup;
 
+  if (longest_edge_sq > dist_to_plane * dist_to_plane) {
+    /* Arvo (1995) stratified spherical-triangle solid-angle sampling */
+    vec3 A = safe_normalize(v0 - P);
+    vec3 B = safe_normalize(v1 - P);
+    vec3 C = safe_normalize(v2 - P);
+    float cos_a = dot(B, C);
+    float cos_b = dot(A, C);
+    float cos_c = dot(A, B);
+    float mixed = abs(dot(A, cross(B, C)));
+    float solid_angle = 2.0 * atan(mixed, 1.0 + cos_a + cos_b + cos_c);
+    if (solid_angle <= 0.0) {
+      return false;
+    }
+
+    float cos_alpha = dot(safe_normalize(cross(A, B)), safe_normalize(cross(A, C)));
+    float sin_alpha = sin_from_cos(cos_alpha);
+    float alpha = safe_acosf(cos_alpha);
+
+    float A_hat = rand.x * solid_angle;
+    float sin_phi = sin(A_hat - alpha);
+    float cos_phi = cos(A_hat - alpha);
+    float u = cos_phi - cos_alpha;
+    float v = sin_phi + sin_alpha * cos_c;
+    float num = (v * cos_phi - u * sin_phi) * cos_alpha - v;
+    float den = (v * sin_phi + u * cos_phi) * sin_alpha;
+    float q = (den == 0.0) ? 1.0 : clamp(num / den, -1.0, 1.0);
+
+    vec3 U = safe_normalize(C - cos_b * A);
+    vec3 C_ = safe_normalize(q * A + sin_from_cos(q) * U);
+
+    float z = 1.0 - rand.y * (1.0 - dot(C_, B));
+    ls.D = normalize(z * B + sin_from_cos(z) * safe_normalize(C_ - dot(C_, B) * B));
+
+    float unused_u, unused_v;
+    if (!ray_triangle_intersect(P, ls.D, 0.0, FLT_MAX, v0, v1, v2, unused_u, unused_v, ls.t)) {
+      ls.pdf = 0.0;
+      return false;
+    }
+    ls.P = P + ls.D * ls.t;
+    ls.pdf = 1.0 / solid_angle;
+  }
+  else {
+    /* Heitz low-distortion square-to-triangle map */
+    float u = rand.x;
+    float v = rand.y;
+    if (v > u) {
+      u *= 0.5;
+      v -= u;
+    }
+    else {
+      v *= 0.5;
+      u -= v;
+    }
+    float w = 1.0 - u - v;
+    ls.P = w * v0 + u * v1 + v * v2;
+    ls.D = safe_normalize_len(ls.P - P, ls.t);
+    ls.pdf = light_pdf_area_to_solid_angle(ls.Ng, -ls.D, ls.t) / area;
+  }
+
   if (params.data.integrator.use_light_tree == 0) {
     ls.pdf_selection = area * params.data.integrator.distribution_pdf_triangles;
   }
 
   return ls.pdf > 0.0;
 }
+
+/* --------------------------------------------------------------------
+ * Background MIS CDF Sampling & PDF (matches src/kernel/light/background.h)
+ */
 
 vec3 equirectangular_to_direction(float u, float v)
 {
@@ -503,7 +969,224 @@ float background_light_pdf(vec3 direction)
   return pdf;
 }
 
-bool lamp_light_sample_pos(int lamp, vec2 rand, vec3 P, vec3 N, inout VkLightSample ls)
+/* --------------------------------------------------------------------
+ * Exact Area Light (Urena Solid-Angle Rect, Disk/Ellipse, Spread)
+ */
+
+float area_light_rect_sample(vec3 P,
+                             inout vec3 light_p,
+                             vec3 axis_u,
+                             float len_u,
+                             vec3 axis_v,
+                             float len_v,
+                             vec2 rand,
+                             bool sample_coord)
+{
+  vec3 x = axis_u;
+  vec3 y = axis_v;
+  vec3 z = cross(x, y);
+  vec3 dir = light_p - P;
+  float z0 = dot(dir, z);
+  if (z0 > 0.0) {
+    z = -z;
+    z0 = -z0;
+  }
+  float xc = dot(dir, x);
+  float yc = dot(dir, y);
+  float x0 = xc - 0.5 * len_u;
+  float x1 = xc + 0.5 * len_u;
+  float y0 = yc - 0.5 * len_v;
+  float y1 = yc + 0.5 * len_v;
+
+  vec4 nz = vec4(-y0, x1, y1, -x0);
+  nz /= sqrt(nz * nz + z0 * z0);
+  float g0 = safe_asinf(-nz.x * nz.y);
+  float g1 = safe_asinf(-nz.y * nz.z);
+  float g2 = safe_asinf(-nz.z * nz.w);
+  float g3 = safe_asinf(-nz.w * nz.x);
+  float S = -(g0 + g1 + g2 + g3);
+
+  if (sample_coord) {
+    float b0 = nz.x;
+    float b1 = nz.z;
+    float b0sq = b0 * b0;
+    float au = rand.x * S + g2 + g3;
+    float fu = safe_divide(cos(au) * b0 + b1, sin(au));
+    float cu = clamp(copysignf(1.0 / sqrt(fu * fu + b0sq), fu), -1.0, 1.0);
+    float xu = clamp(-(cu * z0) / max(sqrt(1.0 - cu * cu), 1e-7), x0, x1);
+    float d2 = xu * xu + z0 * z0;
+    float h0 = y0 / sqrt(d2 + y0 * y0);
+    float h1 = y1 / sqrt(d2 + y1 * y1);
+    float hv = h0 + rand.y * (h1 - h0);
+    float hv2 = hv * hv;
+    float yv = (hv2 < 1.0 - 1e-6) ? (hv * sqrt(d2 / (1.0 - hv2))) : y1;
+    light_p = P + xu * x + yv * y + z0 * z;
+  }
+
+  float min_nz2 = min(min(nz.x * nz.x, nz.y * nz.y), min(nz.z * nz.z, nz.w * nz.w));
+  if (S < 1e-5 || min_nz2 > 0.99999) {
+    float t = length(dir);
+    return safe_divide(-t * t * t, z0 * len_u * len_v);
+  }
+  return 1.0 / S;
+}
+
+float area_light_spread_attenuation(vec3 D, vec3 lightNg, float tan_half_spread, float norm_spread)
+{
+  float tan_a = tan_angle(-D, lightNg);
+  if (tan_half_spread == 0.0) {
+    return (tan_a > 1e-5) ? 0.0 : M_PI_F;
+  }
+  return max((tan_half_spread - tan_a) * norm_spread, 0.0);
+}
+
+bool area_light_spread_clamp_light(vec3 P,
+                                   vec3 lightNg,
+                                   inout vec3 lightP,
+                                   inout vec3 axis_u,
+                                   inout float len_u,
+                                   inout vec3 axis_v,
+                                   inout float len_v,
+                                   float tan_half_spread,
+                                   inout bool sample_rect)
+{
+  float t = dot(lightNg, P - lightP);
+  vec3 closest_P = P - t * lightNg;
+  float r_spread = t * tan_half_spread;
+  float spread_u = dot(axis_u, closest_P - lightP);
+  float spread_v = dot(axis_v, closest_P - lightP);
+  bool is_round = !sample_rect && (len_u == len_v);
+  bool sample_spread = (r_spread == 0.0);
+
+  if (is_round && !sample_spread) {
+    float dist = length(vec2(spread_u, spread_v));
+    float r = len_u * 0.5;
+    if (dist >= r + r_spread) {
+      return false;
+    }
+    sample_spread = (dist <= abs(r - r_spread)) && (r_spread < r);
+    if (dist > abs(r - r_spread)) {
+      float lu_ = r + r_spread - dist;
+      float lv_ = (abs(r * r - r_spread * r_spread) >= dist * dist) ?
+                      (2.0 * min(r, r_spread)) :
+                      safe_sqrtf(sqr(2.0 * r_spread) -
+                                 sqr(dist + (r_spread * r_spread - r * r) / dist));
+      float rect_a = lu_ * lv_;
+      float circ_a = M_PI_F * r * r;
+      float spr_a = M_PI_F * r_spread * r_spread;
+      if (rect_a < min(circ_a, spr_a)) {
+        sample_rect = true;
+        axis_u = safe_normalize(lightP - closest_P);
+        axis_v = rotate_around_axis(axis_u, lightNg, M_PI_2_F);
+        len_u = lu_;
+        len_v = lv_;
+        lightP = 0.5 * (lightP + closest_P + axis_u * (r_spread - r));
+        return true;
+      }
+      sample_spread = (spr_a < circ_a);
+    }
+  }
+  else if (!is_round && !sample_spread) {
+    float min_u = max(spread_u - r_spread, -len_u * 0.5);
+    float max_u = min(spread_u + r_spread, len_u * 0.5);
+    float min_v = max(spread_v - r_spread, -len_v * 0.5);
+    float max_v = min(spread_v + r_spread, len_v * 0.5);
+    if (min_u >= max_u || min_v >= max_v) {
+      return false;
+    }
+    float rlu = max_u - min_u;
+    float rlv = max_v - min_v;
+    float rect_a = rlu * rlv;
+    float ell_a = sample_rect ? FLT_MAX : (M_PI_4_F * len_u * len_v);
+    float spr_a = M_PI_F * r_spread * r_spread;
+    if (sample_rect || rect_a < min(ell_a, spr_a)) {
+      sample_rect = true;
+      lightP = lightP + axis_u * (0.5 * (min_u + max_u)) + axis_v * (0.5 * (min_v + max_v));
+      len_u = rlu;
+      len_v = rlv;
+      return true;
+    }
+    sample_rect = false;
+    sample_spread = (spr_a < ell_a);
+  }
+
+  if (sample_spread) {
+    sample_rect = false;
+    lightP = lightP + axis_u * spread_u + axis_v * spread_v;
+    len_u = r_spread * 2.0;
+    len_v = r_spread * 2.0;
+    return true;
+  }
+  return true;
+}
+
+bool area_light_eval_common(KernelLight kl,
+                            vec3 ray_P,
+                            inout vec3 light_P,
+                            inout VkLightSample ls,
+                            vec2 rand,
+                            bool sample_coord)
+{
+  vec3 axis_u = vec3(kl.u[0], kl.u[1], kl.u[2]);
+  float len_u = kl.u[3];
+  vec3 axis_v = vec3(kl.u[4], kl.u[5], kl.u[6]);
+  float len_v = kl.u[7];
+  vec3 Ng = vec3(kl.u[8], kl.u[9], kl.u[10]);
+  float invarea = abs(kl.u[11]);
+  float tan_half_spread = kl.u[12];
+  float norm_spread = kl.u[13];
+  bool sample_rect = (kl.u[11] > 0.0);
+
+  vec3 lp = light_P;
+  if (norm_spread > 0.0) {
+    if (!area_light_spread_clamp_light(
+            ray_P, Ng, lp, axis_u, len_u, axis_v, len_v, tan_half_spread, sample_rect))
+    {
+      return false;
+    }
+  }
+
+  if (sample_rect) {
+    ls.pdf = area_light_rect_sample(ray_P, lp, axis_u, len_u, axis_v, len_v, rand, sample_coord);
+  }
+  else {
+    if (tan_half_spread == 0.0) {
+      ls.pdf = 1.0;
+    }
+    else {
+      if (sample_coord) {
+        vec2 d = sample_uniform_disk(rand);
+        lp += axis_u * (d.x * len_u * 0.5) + axis_v * (d.y * len_v * 0.5);
+      }
+      ls.pdf = (4.0 * M_1_PI_F) / max(len_u * len_v, 1e-12);
+    }
+  }
+
+  if (sample_coord) {
+    light_P = lp;
+    ls.D = safe_normalize_len(light_P - ray_P, ls.t);
+  }
+
+  ls.eval_fac = M_1_PI_F * invarea;
+  if (norm_spread > 0.0) {
+    ls.eval_fac *= area_light_spread_attenuation(ls.D, Ng, tan_half_spread, norm_spread);
+  }
+  if (!sample_rect && tan_half_spread > 0.0) {
+    ls.pdf *= light_pdf_area_to_solid_angle(Ng, -ls.D, ls.t);
+  }
+  return ls.eval_fac > 0.0 && ls.pdf > 0.0;
+}
+
+/* --------------------------------------------------------------------
+ * Exact Lamp Light Sampling (Point, Spot, Area, Sun, Background)
+ */
+
+bool lamp_light_sample_pos(int lamp,
+                           vec2 rand,
+                           vec3 P,
+                           vec3 N,
+                           bool has_transmission,
+                           inout VkLightSample ls)
 {
   KernelLight kl = LightBuf(params.arrays.lights).v[lamp];
   ls.type = kl.type;
@@ -513,76 +1196,123 @@ bool lamp_light_sample_pos(int lamp, vec2 rand, vec3 P, vec3 N, inout VkLightSam
   ls.group = ObjectBuf(params.arrays.objects).v[kl.object_id].lightgroup;
 
   if (kl.type == LIGHT_POINT || kl.type == LIGHT_SPOT) {
-    vec3 to_light = kl.co - P;
-    float dist;
-    ls.D = safe_normalize_len(to_light, dist);
-    if (dist <= 0.0) {
+    float radius = kl.u[3];
+    float r_sq = radius * radius;
+    vec3 lightN = P - kl.co;
+    float d_sq = dot(lightN, lightN);
+    float d = sqrt(d_sq);
+    if (d <= 0.0) {
       return false;
     }
-    ls.P = kl.co;
-    ls.Ng = -ls.D;
-    ls.t = dist;
-    ls.eval_fac = kl.u[4]; /* spot.eval_fac */
-    ls.pdf = 1.0;          /* delta point/spot approximation */
-    float radius = kl.u[3];
-    if (radius > 0.0 && dist > radius) {
-      vec3 T, B;
-      make_orthonormals(ls.D, T, B);
-      vec2 disk = sample_uniform_disk(rand) * radius;
-      ls.P = kl.co + T * disk.x + B * disk.y;
-      ls.D = safe_normalize_len(ls.P - P, ls.t);
-      float sin_t2 = min((radius * radius) / (dist * dist), 1.0);
-      float cos_t = safe_sqrtf(1.0 - sin_t2);
-      float solid_angle = M_2PI_F * (1.0 - cos_t);
-      ls.pdf = (solid_angle > 0.0) ? (1.0 / solid_angle) : 0.0;
+    lightN /= d;
+
+    ls.eval_fac = kl.u[4];
+    bool is_sphere = (floatBitsToInt(kl.u[8]) != 0);
+
+    if (is_sphere) {
+      float cos_theta = 1.0;
+      ls.t = FLT_MAX;
+      if (d_sq > r_sq) {
+        float one_minus_cos_angle = sin_sqr_to_one_minus_cos(r_sq / d_sq);
+        if (kl.type == LIGHT_SPOT) {
+          float one_minus_cos_spread = 1.0 - kl.u[9];
+          if (one_minus_cos_angle < one_minus_cos_spread) {
+            ls.D = sample_uniform_cone(-lightN, one_minus_cos_angle, rand, cos_theta, ls.pdf);
+          }
+          else {
+            vec3 spot_dir = vec3(kl.u[0], kl.u[1], kl.u[2]);
+            ls.D = sample_uniform_cone(-spot_dir, one_minus_cos_spread, rand, cos_theta, ls.pdf);
+            if (!ray_sphere_intersect(P, ls.D, 0.0, FLT_MAX, kl.co, radius, ls.P, ls.t)) {
+              return false;
+            }
+          }
+        }
+        else {
+          ls.D = sample_uniform_cone(-lightN, one_minus_cos_angle, rand, cos_theta, ls.pdf);
+        }
+      }
+      else {
+        if (has_transmission) {
+          ls.D = sample_uniform_sphere(rand);
+          ls.pdf = M_1_2PI_F * 0.5;
+        }
+        else {
+          sample_cos_hemisphere(N, rand, ls.D, ls.pdf);
+        }
+        cos_theta = -dot(ls.D, lightN);
+      }
+
+      if (kl.type == LIGHT_SPOT && d_sq > r_sq) {
+        ls.eval_fac *= spot_light_attenuation(kl, spot_light_to_local(kl, -ls.D));
+        if (ls.eval_fac <= 0.0) {
+          return false;
+        }
+      }
+
+      if (ls.t == FLT_MAX) {
+        ls.t = d * cos_theta - copysignf(safe_sqrtf(r_sq - d_sq + d_sq * cos_theta * cos_theta),
+                                         d_sq - r_sq);
+        ls.P = P + ls.D * ls.t;
+      }
+      ls.Ng = safe_normalize(ls.P - kl.co);
+      ls.P = ls.Ng * radius + kl.co;
+      return ls.pdf > 0.0;
     }
     else {
-      /* Point light: eval_fac = 1/(4*pi), divide by dist^2 */
-      ls.eval_fac /= (dist * dist);
-    }
+      ls.P = kl.co;
+      if (r_sq > 0.0) {
+        vec3 T, B;
+        make_orthonormals(lightN, T, B);
+        vec2 disk = sample_uniform_disk(rand) * radius;
+        ls.P += T * disk.x + B * disk.y;
+      }
+      ls.D = safe_normalize_len(ls.P - P, ls.t);
+      ls.Ng = -ls.D;
 
-    if (kl.type == LIGHT_SPOT) {
-      vec3 spot_dir = vec3(kl.u[0], kl.u[1], kl.u[2]);
-      float cos_a = dot(-ls.D, spot_dir);
-      float cos_half = kl.u[5];
-      if (cos_a < cos_half) {
-        return false;
+      if (kl.type == LIGHT_SPOT) {
+        ls.eval_fac *= spot_light_attenuation(kl, spot_light_to_local(kl, -ls.D));
+        if (ls.eval_fac <= 0.0) {
+          return false;
+        }
       }
-      float smooth_f = kl.u[7];
-      if (smooth_f > 0.0) {
-        float t_spot = clamp((cos_a - cos_half) / max(1.0 - cos_half, 1e-6), 0.0, 1.0);
-        ls.eval_fac *= smoothstep(0.0, smooth_f, t_spot);
-      }
+
+      float invarea = (r_sq > 0.0) ? (1.0 / (r_sq * M_PI_F)) : 1.0;
+      ls.pdf = invarea * light_pdf_area_to_solid_angle(lightN, -ls.D, ls.t);
+      return ls.pdf > 0.0;
     }
-    return ls.pdf > 0.0;
   }
   else if (kl.type == LIGHT_AREA) {
-    vec3 axis_u = vec3(kl.u[0], kl.u[1], kl.u[2]);
-    float len_u = kl.u[3];
-    vec3 axis_v = vec3(kl.u[4], kl.u[5], kl.u[6]);
-    float len_v = kl.u[7];
-    vec3 dir = vec3(kl.u[8], kl.u[9], kl.u[10]);
-    float invarea = kl.u[11];
-
-    ls.P = kl.co + axis_u * ((rand.x - 0.5) * len_u) + axis_v * ((rand.y - 0.5) * len_v);
-    ls.Ng = dir;
-    ls.D = safe_normalize_len(ls.P - P, ls.t);
-    float cos_l = dot(-ls.D, ls.Ng);
-    if (cos_l <= 0.0 || ls.t <= 0.0) {
+    ls.P = kl.co;
+    ls.Ng = vec3(kl.u[8], kl.u[9], kl.u[10]);
+    if (dot(ls.P - P, ls.Ng) > 0.0) {
       return false;
     }
-    ls.eval_fac = 0.25 * invarea;
-    ls.pdf = (ls.t * ls.t * abs(invarea)) / cos_l;
-    return ls.pdf > 0.0;
+    if (!area_light_eval_common(kl, P, ls.P, ls, rand, true)) {
+      return false;
+    }
+    if (kl.u[13] > 0.0) {
+      vec3 inplane = ls.P - kl.co;
+      float lu = dot(inplane, vec3(kl.u[0], kl.u[1], kl.u[2]));
+      float lv = dot(inplane, vec3(kl.u[4], kl.u[5], kl.u[6]));
+      float eps_u = (0.5 + 1e-7) * kl.u[3] + 1e-6;
+      float eps_v = (0.5 + 1e-7) * kl.u[7] + 1e-6;
+      bool is_ell = (kl.u[11] < 0.0);
+      if (is_ell && (sqr(lu / eps_u) + sqr(lv / eps_v) > 1.0)) {
+        return false;
+      }
+      if (!is_ell && (abs(lu) > eps_u || abs(lv) > eps_v)) {
+        return false;
+      }
+    }
+    return true;
   }
   else if (kl.type == LIGHT_SUN) {
-    vec3 sun_dir = normalize(kl.co);
-    ls.D = sun_dir;
-    ls.Ng = -sun_dir;
-    ls.P = -sun_dir;
+    float unused;
+    ls.Ng = sample_uniform_cone(kl.co, kl.u[1], rand, unused, ls.pdf);
+    ls.P = ls.Ng;
+    ls.D = -ls.Ng;
     ls.t = FLT_MAX;
-    ls.pdf = kl.u[3];      /* sun.pdf */
-    ls.eval_fac = kl.u[4]; /* sun.eval_fac */
+    ls.eval_fac = kl.u[4];
     return ls.pdf > 0.0;
   }
   else if (kl.type == LIGHT_BACKGROUND) {
@@ -607,7 +1337,12 @@ bool lamp_light_sample_pos(int lamp, vec2 rand, vec3 P, vec3 N, inout VkLightSam
   return false;
 }
 
-bool light_sample_from_position(vec3 rand_light, vec3 P, vec3 N, int bounce, out VkLightSample ls)
+bool light_sample_from_position(vec3 rand_light,
+                                vec3 P,
+                                vec3 N,
+                                bool has_transmission,
+                                int bounce,
+                                out VkLightSample ls)
 {
   ls.P = vec3(0.0);
   ls.Ng = vec3(0.0);
@@ -633,7 +1368,9 @@ bool light_sample_from_position(vec3 rand_light, vec3 P, vec3 N, int bounce, out
 
   if (params.data.integrator.use_light_tree != 0) {
     int mesh_obj = OBJECT_NONE;
-    if (!light_tree_sample_emitter(rand_light.z, ls.emitter_id, mesh_obj, ls.pdf_selection)) {
+    if (!light_tree_sample_emitter(
+            rand_light.z, P, N, has_transmission, ls.emitter_id, mesh_obj, ls.pdf_selection))
+    {
       return false;
     }
     KernelLightTreeEmitter ke = LightTreeEmitterBuf(params.arrays.light_tree_emitters).v[ls.emitter_id];
@@ -667,7 +1404,7 @@ bool light_sample_from_position(vec3 rand_light, vec3 P, vec3 N, int bounce, out
     if (float(bounce) > LightBuf(params.arrays.lights).v[lamp].max_bounces) {
       return false;
     }
-    if (!lamp_light_sample_pos(lamp, rand_light.xy, P, N, ls)) {
+    if (!lamp_light_sample_pos(lamp, rand_light.xy, P, N, has_transmission, ls)) {
       return false;
     }
   }
@@ -677,10 +1414,12 @@ bool light_sample_from_position(vec3 rand_light, vec3 P, vec3 N, int bounce, out
 }
 
 /* --------------------------------------------------------------------
- * Forward Surface Emission MIS Weight (matches src/kernel/light/sample.h)
+ * Forward Surface & Background Emission MIS Weights
  */
 
 float light_mis_weight_forward_surface(VkShaderData sd,
+                                       vec3 ray_P,
+                                       vec3 mis_origin_n,
                                        uint path_flag,
                                        float mis_ray_pdf)
 {
@@ -695,13 +1434,37 @@ float light_mis_weight_forward_surface(VkShaderData sd,
 
   vec3 v0, v1, v2;
   triangle_world_vertices(sd.object, sd.prim, v0, v1, v2);
-  float area = 0.5 * length(cross(v1 - v0, v2 - v0));
-  float cos_pi = abs(dot(sd.Ng, sd.wi));
-  if (area <= 0.0 || cos_pi <= 0.0) {
+  vec3 e0 = v1 - v0;
+  vec3 e1 = v2 - v0;
+  vec3 e2 = v2 - v1;
+  float longest_edge_sq = max(dot(e0, e0), max(dot(e1, e1), dot(e2, e2)));
+  vec3 Ntri = cross(e0, e1);
+  float Nlen2 = dot(Ntri, Ntri);
+  if (Nlen2 <= 0.0) {
     return 1.0;
   }
+  float dist_to_plane = abs(dot(Ntri, sd.wi * sd.ray_length)) / Nlen2;
+  float area = 0.5 * sqrt(Nlen2);
 
-  float light_pdf = (sd.ray_length * sd.ray_length) / (cos_pi * area);
+  float light_pdf = 0.0;
+  if (longest_edge_sq > dist_to_plane * dist_to_plane) {
+    vec3 Px = sd.P + sd.wi * sd.ray_length;
+    vec3 A = safe_normalize(v0 - Px);
+    vec3 B = safe_normalize(v1 - Px);
+    vec3 C = safe_normalize(v2 - Px);
+    float solid_angle = 2.0 * atan(abs(dot(A, cross(B, C))),
+                                   1.0 + dot(B, C) + dot(A, C) + dot(A, B));
+    if (solid_angle <= 0.0) {
+      return 1.0;
+    }
+    light_pdf = 1.0 / solid_angle;
+  }
+  else {
+    if (area <= 0.0) {
+      return 1.0;
+    }
+    light_pdf = light_pdf_area_to_solid_angle(sd.Ng, sd.wi, sd.ray_length) / area;
+  }
 
   if (params.data.integrator.use_light_tree != 0) {
     if (params.arrays.object_lookup_offset == 0ul || params.arrays.object_prim_offset == 0ul ||
@@ -712,7 +1475,7 @@ float light_mis_weight_forward_surface(VkShaderData sd,
     uint lookup_off = U32Buf(params.arrays.object_lookup_offset).v[sd.object];
     uint prim_off = U32Buf(params.arrays.object_prim_offset).v[sd.object];
     uint tri_emitter = U32Buf(params.arrays.triangle_to_tree).v[uint(sd.prim) - prim_off + lookup_off];
-    light_pdf *= light_tree_selection_pdf(sd.object, tri_emitter);
+    light_pdf *= light_tree_selection_pdf(ray_P, mis_origin_n, path_flag, sd.object, tri_emitter);
   }
   else {
     light_pdf *= area * params.data.integrator.distribution_pdf_triangles;
@@ -721,7 +1484,11 @@ float light_mis_weight_forward_surface(VkShaderData sd,
   return power_heuristic(mis_ray_pdf, light_pdf);
 }
 
-float light_mis_weight_forward_background(vec3 ray_D, uint path_flag, float mis_ray_pdf)
+float light_mis_weight_forward_background(vec3 ray_P,
+                                          vec3 ray_D,
+                                          vec3 mis_origin_n,
+                                          uint path_flag,
+                                          float mis_ray_pdf)
 {
   if (params.data.integrator.use_direct_light == 0 || params.data.background.use_mis == 0 ||
       (path_flag & PATH_RAY_MIS_SKIP) != 0u || mis_ray_pdf <= 0.0)
@@ -733,7 +1500,7 @@ float light_mis_weight_forward_background(vec3 ray_D, uint path_flag, float mis_
   if (params.data.integrator.use_light_tree != 0) {
     if (params.arrays.light_to_tree != 0ul && params.data.background.object_index >= 0) {
       uint light_id = U32Buf(params.arrays.light_to_tree).v[params.data.background.object_index];
-      pdf *= light_tree_selection_pdf(0, light_id);
+      pdf *= light_tree_selection_pdf(ray_P, mis_origin_n, path_flag, 0, light_id);
     }
   }
   else {
@@ -744,7 +1511,7 @@ float light_mis_weight_forward_background(vec3 ray_D, uint path_flag, float mis_
 }
 
 /* --------------------------------------------------------------------
- * Direct Lamp Intersection (Area / Point / Spot for forward rays)
+ * Direct Lamp Intersection & Forward Eval (Area, Point, Spot, Sun)
  */
 
 bool lights_intersect(vec3 ray_P,
@@ -784,37 +1551,30 @@ bool lights_intersect(vec3 ray_P,
     bool hit = false;
 
     if (kl.type == LIGHT_AREA) {
-      vec3 axis_u = vec3(kl.u[0], kl.u[1], kl.u[2]);
-      float len_u = kl.u[3];
-      vec3 axis_v = vec3(kl.u[4], kl.u[5], kl.u[6]);
-      float len_v = kl.u[7];
-      vec3 dir = vec3(kl.u[8], kl.u[9], kl.u[10]);
-
-      float denom = dot(ray_D, dir);
-      if (denom < 0.0) {
-        float t = dot(kl.co - ray_P, dir) / denom;
-        if (t > ray_tmin && t < isect.t) {
-          vec3 hit_p = ray_P + ray_D * t - kl.co;
-          float u = dot(hit_p, axis_u) / max(len_u, 1e-6);
-          float v = dot(hit_p, axis_v) / max(len_v, 1e-6);
-          if (abs(u) <= 0.5 && abs(v) <= 0.5) {
-            t_hit = t;
-            hit = true;
-          }
+      float invarea = abs(kl.u[11]);
+      if (invarea > 0.0) {
+        vec3 dir = vec3(kl.u[8], kl.u[9], kl.u[10]);
+        if (dot(ray_D, dir) < 0.0) {
+          vec3 inv_eu = vec3(kl.u[0], kl.u[1], kl.u[2]) / max(kl.u[3], 1e-7);
+          vec3 inv_ev = vec3(kl.u[4], kl.u[5], kl.u[6]) / max(kl.u[7], 1e-7);
+          bool is_ell = (kl.u[11] < 0.0);
+          hit = ray_quad_intersect(
+              ray_P, ray_D, ray_tmin, isect.t, kl.co, inv_eu, inv_ev, dir, is_ell, t_hit);
         }
       }
     }
     else if (kl.type == LIGHT_POINT || kl.type == LIGHT_SPOT) {
       float radius = kl.u[3];
       if (radius > 0.0) {
-        vec3 oc = kl.co - ray_P;
-        float b = dot(oc, ray_D);
-        float det = radius * radius - (dot(oc, oc) - b * b);
-        if (det > 0.0) {
-          float t = b - sqrt(det);
-          if (t > ray_tmin && t < isect.t) {
-            t_hit = t;
-            hit = true;
+        bool valid_side = (kl.type == LIGHT_POINT) || (dot(ray_D, ray_P - kl.co) < 0.0);
+        if (valid_side) {
+          if (floatBitsToInt(kl.u[8]) != 0) {
+            vec3 unused_P;
+            hit = ray_sphere_intersect(ray_P, ray_D, ray_tmin, isect.t, kl.co, radius, unused_P, t_hit);
+          }
+          else {
+            vec3 diskN = safe_normalize(ray_P - kl.co);
+            hit = ray_disk_intersect(ray_P, ray_D, ray_tmin, isect.t, kl.co, diskN, radius, t_hit);
           }
         }
       }
@@ -832,6 +1592,69 @@ bool lights_intersect(vec3 ray_P,
   }
 
   return hit_any;
+}
+
+void light_eval_from_intersection(KernelLight kl,
+                                  vec3 ray_P,
+                                  vec3 ray_D,
+                                  float isect_t,
+                                  vec3 origin_N,
+                                  uint path_flag,
+                                  out float eval_fac,
+                                  out float light_pdf)
+{
+  eval_fac = 0.0;
+  light_pdf = 0.0;
+
+  if (kl.type == LIGHT_AREA) {
+    VkLightSample ls;
+    ls.t = isect_t;
+    ls.P = ray_P + ray_D * isect_t;
+    ls.D = ray_D;
+    ls.Ng = vec3(kl.u[8], kl.u[9], kl.u[10]);
+    vec3 lp = kl.co;
+    if (area_light_eval_common(kl, ray_P, lp, ls, vec2(0.0), false)) {
+      eval_fac = ls.eval_fac;
+      light_pdf = ls.pdf;
+    }
+  }
+  else if (kl.type == LIGHT_POINT || kl.type == LIGHT_SPOT) {
+    float radius = kl.u[3];
+    float r_sq = radius * radius;
+    vec3 dvec = ray_P - kl.co;
+    float d_sq = dot(dvec, dvec);
+    eval_fac = kl.u[4];
+    bool is_sphere = (floatBitsToInt(kl.u[8]) != 0);
+
+    if (is_sphere) {
+      if (d_sq > r_sq) {
+        float cone = sin_sqr_to_one_minus_cos(r_sq / d_sq);
+        if (kl.type == LIGHT_SPOT) {
+          cone = min(cone, 1.0 - kl.u[9]);
+        }
+        light_pdf = (cone > 0.0) ? (M_1_2PI_F / cone) : 0.0;
+      }
+      else {
+        bool has_trans = (path_flag & PATH_RAY_MIS_HAD_TRANSMISSION) != 0u;
+        light_pdf = has_trans ? (M_1_2PI_F * 0.5) : (max(dot(origin_N, ray_D), 0.0) * M_1_PI_F);
+      }
+    }
+    else if (isect_t < FLT_MAX * 0.5) {
+      vec3 lightN = safe_normalize(dvec);
+      float invarea = (r_sq > 0.0) ? (1.0 / (r_sq * M_PI_F)) : 1.0;
+      light_pdf = invarea * light_pdf_area_to_solid_angle(lightN, -ray_D, isect_t);
+    }
+
+    if (kl.type == LIGHT_SPOT && (!is_sphere || d_sq > r_sq)) {
+      eval_fac *= spot_light_attenuation(kl, spot_light_to_local(kl, -ray_D));
+    }
+  }
+  else if (kl.type == LIGHT_SUN) {
+    if (kl.u[0] > 0.0 && vector_angle(-kl.co, ray_D) <= kl.u[0]) {
+      eval_fac = kl.u[4];
+      light_pdf = kl.u[3];
+    }
+  }
 }
 
 #endif /* VULKAN_SHADERS_LIGHT_GLSL */

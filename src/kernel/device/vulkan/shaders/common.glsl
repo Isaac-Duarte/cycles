@@ -24,8 +24,10 @@ const float M_PI_F = 3.14159265358979323846;
 const float M_2PI_F = 6.28318530717958647692;
 const float M_4PI_F = 12.56637061435917295385;
 const float M_PI_2_F = 1.57079632679489661923;
+const float M_PI_4_F = 0.78539816339744830962;
 const float M_1_PI_F = 0.31830988618379067154;
 const float M_1_2PI_F = 0.15915494309189533577;
+const float M_SQRT2_F = 1.41421356237309504880;
 const float FLT_MAX = 3.402823466e+38;
 const float FLT_MIN = 1.175494351e-38;
 const float FLT_EPSILON = 1.192092896e-07;
@@ -171,6 +173,14 @@ const uint LIGHT_TREE_INNER = (1u << 1u);
 const uint LIGHT_TREE_LEAF = (1u << 2u);
 const uint LIGHT_TREE_DISTANT = (1u << 3u);
 
+const int EMISSION_SAMPLING_FRONT = 2;
+const int EMISSION_SAMPLING_BACK = 3;
+
+const int SAMPLING_PATTERN_SOBOL_BURLEY = 0;
+const int SAMPLING_PATTERN_TABULATED_SOBOL = 1;
+const uint NUM_TAB_SOBOL_DIMENSIONS = 4u;
+const uint NUM_TAB_SOBOL_PATTERNS = 256u;
+
 /* PRNG Dimensions (src/kernel/types.h) */
 const int PRNG_FILTER = 0;
 const int PRNG_LENS_TIME = 1;
@@ -219,6 +229,17 @@ float safe_sqrtf(float x)
 float safe_acosf(float x)
 {
   return acos(clamp(x, -1.0, 1.0));
+}
+
+float safe_asinf(float x)
+{
+  return asin(clamp(x, -1.0, 1.0));
+}
+
+float smoothstepf(float f)
+{
+  float x = saturatef(f);
+  return x * x * (3.0 - 2.0 * x);
 }
 
 float sin_from_cos(float c)
@@ -323,6 +344,133 @@ float one_minus_cos(float angle)
 float sin_sqr_to_one_minus_cos(float s_sq)
 {
   return (s_sq < 0.00068523) ? (0.5 * s_sq) : (1.0 - safe_sqrtf(1.0 - s_sq));
+}
+
+float vector_angle(vec3 a, vec3 b)
+{
+  return 2.0 * atan(length(a - b), length(a + b));
+}
+
+float tan_angle(vec3 a, vec3 b)
+{
+  float c = dot(a, b);
+  if (c <= 0.0) {
+    return FLT_MAX;
+  }
+  return safe_sqrtf(max(1.0 - c * c, 0.0)) / c;
+}
+
+vec3 rotate_around_axis(vec3 p, vec3 axis, float angle)
+{
+  float costheta = cos(angle);
+  float sintheta = sin(angle);
+  return p * costheta + cross(axis, p) * sintheta + axis * dot(axis, p) * (1.0 - costheta);
+}
+
+float light_pdf_area_to_solid_angle(vec3 Ng, vec3 I, float t)
+{
+  float cos_pi = abs(dot(Ng, I));
+  return (cos_pi > 0.0) ? ((t * t) / cos_pi) : 0.0;
+}
+
+float shift_cos_in(float cos_in, float frequency_multiplier)
+{
+  cos_in = min(cos_in, 1.0);
+  if (cos_in <= 0.0) {
+    return 0.0;
+  }
+  float angle = safe_acosf(cos_in);
+  return max(cos(angle * frequency_multiplier), 0.0) / cos_in;
+}
+
+bool ray_sphere_intersect(vec3 ray_P,
+                          vec3 ray_D,
+                          float ray_tmin,
+                          float ray_tmax,
+                          vec3 sphere_P,
+                          float sphere_radius,
+                          out vec3 hit_P,
+                          out float hit_t)
+{
+  vec3 d = sphere_P - ray_P;
+  float b = dot(d, ray_D);
+  float r2 = sphere_radius * sphere_radius;
+  float disc = r2 - (dot(d, d) - b * b);
+  if (disc <= 0.0) {
+    return false;
+  }
+  float sqrt_disc = sqrt(disc);
+  float t = b - sqrt_disc;
+  if (t < ray_tmin || t > ray_tmax) {
+    t = b + sqrt_disc;
+    if (t < ray_tmin || t > ray_tmax) {
+      return false;
+    }
+  }
+  hit_t = t;
+  hit_P = ray_P + ray_D * t;
+  return true;
+}
+
+bool ray_disk_intersect(vec3 ray_P,
+                        vec3 ray_D,
+                        float ray_tmin,
+                        float ray_tmax,
+                        vec3 disk_P,
+                        vec3 disk_N,
+                        float disk_radius,
+                        out float hit_t)
+{
+  float denom = dot(ray_D, disk_N);
+  if (abs(denom) <= 1e-8) {
+    return false;
+  }
+  float t = dot(disk_P - ray_P, disk_N) / denom;
+  if (t < ray_tmin || t > ray_tmax) {
+    return false;
+  }
+  vec3 d = (ray_P + ray_D * t) - disk_P;
+  if (dot(d, d) > disk_radius * disk_radius) {
+    return false;
+  }
+  hit_t = t;
+  return true;
+}
+
+bool ray_quad_intersect(vec3 ray_P,
+                        vec3 ray_D,
+                        float ray_tmin,
+                        float ray_tmax,
+                        vec3 quad_P,
+                        vec3 inv_extent_u,
+                        vec3 inv_extent_v,
+                        vec3 quad_N,
+                        bool is_ellipse,
+                        out float hit_t)
+{
+  float denom = dot(ray_D, quad_N);
+  if (abs(denom) <= 1e-8) {
+    return false;
+  }
+  float t = dot(quad_P - ray_P, quad_N) / denom;
+  if (t < ray_tmin || t > ray_tmax) {
+    return false;
+  }
+  vec3 inplane = (ray_P + ray_D * t) - quad_P;
+  float u = dot(inplane, inv_extent_u);
+  float v = dot(inplane, inv_extent_v);
+  if (is_ellipse) {
+    if (u * u + v * v > 0.25) {
+      return false;
+    }
+  }
+  else {
+    if (abs(u) > 0.5 || abs(v) > 0.5) {
+      return false;
+    }
+  }
+  hit_t = t;
+  return true;
 }
 
 vec3 safe_normalize(vec3 v)

@@ -11,6 +11,34 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+bool is_light_visible_to_path(uint shader_bits, uint path_visibility)
+{
+  if ((shader_bits & SHADER_EXCLUDE_ANY) == 0u) {
+    return true;
+  }
+  if ((shader_bits & SHADER_EXCLUDE_CAMERA) != 0u &&
+      (path_visibility & PATH_RAY_VISIBILITY_CAMERA) != 0u)
+  {
+    return false;
+  }
+  if ((shader_bits & SHADER_EXCLUDE_DIFFUSE) != 0u &&
+      (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) != 0u)
+  {
+    return false;
+  }
+  if ((shader_bits & SHADER_EXCLUDE_GLOSSY) != 0u &&
+      (path_visibility & PATH_RAY_VISIBILITY_GLOSSY) != 0u)
+  {
+    return false;
+  }
+  if ((shader_bits & SHADER_EXCLUDE_TRANSMIT) != 0u &&
+      (path_visibility & PATH_RAY_VISIBILITY_TRANSMIT) != 0u)
+  {
+    return false;
+  }
+  return true;
+}
+
 void main()
 {
   uint64_t path_index_ptr = arg_ptr(0);
@@ -28,6 +56,9 @@ void main()
   float isect_t = state_get_isect_t(state);
   vec3 ray_P = state_get_ray_P(state);
   vec3 ray_D = state_get_ray_D(state);
+  uint path_visibility = state_get_visibility(state);
+  uint path_flag = state_get_flag(state);
+  vec3 origin_N = state_get_mis_origin_n(state);
 
   /* Advance ray past this light */
   state_set_ray_tmin(state, intersection_t_offset(isect_t));
@@ -37,29 +68,10 @@ void main()
 
     float eval_fac = 0.0;
     float light_pdf = 0.0;
+    light_eval_from_intersection(
+        kl, ray_P, ray_D, isect_t, origin_N, path_flag, eval_fac, light_pdf);
 
-    if (kl.type == LIGHT_AREA) {
-      vec3 dir = vec3(kl.u[8], kl.u[9], kl.u[10]);
-      float invarea = kl.u[11];
-      float cos_l = dot(-ray_D, dir);
-      if (cos_l > 0.0) {
-        eval_fac = 0.25 * invarea;
-        light_pdf = (isect_t * isect_t * abs(invarea)) / cos_l;
-      }
-    }
-    else if (kl.type == LIGHT_POINT || kl.type == LIGHT_SPOT) {
-      float radius = kl.u[3];
-      float dist = length(kl.co - ray_P);
-      eval_fac = kl.u[4];
-      if (radius > 0.0 && dist > radius) {
-        float sin_t2 = min((radius * radius) / (dist * dist), 1.0);
-        float cos_t = safe_sqrtf(1.0 - sin_t2);
-        float solid_angle = M_2PI_F * (1.0 - cos_t);
-        light_pdf = (solid_angle > 0.0) ? (1.0 / solid_angle) : 0.0;
-      }
-    }
-
-    if (eval_fac > 0.0) {
+    if (eval_fac > 0.0 && is_light_visible_to_path(uint(kl.shader_id), path_visibility)) {
       vec3 shader_eval = vec3(1.0);
       if (!shader_constant_emission(kl.shader_id, shader_eval)) {
         VkShaderData sd;
@@ -83,16 +95,12 @@ void main()
 
       vec3 eval = shader_eval * kl.strength * eval_fac;
       if (reduce_max_v3(eval) > 0.0) {
-        uint path_flag = state_get_flag(state);
         float mis_w = 1.0;
         if ((path_flag & PATH_RAY_MIS_SKIP) == 0u && light_pdf > 0.0) {
-          float sel_pdf = 1.0;
+          float sel_pdf = params.data.integrator.distribution_pdf_lights;
           if (params.data.integrator.use_light_tree != 0 && params.arrays.light_to_tree != 0ul) {
             uint emitter_id = U32Buf(params.arrays.light_to_tree).v[kl.object_id];
-            sel_pdf = light_tree_selection_pdf(kl.object_id, emitter_id);
-          }
-          else {
-            sel_pdf = params.data.integrator.distribution_pdf_lights;
+            sel_pdf = light_tree_selection_pdf(ray_P, origin_N, path_flag, 0, emitter_id);
           }
           mis_w = power_heuristic(state_get_mis_ray_pdf(state), light_pdf * sel_pdf);
         }

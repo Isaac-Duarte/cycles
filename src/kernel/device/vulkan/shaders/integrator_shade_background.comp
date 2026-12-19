@@ -59,28 +59,106 @@ void main()
   int bounce = int(state_get_bounce(state));
   vec3 throughput = state_get_throughput(state);
 
+  vec3 ray_P = state_get_ray_P(state);
+  vec3 ray_D = state_get_ray_D(state);
+  vec3 origin_N = state_get_mis_origin_n(state);
+  float mis_ray_pdf = state_get_mis_ray_pdf(state);
+
   bool is_transparent_bg = (params.data.background.transparent != 0) &&
                            ((path_flag & PATH_RAY_TRANSPARENT_BACKGROUND) != 0u);
   float transparent = is_transparent_bg ? average_v3(throughput) : 0.0;
 
-  vec3 L = vec3(0.0);
-  if (!is_transparent_bg) {
-    int bg_shader = params.data.background.surface_shader;
-    if (bg_shader != SHADER_NONE && is_light_visible_to_path(uint(bg_shader), path_visibility)) {
-      vec3 ray_D = state_get_ray_D(state);
-      if (!shader_constant_emission(bg_shader, L)) {
-        VkShaderData sd;
-        shader_setup_from_background(ray_D, sd);
-        svm_eval_surface(sd, path_visibility, path_flag | PATH_RAY_EMISSION);
-        L = g_svm_background;
+  /* Unified loop over distant (sun) lights + background so svm_eval_surface and
+   * light_tree_selection_pdf each have only a single inlined call site. */
+  int num_lights = (params.arrays.lights != 0ul) ? params.data.integrator.num_lights : 0;
+  vec3 L_bg = vec3(0.0);
+
+  for (int step = 0; step <= num_lights; ++step) {
+    bool is_bg = (step == num_lights);
+    int eval_shader = SHADER_NONE;
+    int eval_object = OBJECT_NONE;
+    int eval_prim = PRIM_NONE;
+    vec3 eval_scale = vec3(1.0);
+    float light_pdf = 0.0;
+    bool use_mis = false;
+
+    if (!is_bg) {
+      KernelLight kl = LightBuf(params.arrays.lights).v[step];
+      if (kl.type != LIGHT_SUN || (uint(kl.shader_id) & SHADER_USE_MIS) == 0u) {
+        continue;
       }
-      float mis_w = light_mis_weight_forward_background(
-          ray_D, path_flag, state_get_mis_ray_pdf(state));
-      L *= mis_w;
+      if (kl.u[0] <= 0.0 || vector_angle(-kl.co, ray_D) > kl.u[0]) {
+        continue;
+      }
+      if (!is_light_visible_to_path(uint(kl.shader_id), path_visibility)) {
+        continue;
+      }
+      eval_shader = kl.shader_id;
+      eval_object = kl.object_id;
+      eval_prim = step;
+      eval_scale = kl.strength * kl.u[4];
+      light_pdf = kl.u[3];
+      use_mis = (params.data.integrator.use_direct_light != 0 &&
+                 (path_flag & PATH_RAY_MIS_SKIP) == 0u && mis_ray_pdf > 0.0 && light_pdf > 0.0);
+    }
+    else {
+      if (is_transparent_bg) {
+        continue;
+      }
+      eval_shader = params.data.background.surface_shader;
+      if (eval_shader == SHADER_NONE || !is_light_visible_to_path(uint(eval_shader), path_visibility))
+      {
+        continue;
+      }
+      eval_object = params.data.background.object_index;
+      use_mis = (params.data.integrator.use_direct_light != 0 &&
+                 params.data.background.use_mis != 0 && (path_flag & PATH_RAY_MIS_SKIP) == 0u &&
+                 mis_ray_pdf > 0.0);
+      if (use_mis) {
+        light_pdf = background_light_pdf(ray_D);
+      }
+    }
+
+    vec3 L = vec3(1.0);
+    if (!shader_constant_emission(eval_shader, L)) {
+      VkShaderData sd;
+      shader_setup_from_background(ray_D, sd);
+      if (!is_bg) {
+        sd.object = eval_object;
+        sd.prim = eval_prim;
+        sd.shader = eval_shader;
+        sd.shader_flag = ShaderBuf(params.arrays.shaders).v[sd.shader & int(SHADER_MASK)].flags;
+      }
+      svm_eval_surface(sd, path_visibility, path_flag | PATH_RAY_EMISSION);
+      L = is_bg ? g_svm_background : g_svm_emission;
+    }
+
+    L *= eval_scale;
+    if (reduce_max_v3(L) <= 0.0) {
+      continue;
+    }
+
+    if (use_mis) {
+      float sel_pdf = params.data.integrator.distribution_pdf_lights;
+      if (params.data.integrator.use_light_tree != 0 && params.arrays.light_to_tree != 0ul &&
+          eval_object >= 0)
+      {
+        uint emitter_id = U32Buf(params.arrays.light_to_tree).v[eval_object];
+        sel_pdf = light_tree_selection_pdf(ray_P, origin_N, path_flag, 0, emitter_id);
+      }
+      L *= power_heuristic(mis_ray_pdf, light_pdf * sel_pdf);
+    }
+
+    if (is_bg) {
+      L_bg = L;
+    }
+    else {
+      vec3 sun_contrib = film_clamp_light(throughput * L, bounce - 1);
+      film_write_combined(render_buffer, pixel_index, sample_idx, sun_contrib);
     }
   }
 
-  vec3 contribution = film_clamp_light(throughput * L, bounce - 1);
+  vec3 contribution = film_clamp_light(throughput * L_bg, bounce - 1);
   if (is_transparent_bg) {
     film_write_transparent(render_buffer, pixel_index, transparent);
   }

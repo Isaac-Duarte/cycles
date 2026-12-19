@@ -8,6 +8,33 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+vec2 regular_polygon_sample(float corners, float rotation, vec2 rand)
+{
+  float u = rand.x;
+  float v = rand.y;
+  float corner = floor(u * corners);
+  u = u * corners - corner;
+  u = sqrt(u);
+  v = v * u;
+  u = 1.0 - u;
+  float angle = M_PI_F / corners;
+  vec2 p = vec2((u + v) * cos(angle), (u - v) * sin(angle));
+  rotation += corner * 2.0 * angle;
+  float cr = cos(rotation);
+  float sr = sin(rotation);
+  return vec2(cr * p.x - sr * p.y, sr * p.x + cr * p.y);
+}
+
+vec2 camera_sample_aperture(vec2 rand)
+{
+  vec2 bokeh = (params.data.cam.blades == 0.0) ?
+                   sample_uniform_disk(rand) :
+                   regular_polygon_sample(
+                       params.data.cam.blades, params.data.cam.bladesrotation, rand);
+  bokeh.x *= params.data.cam.inv_aperture_ratio;
+  return bokeh;
+}
+
 float lookup_table_read(float x, int offset, int size)
 {
   float fx = saturatef(x) * float(size - 1);
@@ -63,8 +90,7 @@ void camera_sample_ray(uint x,
   if (params.data.cam.type == CAMERA_ORTHOGRAPHIC) {
     D = vec3(0.0, 0.0, 1.0);
     if (params.data.cam.aperturesize > 0.0) {
-      vec2 lens_uv = sample_uniform_disk(rand_lens) * params.data.cam.aperturesize;
-      lens_uv.x *= params.data.cam.inv_aperture_ratio;
+      vec2 lens_uv = camera_sample_aperture(rand_lens) * params.data.cam.aperturesize;
       vec3 Pfocus = D * params.data.cam.focaldistance;
       vec3 lens_uvw = vec3(lens_uv, 0.0);
       D = normalize(Pfocus - lens_uvw);
@@ -91,8 +117,7 @@ void camera_sample_ray(uint x,
     /* Perspective camera (default) */
     D = Pcamera;
     if (params.data.cam.aperturesize > 0.0) {
-      vec2 lens_uv = sample_uniform_disk(rand_lens) * params.data.cam.aperturesize;
-      lens_uv.x *= params.data.cam.inv_aperture_ratio;
+      vec2 lens_uv = camera_sample_aperture(rand_lens) * params.data.cam.aperturesize;
       float ft = params.data.cam.focaldistance / D.z;
       vec3 Pfocus = D * ft;
       P = vec3(lens_uv, 0.0);
