@@ -20,17 +20,8 @@ class VulkanDeviceQueue : public DeviceQueue {
   explicit VulkanDeviceQueue(VulkanDevice *device);
   ~VulkanDeviceQueue() override;
 
-  int num_sort_partitions(int max_num_paths, uint max_scene_shaders) const override
-  {
-    (void)max_num_paths;
-    (void)max_scene_shaders;
-    return 1;
-  }
-
-  bool supports_local_atomic_sort() const override
-  {
-    return false;
-  }
+  int num_sort_partitions(int max_num_paths, uint max_scene_shaders) const override;
+  bool supports_local_atomic_sort() const override;
 
   void init_execution() override;
   void load_image_info() override;
@@ -51,7 +42,7 @@ class VulkanDeviceQueue : public DeviceQueue {
   void get_memory_info(size_t &total, size_t &free) const override;
 
   bool ensure_recording();
-  void insert_compute_barrier();
+  void insert_barrier(bool dst_is_transfer);
 
   VulkanDevice *vk_device_ = nullptr;
   VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
@@ -60,6 +51,9 @@ class VulkanDeviceQueue : public DeviceQueue {
 
   bool recording_ = false;
   bool has_commands_ = false;
+  bool descriptor_set_bound_ = false;
+  bool pending_compute_write_ = false;
+  bool pending_transfer_write_ = false;
   bool debug_sync_each_dispatch_ = false;
 };
 

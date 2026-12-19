@@ -149,7 +149,7 @@ if(WITH_CYCLES_STANDALONE)
       COMMAND $<TARGET_FILE:cycles> --list-devices)
     set_tests_properties(cycles_vulkan_list_devices PROPERTIES
       PASS_REGULAR_EXPRESSION "VULKAN"
-      ENVIRONMENT "CYCLES_VULKAN_SHADER_DIR=${CMAKE_BINARY_DIR}/src/kernel/device/vulkan")
+      ENVIRONMENT "CYCLES_VULKAN_SHADER_DIR=${PROJECT_BINARY_DIR}/src/kernel/device/vulkan")
 
     if(EXISTS "${PROJECT_SOURCE_DIR}/examples/scene_cube_surface.xml")
       add_test(
@@ -163,7 +163,7 @@ if(WITH_CYCLES_STANDALONE)
           --output "${CMAKE_CURRENT_BINARY_DIR}/cycles_vulkan_smoke.png"
           "${PROJECT_SOURCE_DIR}/examples/scene_cube_surface.xml")
       set_tests_properties(cycles_vulkan_smoke PROPERTIES
-        ENVIRONMENT "CYCLES_VULKAN_SHADER_DIR=${CMAKE_BINARY_DIR}/src/kernel/device/vulkan")
+        ENVIRONMENT "CYCLES_VULKAN_SHADER_DIR=${PROJECT_BINARY_DIR}/src/kernel/device/vulkan")
     endif()
   endif()
 endif()

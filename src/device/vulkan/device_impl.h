@@ -8,13 +8,15 @@
 
 #  include <vulkan/vulkan.h>
 
-#  include <unordered_map>
+#  include <atomic>
+#  include <functional>
 
 #  include "device/device.h"
 #  include "device/vulkan/kernel.h"
 #  include "device/vulkan/queue.h"
 #  include "device/vulkan/util.h"
 #  include "kernel/device/vulkan/params.h"
+#  include "util/map.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -53,6 +55,8 @@ struct VulkanImage {
   uint32_t width = 0;
   uint32_t height = 0;
   uint32_t image_info_id = 0;
+  uint32_t sampler_idx = UINT32_MAX;
+  bool linear_filter_supported = true;
   size_t alloc_size = 0;
 };
 
@@ -60,6 +64,9 @@ class VulkanDevice : public Device {
  public:
   VulkanDevice(const DeviceInfo &info, Stats &stats, Profiler &profiler, bool headless);
   ~VulkanDevice() override;
+
+  const string &error_message() override;
+  void set_error(const string &error) override;
 
   BVHLayoutMask get_bvh_layout_mask(uint64_t kernel_features) const override;
 
@@ -106,6 +113,10 @@ class VulkanDevice : public Device {
   {
     return support_;
   }
+  const VkPhysicalDeviceProperties &dev_props() const
+  {
+    return dev_props_;
+  }
   const VulkanDeviceKernels &kernels() const
   {
     return kernels_;
@@ -121,6 +132,8 @@ class VulkanDevice : public Device {
   void set_film_convert(const KernelFilmConvert &kfc);
   bool load_image_info();
   bool has_pending_image_info() const;
+  void wait_queue_idle();
+  bool submit_one_shot(const std::function<void(VkCommandBuffer)> &record_fn, const char *label);
 
   /* Queue submission mutex (a single VulkanDevice may have short-lived queues). */
   thread_mutex queue_mutex;
@@ -179,17 +192,20 @@ class VulkanDevice : public Device {
   VkCommandPool transfer_cmd_pool_ = VK_NULL_HANDLE;
   VkFence transfer_fence_ = VK_NULL_HANDLE;
 
+  mutable thread_mutex error_mutex_;
+  mutable thread_mutex params_mutex_;
+
   VulkanMem params_mem_{};
   VulkanKernelParams *params_mapped_ = nullptr;
 
   mutable thread_mutex mem_mutex_;
-  std::unordered_map<device_ptr, VulkanMem> mem_map_;
-  std::unordered_map<device_ptr, VulkanImage> image_map_;
+  unordered_map<device_ptr, VulkanMem> mem_map_;
+  unordered_map<device_ptr, VulkanImage> image_map_;
 
   mutable thread_mutex image_info_mutex_;
   vector<KernelImageInfo> image_info_host_;
   VulkanMem image_info_mem_{};
-  bool need_image_info_ = false;
+  std::atomic<bool> need_image_info_{false};
 
   /* Hardware ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query). */
   bool use_hwrt_ = false;
@@ -198,7 +214,7 @@ class VulkanDevice : public Device {
   VkAccelerationStructureKHR active_tlas_ = VK_NULL_HANDLE;
   BVH *active_tlas_bvh_ = nullptr;
   mutable thread_mutex bvh_mutex_;
-  std::unordered_map<BVH *, VulkanAS> bvh_as_map_;
+  unordered_map<BVH *, VulkanAS> bvh_as_map_;
 };
 
 CCL_NAMESPACE_END

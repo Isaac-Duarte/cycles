@@ -22,30 +22,24 @@ CCL_NAMESPACE_BEGIN
 bool device_vulkan_init()
 {
 #ifdef WITH_VULKAN
-  static bool initialized = false;
-  static bool result = false;
+  static const bool result = []() {
+    VkInstance instance = VK_NULL_HANDLE;
+    const VkResult vk_res = vulkan_create_instance(instance);
+    if (vk_res != VK_SUCCESS) {
+      LOG_WARNING << "Vulkan initialization failed: " << vk_result_string(vk_res);
+      return false;
+    }
 
-  if (initialized) {
-    return result;
-  }
+    uint32_t device_count = 0;
+    const VkResult enum_res = vkEnumeratePhysicalDevices(instance, &device_count, nullptr);
+    vkDestroyInstance(instance, nullptr);
 
-  initialized = true;
-
-  VkInstance instance = VK_NULL_HANDLE;
-  const VkResult vk_res = vulkan_create_instance(instance);
-  if (vk_res != VK_SUCCESS) {
-    LOG_WARNING << "Vulkan initialization failed: " << vk_result_string(vk_res);
-    return false;
-  }
-
-  uint32_t device_count = 0;
-  vkEnumeratePhysicalDevices(instance, &device_count, nullptr);
-  vkDestroyInstance(instance, nullptr);
-
-  result = (device_count > 0);
-  if (!result) {
-    LOG_INFO << "Vulkan: No physical devices found.";
-  }
+    if (enum_res != VK_SUCCESS || device_count == 0) {
+      LOG_INFO << "Vulkan: No physical devices found.";
+      return false;
+    }
+    return true;
+  }();
   return result;
 #else
   return false;
@@ -86,7 +80,17 @@ void device_vulkan_info(vector<DeviceInfo> &devices)
   }
 
   vector<VkPhysicalDevice> phys_devices(device_count);
-  vkEnumeratePhysicalDevices(instance, &device_count, phys_devices.data());
+  const VkResult enum_res = vkEnumeratePhysicalDevices(
+      instance, &device_count, phys_devices.data());
+  if (enum_res != VK_SUCCESS && enum_res != VK_INCOMPLETE) {
+    vkDestroyInstance(instance, nullptr);
+    return;
+  }
+  phys_devices.resize(device_count);
+
+  const string shader_dir = VulkanDeviceKernels::resolve_shader_dir();
+  const bool has_mnee_shader = path_exists(
+      path_join(shader_dir, "integrator_intersect_mnee.spv"));
 
   set<string> unique_ids;
   for (uint32_t i = 0; i < device_count; i++) {
@@ -107,19 +111,6 @@ void device_vulkan_info(vector<DeviceInfo> &devices)
       id += string_printf("_ID_%u", i);
     }
     unique_ids.insert(id);
-
-    /* Enable MNEE automatically when integrator_intersect_mnee.spv is present. */
-    string shader_dir;
-    if (const char *env_dir = getenv("CYCLES_VULKAN_SHADER_DIR")) {
-      if (env_dir[0] != '\0') {
-        shader_dir = env_dir;
-      }
-    }
-    if (shader_dir.empty()) {
-      shader_dir = path_get("lib/vulkan");
-    }
-    const bool has_mnee_shader = path_exists(
-        path_join(shader_dir, "integrator_intersect_mnee.spv"));
 
     /* Enable hardware ray tracing by default whenever VK_KHR_acceleration_structure and
      * VK_KHR_ray_query are supported; allow CYCLES_VULKAN_HWRT=0 to force BVH2. */
@@ -173,9 +164,20 @@ string device_vulkan_capabilities()
   }
 
   uint32_t device_count = 0;
-  vkEnumeratePhysicalDevices(instance, &device_count, nullptr);
+  if (vkEnumeratePhysicalDevices(instance, &device_count, nullptr) != VK_SUCCESS ||
+      device_count == 0)
+  {
+    vkDestroyInstance(instance, nullptr);
+    return "";
+  }
   vector<VkPhysicalDevice> phys_devices(device_count);
-  vkEnumeratePhysicalDevices(instance, &device_count, phys_devices.data());
+  const VkResult enum_res = vkEnumeratePhysicalDevices(
+      instance, &device_count, phys_devices.data());
+  if (enum_res != VK_SUCCESS && enum_res != VK_INCOMPLETE) {
+    vkDestroyInstance(instance, nullptr);
+    return "";
+  }
+  phys_devices.resize(device_count);
 
   string capabilities;
   for (uint32_t i = 0; i < device_count; i++) {

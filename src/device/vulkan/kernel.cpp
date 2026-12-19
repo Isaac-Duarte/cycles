@@ -17,7 +17,9 @@
 
 #  include <cstdlib>
 #  include <filesystem>
-#  ifndef _WIN32
+#  ifdef _WIN32
+#    include <process.h>
+#  else
 #    include <unistd.h>
 #  endif
 
@@ -47,6 +49,15 @@ string VulkanDeviceKernels::resolve_shader_dir()
 bool VulkanDeviceKernels::init_layouts(VulkanDevice *device)
 {
   shader_dir_ = resolve_shader_dir();
+
+  has_local_atomic_sort_ =
+      path_exists(path_join(shader_dir_, "integrator_sort_bucket_pass.spv")) &&
+      path_exists(path_join(shader_dir_, "integrator_sort_write_pass.spv"));
+  if (const char *env_sort = getenv("CYCLES_VULKAN_LOCAL_ATOMIC_SORT")) {
+    if (env_sort[0] != '\0' && atoi(env_sort) == 0) {
+      has_local_atomic_sort_ = false;
+    }
+  }
 
   const bool bindless = device->support().has_bindless_textures;
   const bool hwrt = device->support().has_hwrt;
@@ -136,8 +147,12 @@ bool VulkanDeviceKernels::init_layouts(VulkanDevice *device)
     return false;
   }
 
-  /* Best-effort persistent on-disk VkPipelineCache. */
-  pipeline_cache_path_ = path_cache_get("vulkan_pipeline_cache.bin");
+  /* Best-effort persistent on-disk VkPipelineCache keyed by GPU & driver version. */
+  const VkPhysicalDeviceProperties &dev_props = device->dev_props();
+  pipeline_cache_path_ = path_cache_get(string_printf("vulkan_pipeline_cache_%04x_%04x_%08x.bin",
+                                                      dev_props.vendorID,
+                                                      dev_props.deviceID,
+                                                      dev_props.driverVersion));
   vector<uint8_t> cache_bytes;
   if (path_exists(pipeline_cache_path_)) {
     if (!path_read_binary(pipeline_cache_path_, cache_bytes)) {
@@ -195,12 +210,12 @@ void VulkanDeviceKernels::save_pipeline_cache(VkDevice vk_device)
   }
   data.resize(cache_size);
 
-#  ifndef _WIN32
-  const string tmp_path = string_printf(
-      "%s.tmp.%d", pipeline_cache_path_.c_str(), static_cast<int>(getpid()));
+#  ifdef _WIN32
+  const int pid = _getpid();
 #  else
-  const string tmp_path = pipeline_cache_path_ + ".tmp";
+  const int pid = static_cast<int>(getpid());
 #  endif
+  const string tmp_path = string_printf("%s.tmp.%d", pipeline_cache_path_.c_str(), pid);
 
   if (path_write_binary(tmp_path, data)) {
     std::error_code ec;
@@ -276,7 +291,7 @@ bool VulkanDeviceKernels::is_core_kernel(const DeviceKernel kernel)
 }
 
 bool VulkanDeviceKernels::should_preload_kernel(const DeviceKernel kernel,
-                                                const uint64_t kernel_features)
+                                                const uint64_t kernel_features) const
 {
   switch (kernel) {
     /* Core wavefront kernels (always preloaded). */
@@ -304,6 +319,10 @@ bool VulkanDeviceKernels::should_preload_kernel(const DeviceKernel kernel,
     case DEVICE_KERNEL_ADAPTIVE_SAMPLING_CONVERGENCE_FILTER_X:
     case DEVICE_KERNEL_ADAPTIVE_SAMPLING_CONVERGENCE_FILTER_Y:
       return true;
+
+    case DEVICE_KERNEL_INTEGRATOR_SORT_BUCKET_PASS:
+    case DEVICE_KERNEL_INTEGRATOR_SORT_WRITE_PASS:
+      return has_local_atomic_sort_;
 
     /* Feature-gated optional heavy kernels. */
     case DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE:

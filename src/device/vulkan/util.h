@@ -68,12 +68,16 @@ inline VkResult vulkan_create_instance(VkInstance &out_instance)
     loader_version = VK_API_VERSION_1_0;
   }
 
-  /* Request Vulkan 1.3 (or 1.4 if loader supports it, capped at 1.4). */
+  /* Request Vulkan 1.3 (or 1.4 if headers and loader support it, capped at 1.4). */
   uint32_t api_version = VK_API_VERSION_1_3;
+#  ifdef VK_API_VERSION_1_4
   if (loader_version >= VK_API_VERSION_1_4) {
     api_version = VK_API_VERSION_1_4;
   }
-  else if (loader_version < VK_API_VERSION_1_3) {
+  else
+#  endif
+      if (loader_version < VK_API_VERSION_1_3)
+  {
     api_version = loader_version;
   }
 
@@ -154,9 +158,20 @@ inline VulkanPhysicalDeviceSupport vulkan_check_physical_device(VkPhysicalDevice
 
   /* Query device extensions. */
   uint32_t ext_count = 0;
-  vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_count, nullptr);
+  VkResult ext_res = vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_count, nullptr);
+  if (ext_res != VK_SUCCESS) {
+    out.unsupported_reason = "Failed to enumerate device extensions";
+    return out;
+  }
   vector<VkExtensionProperties> exts(ext_count);
-  vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_count, exts.data());
+  if (ext_count > 0) {
+    ext_res = vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_count, exts.data());
+    if (ext_res != VK_SUCCESS && ext_res != VK_INCOMPLETE) {
+      out.unsupported_reason = "Failed to read device extensions";
+      return out;
+    }
+    exts.resize(ext_count);
+  }
 
   const bool has_atomic_float_ext = vulkan_device_has_extension(
       exts, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
@@ -222,7 +237,14 @@ inline VulkanPhysicalDeviceSupport vulkan_check_physical_device(VkPhysicalDevice
     return out;
   }
 
-  /* Query subgroup size and acceleration structure properties. */
+  /* Query subgroup size, compute limits, and acceleration structure properties. */
+  if (props.limits.maxComputeWorkGroupInvocations < 256 ||
+      props.limits.maxComputeWorkGroupSize[0] < 256)
+  {
+    out.unsupported_reason = "maxComputeWorkGroupInvocations/Size[0] < 256";
+    return out;
+  }
+
   VkPhysicalDeviceAccelerationStructurePropertiesKHR accel_props{};
   accel_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
 
@@ -234,6 +256,17 @@ inline VulkanPhysicalDeviceSupport vulkan_check_physical_device(VkPhysicalDevice
   props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
   props2.pNext = &subgroup_props;
   vkGetPhysicalDeviceProperties2(phys, &props2);
+
+  const VkSubgroupFeatureFlags required_subgroup_ops =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+      VK_SUBGROUP_FEATURE_BALLOT_BIT;
+  if ((subgroup_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) == 0 ||
+      (subgroup_props.supportedOperations & required_subgroup_ops) != required_subgroup_ops)
+  {
+    out.unsupported_reason = "Missing compute subgroup basic/arithmetic/ballot support";
+    return out;
+  }
+
   out.subgroup_size = subgroup_props.subgroupSize ? subgroup_props.subgroupSize : 32;
   if (has_hwrt_exts && accel_props.minAccelerationStructureScratchOffsetAlignment > 0) {
     out.min_as_scratch_alignment = accel_props.minAccelerationStructureScratchOffsetAlignment;
@@ -249,6 +282,22 @@ inline VulkanPhysicalDeviceSupport vulkan_check_physical_device(VkPhysicalDevice
                               (vk12_feats.runtimeDescriptorArray == VK_TRUE);
   out.has_hwrt = has_hwrt_exts && (accel_struct_feats.accelerationStructure == VK_TRUE) &&
                  (ray_query_feats.rayQuery == VK_TRUE);
+
+  /* Core precompiled SPIR-V shaders unconditionally require atomic float add,
+   * bindless sampled image arrays, and VK_KHR_ray_query / VK_KHR_acceleration_structure. */
+  if (!out.has_atomic_float_add) {
+    out.unsupported_reason = "Missing VK_EXT_shader_atomic_float (shaderBufferFloat32AtomicAdd)";
+    return out;
+  }
+  if (!out.has_bindless_textures) {
+    out.unsupported_reason = "Missing Vulkan 1.2 descriptorIndexing / bindless sampled image support";
+    return out;
+  }
+  if (!out.has_hwrt) {
+    out.unsupported_reason = "Missing VK_KHR_acceleration_structure / VK_KHR_ray_query support";
+    return out;
+  }
+
   out.supported = true;
   return out;
 }

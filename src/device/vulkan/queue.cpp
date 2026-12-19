@@ -72,12 +72,18 @@ VulkanDeviceQueue::~VulkanDeviceQueue()
     return;
   }
 
-  if (recording_ && has_commands_) {
+  if (recording_ && has_commands_ && !vk_device_->have_error()) {
     synchronize();
   }
-  else if (recording_) {
-    vkEndCommandBuffer(cmd_buf_);
-    recording_ = false;
+  else {
+    if (recording_ && cmd_buf_ != VK_NULL_HANDLE) {
+      vkEndCommandBuffer(cmd_buf_);
+      recording_ = false;
+      has_commands_ = false;
+    }
+    if (vk_device_->have_error()) {
+      vk_device_->wait_queue_idle();
+    }
   }
 
   if (fence_ != VK_NULL_HANDLE) {
@@ -91,16 +97,52 @@ VulkanDeviceQueue::~VulkanDeviceQueue()
   }
 }
 
+bool VulkanDeviceQueue::supports_local_atomic_sort() const
+{
+  return vk_device_->kernels().has_local_atomic_sort() &&
+         vk_device_->dev_props().limits.maxComputeWorkGroupInvocations >= VULKAN_LOCAL_SIZE_SORT;
+}
+
+int VulkanDeviceQueue::num_sort_partitions(int max_num_paths, uint max_scene_shaders) const
+{
+  if (!supports_local_atomic_sort()) {
+    return 1;
+  }
+  const uint max_shared_ints =
+      vk_device_->dev_props().limits.maxComputeSharedMemorySize / uint(sizeof(int));
+  if (max_scene_shaders < min(300u, max_shared_ints)) {
+    return max(max_num_paths / 65536, 1);
+  }
+  return 1;
+}
+
 ConcurrentStatesParams VulkanDeviceQueue::concurrent_states_params() const
 {
-  ConcurrentStatesParams params;
-  int baseline = 262144;
+  size_t total = 0;
+  size_t free_mem = 0;
+  vk_device_->get_device_memory_info(total, free_mem);
+
+  int baseline = 4194304;
+  if (total > 0 && total < (size_t(8) << 30)) {
+    if (total >= (size_t(4) << 30)) {
+      baseline = 2097152;
+    }
+    else if (total >= (size_t(2) << 30)) {
+      baseline = 1048576;
+    }
+    else {
+      baseline = 524288;
+    }
+  }
+
   if (const char *env = getenv("CYCLES_VULKAN_MAX_STATES")) {
     const int parsed = atoi(env);
     if (parsed >= 1024) {
       baseline = parsed;
     }
   }
+
+  ConcurrentStatesParams params;
   params.baseline = baseline;
   params.min = min(65536, baseline);
   params.max = baseline;
@@ -115,12 +157,18 @@ void VulkanDeviceQueue::get_memory_info(size_t &total, size_t &free) const
 
 void VulkanDeviceQueue::init_execution()
 {
+  if (vk_device_->have_error()) {
+    return;
+  }
   vk_device_->load_image_info();
   debug_init_execution();
 }
 
 void VulkanDeviceQueue::load_image_info()
 {
+  if (vk_device_->have_error()) {
+    return;
+  }
   if (has_commands_) {
     synchronize();
   }
@@ -153,21 +201,37 @@ bool VulkanDeviceQueue::ensure_recording()
 
   recording_ = true;
   has_commands_ = false;
+  descriptor_set_bound_ = false;
+  pending_compute_write_ = false;
+  pending_transfer_write_ = false;
   return true;
 }
 
-void VulkanDeviceQueue::insert_compute_barrier()
+void VulkanDeviceQueue::insert_barrier(const bool dst_is_transfer)
 {
+  if (!pending_compute_write_ && !pending_transfer_write_) {
+    return;
+  }
+
   if (vk_device_->support().has_synchronization2) {
     VkMemoryBarrier2 barrier{};
     barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                           VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-    barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                           VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-    barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
-                            VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    if (pending_compute_write_) {
+      barrier.srcStageMask |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      barrier.srcAccessMask |= VK_ACCESS_2_SHADER_WRITE_BIT;
+    }
+    if (pending_transfer_write_) {
+      barrier.srcStageMask |= VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+      barrier.srcAccessMask |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    }
+    if (dst_is_transfer) {
+      barrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+      barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    }
+    else {
+      barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    }
 
     VkDependencyInfo dep{};
     dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
@@ -177,15 +241,28 @@ void VulkanDeviceQueue::insert_compute_barrier()
     vkCmdPipelineBarrier2(cmd_buf_, &dep);
   }
   else {
+    VkPipelineStageFlags src_stage = 0;
+    VkAccessFlags src_access = 0;
+    if (pending_compute_write_) {
+      src_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+      src_access |= VK_ACCESS_SHADER_WRITE_BIT;
+    }
+    if (pending_transfer_write_) {
+      src_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+      src_access |= VK_ACCESS_TRANSFER_WRITE_BIT;
+    }
+
     VkMemoryBarrier barrier{};
     barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.srcAccessMask = src_access;
+    barrier.dstAccessMask = dst_is_transfer ?
+                                (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) :
+                                (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
     vkCmdPipelineBarrier(cmd_buf_,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         src_stage,
+                         dst_is_transfer ? VK_PIPELINE_STAGE_TRANSFER_BIT :
+                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0,
                          1,
                          &barrier,
@@ -194,6 +271,9 @@ void VulkanDeviceQueue::insert_compute_barrier()
                          0,
                          nullptr);
   }
+
+  pending_compute_write_ = false;
+  pending_transfer_write_ = false;
 }
 
 bool VulkanDeviceQueue::enqueue(const DeviceKernel kernel,
@@ -212,6 +292,9 @@ bool VulkanDeviceQueue::enqueue(const DeviceKernel kernel,
       return false;
     }
     vk_device_->load_image_info();
+    if (vk_device_->have_error()) {
+      return false;
+    }
   }
 
   debug_enqueue_begin(kernel, work_size);
@@ -231,6 +314,21 @@ bool VulkanDeviceQueue::enqueue(const DeviceKernel kernel,
                                         device_kernel_as_string(kernel),
                                         args.count,
                                         VULKAN_MAX_PUSH_ARGS));
+    return false;
+  }
+
+  const uint32_t local_size = kernels.local_size(kernel);
+  const uint32_t group_count = divide_up(static_cast<uint32_t>(work_size), local_size);
+  const uint32_t max_groups_x = vk_device_->dev_props().limits.maxComputeWorkGroupCount[0];
+  if (group_count > max_groups_x) {
+    vk_device_->set_error(
+        string_printf("Vulkan: Dispatch workgroup count %u exceeds maxComputeWorkGroupCount[0] %u "
+                      "for kernel \"%s\" (work_size=%d, local_size=%u).",
+                      group_count,
+                      max_groups_x,
+                      device_kernel_as_string(kernel),
+                      work_size,
+                      local_size));
     return false;
   }
 
@@ -276,20 +374,21 @@ bool VulkanDeviceQueue::enqueue(const DeviceKernel kernel,
     return false;
   }
 
-  if (has_commands_) {
-    insert_compute_barrier();
-  }
+  insert_barrier(/*dst_is_transfer=*/false);
 
-  VkDescriptorSet params_set = vk_device_->params_descriptor_set();
   vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-  vkCmdBindDescriptorSets(cmd_buf_,
-                          VK_PIPELINE_BIND_POINT_COMPUTE,
-                          kernels.pipeline_layout(),
-                          0,
-                          1,
-                          &params_set,
-                          0,
-                          nullptr);
+  if (!descriptor_set_bound_) {
+    VkDescriptorSet params_set = vk_device_->params_descriptor_set();
+    vkCmdBindDescriptorSets(cmd_buf_,
+                            VK_PIPELINE_BIND_POINT_COMPUTE,
+                            kernels.pipeline_layout(),
+                            0,
+                            1,
+                            &params_set,
+                            0,
+                            nullptr);
+    descriptor_set_bound_ = true;
+  }
   vkCmdPushConstants(cmd_buf_,
                      kernels.pipeline_layout(),
                      VK_SHADER_STAGE_COMPUTE_BIT,
@@ -297,10 +396,9 @@ bool VulkanDeviceQueue::enqueue(const DeviceKernel kernel,
                      sizeof(VulkanPushArgs),
                      &push);
 
-  const uint32_t local_size = kernels.local_size(kernel);
-  const uint32_t group_count = divide_up(static_cast<uint32_t>(work_size), local_size);
   vkCmdDispatch(cmd_buf_, group_count, 1, 1);
   has_commands_ = true;
+  pending_compute_write_ = true;
 
   if (debug_sync_each_dispatch_) {
     LOG_INFO << "Vulkan dispatch: " << device_kernel_as_string(kernel)
@@ -327,6 +425,9 @@ bool VulkanDeviceQueue::synchronize()
 
   VkResult res = vkEndCommandBuffer(cmd_buf_);
   recording_ = false;
+  descriptor_set_bound_ = false;
+  pending_compute_write_ = false;
+  pending_transfer_write_ = false;
   if (res != VK_SUCCESS) {
     vk_device_->set_error(
         string_printf("Vulkan: vkEndCommandBuffer failed (%s)", vk_result_string(res)));
@@ -397,20 +498,53 @@ void VulkanDeviceQueue::zero_to_device(device_memory &mem)
     return;
   }
 
-  if (has_commands_) {
-    insert_compute_barrier();
-  }
+  insert_barrier(/*dst_is_transfer=*/true);
 
   /* Record in-order GPU zero-fill (alloc_size is guaranteed 16-byte aligned). */
   vkCmdFillBuffer(cmd_buf_, vk_mem.buffer, 0, vk_mem.alloc_size, 0);
   has_commands_ = true;
+  pending_transfer_write_ = true;
 }
 
 void VulkanDeviceQueue::copy_to_device(device_memory &mem)
 {
   assert(mem.type != MEM_IMAGE_TEXTURE);
 
-  if (mem.memory_size() == 0 || vk_device_->have_error()) {
+  const size_t size = mem.memory_size();
+  if (size == 0 || vk_device_->have_error()) {
+    return;
+  }
+
+  if (!mem.host_pointer) {
+    return;
+  }
+
+  if (mem.device_pointer == 0) {
+    if (mem.type == MEM_GLOBAL) {
+      vk_device_->mem_copy_to(mem);
+      return;
+    }
+    vk_device_->mem_alloc(mem);
+    if (!mem.device_pointer) {
+      return;
+    }
+  }
+
+  VulkanMem vk_mem;
+  if (!vk_device_->find_mem(mem.device_pointer, vk_mem)) {
+    return;
+  }
+
+  /* Inline small 4-byte-aligned updates via vkCmdUpdateBuffer (<= 65,536 B) to avoid
+   * flushing and stalling the active command buffer on host-side memcpy. */
+  if (size <= 65536 && (size & 3) == 0 && size <= vk_mem.alloc_size) {
+    if (!ensure_recording()) {
+      return;
+    }
+    insert_barrier(/*dst_is_transfer=*/true);
+    vkCmdUpdateBuffer(cmd_buf_, vk_mem.buffer, 0, size, mem.host_pointer);
+    has_commands_ = true;
+    pending_transfer_write_ = true;
     return;
   }
 
@@ -425,20 +559,15 @@ void VulkanDeviceQueue::copy_to_device(device_memory &mem)
     return;
   }
 
-  if (mem.device_pointer == 0) {
+  if (size > vk_mem.alloc_size) {
+    vk_device_->mem_free(mem);
     vk_device_->mem_alloc(mem);
+    if (!vk_device_->find_mem(mem.device_pointer, vk_mem)) {
+      return;
+    }
   }
 
-  if (!mem.host_pointer || !mem.device_pointer) {
-    return;
-  }
-
-  VulkanMem vk_mem;
-  if (!vk_device_->find_mem(mem.device_pointer, vk_mem)) {
-    return;
-  }
-
-  memcpy(vk_mem.mapped, mem.host_pointer, mem.memory_size());
+  memcpy(vk_mem.mapped, mem.host_pointer, size);
 }
 
 void VulkanDeviceQueue::copy_from_device(device_memory &mem)

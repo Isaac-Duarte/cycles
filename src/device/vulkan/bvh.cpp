@@ -189,63 +189,34 @@ bool VulkanDevice::build_empty_tlas(VulkanAS &out_as)
   range_info.primitiveCount = 0;
   const VkAccelerationStructureBuildRangeInfoKHR *p_range = &range_info;
 
-  {
-    const thread_scoped_lock lock(queue_mutex);
+  const bool build_ok = submit_one_shot(
+      [&](VkCommandBuffer cmd) {
+        rt_funcs_.cmd_build_as(cmd, 1, &build_info, &p_range);
 
-    VkCommandBufferAllocateInfo alloc_info{};
-    alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    alloc_info.commandPool = transfer_cmd_pool_;
-    alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    alloc_info.commandBufferCount = 1;
-
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    res = vkAllocateCommandBuffers(vk_device_, &alloc_info, &cmd);
-    if (res == VK_SUCCESS) {
-      VkCommandBufferBeginInfo begin_info{};
-      begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-      begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-      vkBeginCommandBuffer(cmd, &begin_info);
-
-      rt_funcs_.cmd_build_as(cmd, 1, &build_info, &p_range);
-
-      VkMemoryBarrier barrier{};
-      barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-      barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-      barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-      vkCmdPipelineBarrier(cmd,
-                           VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           0,
-                           1,
-                           &barrier,
-                           0,
-                           nullptr,
-                           0,
-                           nullptr);
-
-      vkEndCommandBuffer(cmd);
-
-      vkResetFences(vk_device_, 1, &transfer_fence_);
-      VkSubmitInfo submit{};
-      submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-      submit.commandBufferCount = 1;
-      submit.pCommandBuffers = &cmd;
-      res = vkQueueSubmit(vk_queue_, 1, &submit, transfer_fence_);
-      if (res == VK_SUCCESS) {
-        res = vkWaitForFences(vk_device_, 1, &transfer_fence_, VK_TRUE, UINT64_MAX);
-      }
-      vkFreeCommandBuffers(vk_device_, transfer_cmd_pool_, 1, &cmd);
-    }
-  }
+        VkMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0,
+                             1,
+                             &barrier,
+                             0,
+                             nullptr,
+                             0,
+                             nullptr);
+      },
+      "build_empty_tlas");
 
   destroy_buffer(scratch_buf);
   destroy_buffer(inst_buf);
 
-  if (res != VK_SUCCESS) {
+  if (!build_ok) {
     rt_funcs_.destroy_as(vk_device_, out_as.handle, nullptr);
     out_as.handle = VK_NULL_HANDLE;
     destroy_buffer(out_as.buffer);
-    set_error(string_printf("Vulkan: Empty TLAS build failed (%s)", vk_result_string(res)));
     return false;
   }
 
@@ -379,65 +350,36 @@ bool VulkanDevice::build_blas(BVHVulkan *bvh_vk, VulkanAS &out_as)
   range_info.primitiveCount = prim_count;
   const VkAccelerationStructureBuildRangeInfoKHR *p_range = &range_info;
 
-  {
-    const thread_scoped_lock lock(queue_mutex);
+  const bool build_ok = submit_one_shot(
+      [&](VkCommandBuffer cmd) {
+        rt_funcs_.cmd_build_as(cmd, 1, &build_info, &p_range);
 
-    VkCommandBufferAllocateInfo alloc_info{};
-    alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    alloc_info.commandPool = transfer_cmd_pool_;
-    alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    alloc_info.commandBufferCount = 1;
-
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    res = vkAllocateCommandBuffers(vk_device_, &alloc_info, &cmd);
-    if (res == VK_SUCCESS) {
-      VkCommandBufferBeginInfo begin_info{};
-      begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-      begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-      vkBeginCommandBuffer(cmd, &begin_info);
-
-      rt_funcs_.cmd_build_as(cmd, 1, &build_info, &p_range);
-
-      VkMemoryBarrier barrier{};
-      barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-      barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-      barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-      vkCmdPipelineBarrier(cmd,
-                           VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                           VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
-                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           0,
-                           1,
-                           &barrier,
-                           0,
-                           nullptr,
-                           0,
-                           nullptr);
-
-      vkEndCommandBuffer(cmd);
-
-      vkResetFences(vk_device_, 1, &transfer_fence_);
-      VkSubmitInfo submit{};
-      submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-      submit.commandBufferCount = 1;
-      submit.pCommandBuffers = &cmd;
-      res = vkQueueSubmit(vk_queue_, 1, &submit, transfer_fence_);
-      if (res == VK_SUCCESS) {
-        res = vkWaitForFences(vk_device_, 1, &transfer_fence_, VK_TRUE, UINT64_MAX);
-      }
-      vkFreeCommandBuffers(vk_device_, transfer_cmd_pool_, 1, &cmd);
-    }
-  }
+        VkMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                             VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0,
+                             1,
+                             &barrier,
+                             0,
+                             nullptr,
+                             0,
+                             nullptr);
+      },
+      "build_blas");
 
   destroy_buffer(scratch_buf);
   destroy_buffer(idx_buf);
   destroy_buffer(vert_buf);
 
-  if (res != VK_SUCCESS) {
+  if (!build_ok) {
     rt_funcs_.destroy_as(vk_device_, out_as.handle, nullptr);
     out_as.handle = VK_NULL_HANDLE;
     destroy_buffer(out_as.buffer);
-    set_error(string_printf("Vulkan: BLAS build failed (%s)", vk_result_string(res)));
     return false;
   }
 
@@ -460,7 +402,10 @@ bool VulkanDevice::build_tlas(BVHVulkan *bvh_vk, VulkanAS &out_as)
   size_t num_slots = bvh_vk->objects.size();
   for (Object *ob : bvh_vk->objects) {
     if (ob) {
-      num_slots = max(num_slots, size_t(ob->get_device_index()) + 1);
+      const int dev_idx = ob->get_device_index();
+      if (dev_idx >= 0) {
+        num_slots = max(num_slots, size_t(dev_idx) + 1);
+      }
     }
   }
 
@@ -493,11 +438,16 @@ bool VulkanDevice::build_tlas(BVHVulkan *bvh_vk, VulkanAS &out_as)
       continue;
     }
 
-    const uint32_t obj_idx = ob->get_device_index();
+    const int dev_idx = ob->get_device_index();
+    if (dev_idx < 0 || static_cast<size_t>(dev_idx) >= instances.size()) {
+      continue;
+    }
+    const uint32_t obj_idx = static_cast<uint32_t>(dev_idx);
     VkAccelerationStructureInstanceKHR &inst = instances[obj_idx];
 
     if (geom->is_instanced()) {
       /* ccl::Transform is 3 rows of float4 (row-major 3x4), identical to VkTransformMatrixKHR. */
+      static_assert(sizeof(Transform) == sizeof(inst.transform.matrix));
       const Transform &tfm = ob->get_tfm();
       memcpy(inst.transform.matrix, &tfm, sizeof(inst.transform.matrix));
     }
@@ -598,63 +548,34 @@ bool VulkanDevice::build_tlas(BVHVulkan *bvh_vk, VulkanAS &out_as)
   range_info.primitiveCount = prim_count;
   const VkAccelerationStructureBuildRangeInfoKHR *p_range = &range_info;
 
-  {
-    const thread_scoped_lock lock(queue_mutex);
+  const bool build_ok = submit_one_shot(
+      [&](VkCommandBuffer cmd) {
+        rt_funcs_.cmd_build_as(cmd, 1, &build_info, &p_range);
 
-    VkCommandBufferAllocateInfo alloc_info{};
-    alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    alloc_info.commandPool = transfer_cmd_pool_;
-    alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    alloc_info.commandBufferCount = 1;
-
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    res = vkAllocateCommandBuffers(vk_device_, &alloc_info, &cmd);
-    if (res == VK_SUCCESS) {
-      VkCommandBufferBeginInfo begin_info{};
-      begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-      begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-      vkBeginCommandBuffer(cmd, &begin_info);
-
-      rt_funcs_.cmd_build_as(cmd, 1, &build_info, &p_range);
-
-      VkMemoryBarrier barrier{};
-      barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-      barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-      barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-      vkCmdPipelineBarrier(cmd,
-                           VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           0,
-                           1,
-                           &barrier,
-                           0,
-                           nullptr,
-                           0,
-                           nullptr);
-
-      vkEndCommandBuffer(cmd);
-
-      vkResetFences(vk_device_, 1, &transfer_fence_);
-      VkSubmitInfo submit{};
-      submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-      submit.commandBufferCount = 1;
-      submit.pCommandBuffers = &cmd;
-      res = vkQueueSubmit(vk_queue_, 1, &submit, transfer_fence_);
-      if (res == VK_SUCCESS) {
-        res = vkWaitForFences(vk_device_, 1, &transfer_fence_, VK_TRUE, UINT64_MAX);
-      }
-      vkFreeCommandBuffers(vk_device_, transfer_cmd_pool_, 1, &cmd);
-    }
-  }
+        VkMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0,
+                             1,
+                             &barrier,
+                             0,
+                             nullptr,
+                             0,
+                             nullptr);
+      },
+      "build_tlas");
 
   destroy_buffer(scratch_buf);
   destroy_buffer(inst_buf);
 
-  if (res != VK_SUCCESS) {
+  if (!build_ok) {
     rt_funcs_.destroy_as(vk_device_, out_as.handle, nullptr);
     out_as.handle = VK_NULL_HANDLE;
     destroy_buffer(out_as.buffer);
-    set_error(string_printf("Vulkan: TLAS build failed (%s)", vk_result_string(res)));
     return false;
   }
 
@@ -686,6 +607,9 @@ void VulkanDevice::build_bvh_vulkan(BVHVulkan *bvh_vk, Progress & /*progress*/, 
   }
 
   if (as.handle != VK_NULL_HANDLE) {
+    if (bvh_vk->params.top_level) {
+      wait_queue_idle();
+    }
     const thread_scoped_lock lock(bvh_mutex_);
     bvh_as_map_[bvh_vk] = as;
     if (bvh_vk->params.top_level) {
@@ -693,6 +617,7 @@ void VulkanDevice::build_bvh_vulkan(BVHVulkan *bvh_vk, Progress & /*progress*/, 
       active_tlas_bvh_ = bvh_vk;
       update_tlas_descriptor(active_tlas_);
       if (params_mapped_) {
+        const thread_scoped_lock p_lock(params_mutex_);
         params_mapped_->data_ext.integrator.bvh_use_hwrt = 1;
       }
     }
@@ -706,6 +631,7 @@ void VulkanDevice::build_bvh(BVH *bvh, Progress &progress, const bool refit)
   }
   else {
     if (params_mapped_ && bvh->params.top_level) {
+      const thread_scoped_lock p_lock(params_mutex_);
       params_mapped_->data_ext.integrator.bvh_use_hwrt = 0;
     }
     Device::build_bvh(bvh, progress, refit);
@@ -720,6 +646,7 @@ void VulkanDevice::release_bvh(BVH *bvh)
 
   VulkanAS old_as{};
   bool found = false;
+  bool was_active_tlas = false;
   {
     const thread_scoped_lock lock(bvh_mutex_);
     auto it = bvh_as_map_.find(bvh);
@@ -731,20 +658,23 @@ void VulkanDevice::release_bvh(BVH *bvh)
       if (active_tlas_bvh_ == bvh) {
         active_tlas_ = VK_NULL_HANDLE;
         active_tlas_bvh_ = nullptr;
-        if (dummy_tlas_.handle != VK_NULL_HANDLE) {
-          update_tlas_descriptor(dummy_tlas_.handle);
-        }
-        if (params_mapped_) {
-          params_mapped_->data_ext.integrator.bvh_use_hwrt = 0;
-        }
+        was_active_tlas = true;
       }
     }
   }
 
   if (found) {
-    {
-      const thread_scoped_lock lock(queue_mutex);
-      vkQueueWaitIdle(vk_queue_);
+    /* Wait for in-flight GPU work BEFORE updating non-UPDATE_AFTER_BIND TLAS descriptor
+     * or destroying the acceleration structure. */
+    wait_queue_idle();
+    if (was_active_tlas) {
+      if (dummy_tlas_.handle != VK_NULL_HANDLE) {
+        update_tlas_descriptor(dummy_tlas_.handle);
+      }
+      if (params_mapped_) {
+        const thread_scoped_lock p_lock(params_mutex_);
+        params_mapped_->data_ext.integrator.bvh_use_hwrt = 0;
+      }
     }
     destroy_as(old_as);
   }

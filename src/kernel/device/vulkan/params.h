@@ -25,10 +25,31 @@ CCL_NAMESPACE_BEGIN
 
 static constexpr uint32_t VULKAN_LOCAL_SIZE_INTEGRATOR = 64;
 static constexpr uint32_t VULKAN_LOCAL_SIZE_SCAN = 256;
+static constexpr uint32_t VULKAN_LOCAL_SIZE_SORT = 1024;
+
+/* Specialization constant IDs shared across C++ pipeline creation and GLSL shaders. */
+static constexpr uint32_t VULKAN_SPEC_ID_USE_HWRT = 0;
+static constexpr uint32_t VULKAN_SPEC_ID_SVM_STACK_SIZE = 1;
+static constexpr uint32_t VULKAN_SPEC_ID_SVM_FEATURES = 2;
+
+/* Scene SVM feature bitmask for SPEC_SVM_FEATURES (constant_id = 2). */
+static constexpr uint32_t VULKAN_SVM_FEATURE_PRINCIPLED = (1u << 0u);
+static constexpr uint32_t VULKAN_SVM_FEATURE_NOISE_PROCEDURAL = (1u << 1u);
+static constexpr uint32_t VULKAN_SVM_FEATURE_SKY = (1u << 2u);
+static constexpr uint32_t VULKAN_SVM_FEATURE_IMAGE_TEX = (1u << 3u);
+static constexpr uint32_t VULKAN_SVM_FEATURE_VOLUME = (1u << 4u);
+static constexpr uint32_t VULKAN_SVM_FEATURE_BUMP = (1u << 5u);
+static constexpr uint32_t VULKAN_SVM_FEATURE_SSS = (1u << 6u);
+static constexpr uint32_t VULKAN_SVM_FEATURE_TRANSPARENT = (1u << 7u);
+static constexpr uint32_t VULKAN_SVM_FEATURE_GLOSSY_GLASS = (1u << 8u);
+static constexpr uint32_t VULKAN_SVM_FEATURE_ALL = 0xFFFFFFFFu;
 
 inline uint32_t vulkan_kernel_local_size(const DeviceKernel kernel)
 {
   switch (kernel) {
+    case DEVICE_KERNEL_INTEGRATOR_SORT_BUCKET_PASS:
+    case DEVICE_KERNEL_INTEGRATOR_SORT_WRITE_PASS:
+      return VULKAN_LOCAL_SIZE_SORT;
     case DEVICE_KERNEL_INTEGRATOR_QUEUED_PATHS_ARRAY:
     case DEVICE_KERNEL_INTEGRATOR_QUEUED_SHADOW_PATHS_ARRAY:
     case DEVICE_KERNEL_INTEGRATOR_ACTIVE_PATHS_ARRAY:
@@ -701,6 +722,46 @@ struct VulkanFilmConvert {
 };
 static_assert(sizeof(VulkanFilmConvert) == 96);
 static_assert(sizeof(VulkanFilmConvert) == sizeof(KernelFilmConvert));
+static_assert(offsetof(VulkanFilmConvert, pass_offset) == offsetof(KernelFilmConvert, pass_offset));
+static_assert(offsetof(VulkanFilmConvert, pass_stride) == offsetof(KernelFilmConvert, pass_stride));
+static_assert(offsetof(VulkanFilmConvert, pass_use_exposure) ==
+              offsetof(KernelFilmConvert, pass_use_exposure));
+static_assert(offsetof(VulkanFilmConvert, pass_use_filter) ==
+              offsetof(KernelFilmConvert, pass_use_filter));
+static_assert(offsetof(VulkanFilmConvert, pass_divide) == offsetof(KernelFilmConvert, pass_divide));
+static_assert(offsetof(VulkanFilmConvert, pass_indirect) ==
+              offsetof(KernelFilmConvert, pass_indirect));
+static_assert(offsetof(VulkanFilmConvert, pass_combined) ==
+              offsetof(KernelFilmConvert, pass_combined));
+static_assert(offsetof(VulkanFilmConvert, pass_sample_count) ==
+              offsetof(KernelFilmConvert, pass_sample_count));
+static_assert(offsetof(VulkanFilmConvert, pass_adaptive_aux_buffer) ==
+              offsetof(KernelFilmConvert, pass_adaptive_aux_buffer));
+static_assert(offsetof(VulkanFilmConvert, pass_motion_weight) ==
+              offsetof(KernelFilmConvert, pass_motion_weight));
+static_assert(offsetof(VulkanFilmConvert, pass_shadow_catcher) ==
+              offsetof(KernelFilmConvert, pass_shadow_catcher));
+static_assert(offsetof(VulkanFilmConvert, pass_shadow_catcher_sample_count) ==
+              offsetof(KernelFilmConvert, pass_shadow_catcher_sample_count));
+static_assert(offsetof(VulkanFilmConvert, pass_shadow_catcher_matte) ==
+              offsetof(KernelFilmConvert, pass_shadow_catcher_matte));
+static_assert(offsetof(VulkanFilmConvert, pass_background) ==
+              offsetof(KernelFilmConvert, pass_background));
+static_assert(offsetof(VulkanFilmConvert, scale) == offsetof(KernelFilmConvert, scale));
+static_assert(offsetof(VulkanFilmConvert, exposure) == offsetof(KernelFilmConvert, exposure));
+static_assert(offsetof(VulkanFilmConvert, scale_exposure) ==
+              offsetof(KernelFilmConvert, scale_exposure));
+static_assert(offsetof(VulkanFilmConvert, use_approximate_shadow_catcher) ==
+              offsetof(KernelFilmConvert, use_approximate_shadow_catcher));
+static_assert(offsetof(VulkanFilmConvert, use_approximate_shadow_catcher_background) ==
+              offsetof(KernelFilmConvert, use_approximate_shadow_catcher_background));
+static_assert(offsetof(VulkanFilmConvert, show_active_pixels) ==
+              offsetof(KernelFilmConvert, show_active_pixels));
+static_assert(offsetof(VulkanFilmConvert, num_components) ==
+              offsetof(KernelFilmConvert, num_components));
+static_assert(offsetof(VulkanFilmConvert, pixel_stride) ==
+              offsetof(KernelFilmConvert, pixel_stride));
+static_assert(offsetof(VulkanFilmConvert, is_denoised) == offsetof(KernelFilmConvert, is_denoised));
 
 struct VulkanKernelParams {
   VulkanKernelData data;
@@ -711,6 +772,10 @@ struct VulkanKernelParams {
   VulkanKernelDataExt data_ext;
   VulkanIntegratorStateExt state_ext;
   VulkanFilmConvert film_convert;
+
+  /* Appended volume guiding denoised pass offsets (4456 / 4460; preserves all prior offsets). */
+  int32_t pass_volume_scatter_denoised;
+  int32_t pass_volume_transmit_denoised;
 };
 static_assert(offsetof(VulkanKernelParams, data) == 0);
 static_assert(offsetof(VulkanKernelParams, arrays) == 832);
@@ -718,7 +783,9 @@ static_assert(offsetof(VulkanKernelParams, state) == 1272);
 static_assert(offsetof(VulkanKernelParams, data_ext) == 2144);
 static_assert(offsetof(VulkanKernelParams, state_ext) == 3200);
 static_assert(offsetof(VulkanKernelParams, film_convert) == 4360);
-static_assert(sizeof(VulkanKernelParams) == 4456);
+static_assert(offsetof(VulkanKernelParams, pass_volume_scatter_denoised) == 4456);
+static_assert(offsetof(VulkanKernelParams, pass_volume_transmit_denoised) == 4460);
+static_assert(sizeof(VulkanKernelParams) == 4464);
 
 /* --------------------------------------------------------------------
  * Host Cycles Struct Layout Assertions (for GLSL scalar-layout mirrors).
@@ -808,11 +875,35 @@ static_assert(offsetof(KernelImageTexture, average_color) == 96);
 
 static_assert(sizeof(KernelImageUDIM) == 8);
 static_assert(sizeof(KernelTables) == 48);
+static_assert(offsetof(KernelTables, filter_table_offset) == 0);
+static_assert(offsetof(KernelTables, thin_film_table) == 40);
 static_assert(sizeof(KernelLightTreeNode) == 80);
 static_assert(sizeof(KernelLightTreeEmitter) == 32);
 static_assert(sizeof(KernelCurve) == 16);
+static_assert(offsetof(KernelCurve, shader_id) == 0);
+static_assert(offsetof(KernelCurve, first_key) == 4);
+static_assert(offsetof(KernelCurve, num_keys) == 8);
+static_assert(offsetof(KernelCurve, type) == 12);
 static_assert(sizeof(KernelCurveSegment) == 8);
+static_assert(offsetof(KernelCurveSegment, prim) == 0);
+static_assert(offsetof(KernelCurveSegment, type) == 4);
 static_assert(sizeof(KernelOctreeNode) == 16);
+static_assert(offsetof(KernelOctreeNode, parent) == 0);
+static_assert(offsetof(KernelOctreeNode, first_child) == 4);
+static_assert(offsetof(KernelOctreeNode, sigma) == 8);
 static_assert(sizeof(KernelOctreeRoot) == 32);
+static_assert(offsetof(KernelOctreeRoot, scale) == 0);
+static_assert(offsetof(KernelOctreeRoot, id) == 12);
+static_assert(offsetof(KernelOctreeRoot, translation) == 16);
+static_assert(offsetof(KernelOctreeRoot, shader) == 28);
+static_assert(sizeof(KernelShaderEvalInput) == 16);
+static_assert(offsetof(KernelShaderEvalInput, object) == 0);
+static_assert(offsetof(KernelShaderEvalInput, prim) == 4);
+static_assert(offsetof(KernelShaderEvalInput, u) == 8);
+static_assert(offsetof(KernelShaderEvalInput, v) == 12);
+static_assert(sizeof(KernelParticle) == 80);
+static_assert(sizeof(DecomposedTransform) == 64);
+static_assert(sizeof(packed_normal) == 4);
+static_assert(sizeof(Quaternion) == 16);
 
 CCL_NAMESPACE_END
