@@ -387,6 +387,8 @@ bool bvh2_intersect_shadow_all(int sh,
                                float ray_tmin,
                                float ray_tmax,
                                uint visibility,
+                               int self_object,
+                               int self_prim,
                                int self_light_object,
                                int self_light_prim,
                                int max_transparent_hits,
@@ -484,7 +486,9 @@ bool bvh2_intersect_shadow_all(int sh,
               int prim_obj = (object == OBJECT_NONE) ? int(prim_object_buf.v[prim_addr]) : object;
               int prim = int(prim_idx_buf.v[prim_addr]);
 
-              if (prim_obj == self_light_object && prim == self_light_prim) {
+              if ((prim_obj == self_object && prim == self_prim) ||
+                  (prim_obj == self_light_object && prim == self_light_prim))
+              {
                 continue;
               }
 

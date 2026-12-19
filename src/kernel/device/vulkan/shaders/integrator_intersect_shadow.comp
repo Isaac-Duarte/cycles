@@ -54,6 +54,8 @@ bool hwrt_intersect_shadow_opaque(vec3 ray_P,
                                   float ray_tmin,
                                   float ray_tmax,
                                   uint visibility,
+                                  int self_obj,
+                                  int self_prim,
                                   int light_obj,
                                   int light_prim)
 {
@@ -75,7 +77,9 @@ bool hwrt_intersect_shadow_opaque(vec3 ray_P,
       int cand_obj = rayQueryGetIntersectionInstanceIdEXT(rq, false);
       int cand_prim = int(prim_off_buf.v[cand_obj]) +
                       rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
-      if (cand_obj == light_obj && cand_prim == light_prim) {
+      if ((cand_obj == self_obj && cand_prim == self_prim) ||
+          (cand_obj == light_obj && cand_prim == light_prim))
+      {
         continue;
       }
       rayQueryConfirmIntersectionEXT(rq);
@@ -90,6 +94,8 @@ bool hwrt_intersect_shadow_all(int sh,
                                float ray_tmin,
                                float ray_tmax,
                                uint visibility,
+                               int self_obj,
+                               int self_prim,
                                int light_obj,
                                int light_prim,
                                int max_transparent_hits,
@@ -120,7 +126,9 @@ bool hwrt_intersect_shadow_all(int sh,
     int cand_obj = rayQueryGetIntersectionInstanceIdEXT(rq, false);
     int cand_prim = int(prim_off_buf.v[cand_obj]) +
                     rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
-    if (cand_obj == light_obj && cand_prim == light_prim) {
+    if ((cand_obj == self_obj && cand_prim == self_prim) ||
+        (cand_obj == light_obj && cand_prim == light_prim))
+    {
       continue;
     }
 
@@ -186,6 +194,8 @@ void main()
   vec3 ray_D = shadow_get_ray_D(sh);
   float ray_tmin = shadow_get_ray_tmin(sh);
   float ray_tmax = shadow_get_ray_tmax(sh);
+  int self_obj = shadow_get_isect_object(sh, 3);
+  int self_prim = shadow_get_isect_prim(sh, 3);
   int light_obj = shadow_get_ray_self_light_object(sh);
   int light_prim = shadow_get_ray_self_light_prim(sh);
 
@@ -203,6 +213,8 @@ void main()
                                              ray_tmin,
                                              ray_tmax,
                                              PATH_RAY_VISIBILITY_SHADOW,
+                                             self_obj,
+                                             self_prim,
                                              light_obj,
                                              light_prim,
                                              max_trans,
@@ -215,6 +227,8 @@ void main()
                                              ray_tmin,
                                              ray_tmax,
                                              PATH_RAY_VISIBILITY_SHADOW,
+                                             self_obj,
+                                             self_prim,
                                              light_obj,
                                              light_prim,
                                              max_trans,
@@ -234,8 +248,15 @@ void main()
   }
   else {
     if (use_hwrt) {
-      opaque_hit = hwrt_intersect_shadow_opaque(
-          ray_P, ray_D, ray_tmin, ray_tmax, PATH_RAY_VISIBILITY_SHADOW_OPAQUE, light_obj, light_prim);
+      opaque_hit = hwrt_intersect_shadow_opaque(ray_P,
+                                                ray_D,
+                                                ray_tmin,
+                                                ray_tmax,
+                                                PATH_RAY_VISIBILITY_SHADOW_OPAQUE,
+                                                self_obj,
+                                                self_prim,
+                                                light_obj,
+                                                light_prim);
     }
     else {
       BvhIntersection isect;
@@ -244,8 +265,8 @@ void main()
                                   ray_tmin,
                                   ray_tmax,
                                   PATH_RAY_VISIBILITY_SHADOW_OPAQUE,
-                                  OBJECT_NONE,
-                                  PRIM_NONE,
+                                  self_obj,
+                                  self_prim,
                                   light_obj,
                                   light_prim,
                                   true,
