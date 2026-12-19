@@ -31,6 +31,7 @@ static constexpr uint32_t VULKAN_LOCAL_SIZE_SORT = 1024;
 static constexpr uint32_t VULKAN_SPEC_ID_USE_HWRT = 0;
 static constexpr uint32_t VULKAN_SPEC_ID_SVM_STACK_SIZE = 1;
 static constexpr uint32_t VULKAN_SPEC_ID_SVM_FEATURES = 2;
+static constexpr uint32_t VULKAN_SPEC_ID_MAX_CLOSURES = 3;
 
 /* Scene SVM feature bitmask for SPEC_SVM_FEATURES (constant_id = 2). */
 static constexpr uint32_t VULKAN_SVM_FEATURE_PRINCIPLED = (1u << 0u);

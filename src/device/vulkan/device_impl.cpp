@@ -6,6 +6,7 @@
 
 #  include "device/vulkan/device_impl.h"
 
+#  include "kernel/svm/node_types.h"
 #  include "util/log.h"
 #  include "util/math_base.h"
 #  include "util/string.h"
@@ -1125,6 +1126,11 @@ void VulkanDevice::mem_alloc(device_memory &mem)
 void VulkanDevice::mem_copy_to(device_memory &mem)
 {
   if (mem.type == MEM_GLOBAL) {
+    if (mem.global_name() && strcmp(mem.global_name(), "svm_nodes") == 0 && mem.host_pointer &&
+        mem.data_size > 0)
+    {
+      analyze_svm_nodes(static_cast<const uint32_t *>(mem.host_pointer), mem.data_size);
+    }
     if (!mem.device_pointer) {
       generic_alloc(mem);
     }
@@ -2145,6 +2151,969 @@ void VulkanDevice::unpack_kernel_data(const KernelData &kd)
   /* Appended volume guiding denoised pass offsets. */
   params_mapped_->pass_volume_scatter_denoised = kd.film.pass_volume_scatter_denoised;
   params_mapped_->pass_volume_transmit_denoised = kd.film.pass_volume_transmit_denoised;
+
+  /* Derive scene SVM feature bitmask & max_closures for VkSpecializationInfo. */
+  const KernelSVMUsage &u = kd.svm_usage;
+  uint32_t svm_features = 0;
+  if (u.NODE_CLOSURE_BSDF || u.NODE_PRINCIPLED_VOLUME) {
+    svm_features |= VULKAN_SVM_FEATURE_PRINCIPLED;
+  }
+  if (u.NODE_TEX_NOISE || u.NODE_TEX_VORONOI || u.NODE_TEX_WAVE || u.NODE_TEX_MAGIC ||
+      u.NODE_TEX_BRICK || u.NODE_TEX_CHECKER || u.NODE_TEX_GRADIENT || u.NODE_TEX_WHITE_NOISE ||
+      u.NODE_TEX_GABOR)
+  {
+    svm_features |= VULKAN_SVM_FEATURE_NOISE_PROCEDURAL;
+  }
+  if (u.NODE_TEX_SKY) {
+    svm_features |= VULKAN_SVM_FEATURE_SKY;
+  }
+  if (u.NODE_TEX_IMAGE || u.NODE_TEX_IMAGE_DERIVATIVE || u.NODE_TEX_IMAGE_BOX ||
+      u.NODE_TEX_IMAGE_BOX_DERIVATIVE || u.NODE_TEX_ENVIRONMENT ||
+      u.NODE_TEX_ENVIRONMENT_DERIVATIVE || u.NODE_IES)
+  {
+    svm_features |= VULKAN_SVM_FEATURE_IMAGE_TEX;
+  }
+  if ((kd.kernel_features & KERNEL_FEATURE_VOLUME) != 0 || u.NODE_CLOSURE_VOLUME ||
+      u.NODE_VOLUME_COEFFICIENTS || u.NODE_PRINCIPLED_VOLUME)
+  {
+    svm_features |= VULKAN_SVM_FEATURE_VOLUME;
+  }
+  if (u.NODE_SET_BUMP || u.NODE_ENTER_BUMP_EVAL || u.NODE_LEAVE_BUMP_EVAL || u.NODE_NORMAL_MAP ||
+      u.NODE_CLOSURE_SET_NORMAL || u.NODE_TANGENT || u.NODE_TANGENT_DERIVATIVE || u.NODE_BEVEL)
+  {
+    svm_features |= VULKAN_SVM_FEATURE_BUMP;
+  }
+  if ((kd.kernel_features & KERNEL_FEATURE_SUBSURFACE) != 0) {
+    svm_features |= VULKAN_SVM_FEATURE_SSS;
+  }
+  if ((kd.kernel_features & KERNEL_FEATURE_TRANSPARENT) != 0 || u.NODE_CLOSURE_HOLDOUT) {
+    svm_features |= VULKAN_SVM_FEATURE_TRANSPARENT;
+  }
+  if ((kd.kernel_features & (KERNEL_FEATURE_NODE_BSDF | KERNEL_FEATURE_HAIR)) != 0 ||
+      u.NODE_CLOSURE_BSDF)
+  {
+    svm_features |= VULKAN_SVM_FEATURE_GLOSSY_GLASS;
+  }
+
+  const uint32_t spec_max_closures = (kd.max_closures <= 4) ? 4u : 8u;
+  kernels_.set_spec_from_kernel_data(svm_features, spec_max_closures);
+}
+
+void VulkanDevice::analyze_svm_nodes(const uint32_t *nodes, const size_t num_uints)
+{
+  uint32_t max_slot_end = 0;
+  bool has_principled = false;
+  bool has_glossy_glass = false;
+  bool scan_ok = true;
+
+  auto record_slot = [&](const SVMStackOffset off, const uint32_t width) {
+    if (off != SVM_STACK_INVALID) {
+      max_slot_end = max(max_slot_end, uint32_t(off) + width);
+    }
+  };
+
+  size_t off = 0;
+  while (off < num_uints) {
+    const uint32_t node_type = nodes[off++];
+
+    auto read_node = [&]<typename T>(T &out) -> bool {
+      constexpr size_t words = sizeof(T) / sizeof(uint32_t);
+      if (off + words > num_uints) {
+        scan_ok = false;
+        return false;
+      }
+      memcpy(&out, nodes + off, sizeof(T));
+      off += words;
+      return true;
+    };
+
+    switch (node_type) {
+      case NODE_END:
+      case NODE_AOV_START:
+      case NODE_NONE:
+      case NODE_PAD1:
+        break;
+      case NODE_SHADER_JUMP: {
+        SVMNodeShaderJump n{};
+        if (!read_node(n)) {
+          break;
+        }
+        break;
+      }
+      case NODE_CLOSURE_BSDF: {
+        SVMNodeClosureBsdf bsdf{};
+        if (!read_node(bsdf)) {
+          break;
+        }
+        record_slot(bsdf.mix_weight_offset, 1);
+        size_t extra_words = 0;
+        switch (bsdf.closure_type) {
+          case CLOSURE_BSDF_PRINCIPLED_ID:
+            has_principled = true;
+            has_glossy_glass = true;
+            extra_words = sizeof(SVMNodePrincipledBsdfData) / sizeof(uint32_t);
+            break;
+          case CLOSURE_BSDF_HAIR_CHIANG_ID:
+          case CLOSURE_BSDF_HAIR_HUANG_ID:
+            has_glossy_glass = true;
+            extra_words = sizeof(SVMNodePrincipledHairBsdfData) / sizeof(uint32_t);
+            break;
+          case CLOSURE_BSDF_PHYSICAL_CONDUCTOR:
+          case CLOSURE_BSDF_F82_CONDUCTOR:
+            has_glossy_glass = true;
+            extra_words = sizeof(SVMNodeMetallicBsdfData) / sizeof(uint32_t);
+            break;
+          case CLOSURE_BSDF_DIFFUSE_ID:
+          case CLOSURE_BSDF_OREN_NAYAR_ID:
+          case CLOSURE_BSDF_BURLEY_ID:
+            extra_words = sizeof(SVMNodeDiffuseBsdfData) / sizeof(uint32_t);
+            break;
+          case CLOSURE_BSDF_SHEEN_ID:
+          case CLOSURE_BSDF_ASHIKHMIN_VELVET_ID:
+            has_glossy_glass = true;
+            extra_words = sizeof(SVMNodeSimpleBsdfData) / sizeof(uint32_t);
+            break;
+          case CLOSURE_BSDF_TRANSLUCENT_ID:
+          case CLOSURE_BSDF_TRANSPARENT_ID:
+            extra_words = sizeof(SVMNodeSimpleBsdfData) / sizeof(uint32_t);
+            break;
+          case CLOSURE_BSDF_RAY_PORTAL_ID:
+            extra_words = sizeof(SVMNodeRayPortalBsdfData) / sizeof(uint32_t);
+            break;
+          case CLOSURE_BSDF_MICROFACET_GGX_ID:
+          case CLOSURE_BSDF_MICROFACET_BECKMANN_ID:
+          case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
+          case CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID:
+            has_glossy_glass = true;
+            extra_words = sizeof(SVMNodeGlossyBsdfData) / sizeof(uint32_t);
+            break;
+          case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
+          case CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID:
+            has_glossy_glass = true;
+            extra_words = sizeof(SVMNodeRefractionBsdfData) / sizeof(uint32_t);
+            break;
+          case CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID:
+          case CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID:
+          case CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID:
+            has_glossy_glass = true;
+            extra_words = sizeof(SVMNodeGlassBsdfData) / sizeof(uint32_t);
+            break;
+          case CLOSURE_BSDF_GLOSSY_TOON_ID:
+          case CLOSURE_BSDF_DIFFUSE_TOON_ID:
+            has_glossy_glass = true;
+            extra_words = sizeof(SVMNodeToonBsdfData) / sizeof(uint32_t);
+            break;
+          case CLOSURE_BSDF_HAIR_REFLECTION_ID:
+          case CLOSURE_BSDF_HAIR_TRANSMISSION_ID:
+            has_glossy_glass = true;
+            extra_words = sizeof(SVMNodeHairBsdfData) / sizeof(uint32_t);
+            break;
+          case CLOSURE_BSSRDF_BURLEY_ID:
+          case CLOSURE_BSSRDF_RANDOM_WALK_ID:
+          case CLOSURE_BSSRDF_RANDOM_WALK_LEGACY_ID:
+          case CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID:
+            extra_words = sizeof(SVMNodeBssrdfData) / sizeof(uint32_t);
+            break;
+          default:
+            has_glossy_glass = true;
+            extra_words = sizeof(SVMNodeSimpleBsdfData) / sizeof(uint32_t);
+            break;
+        }
+        if (off + extra_words > num_uints) {
+          scan_ok = false;
+          break;
+        }
+        off += extra_words;
+        break;
+      }
+      case NODE_CLOSURE_EMISSION: {
+        SVMNodeClosureEmission n{};
+        if (read_node(n)) {
+          record_slot(n.mix_weight_offset, 1);
+        }
+        break;
+      }
+      case NODE_CLOSURE_BACKGROUND: {
+        SVMNodeClosureBackground n{};
+        if (read_node(n)) {
+          record_slot(n.mix_weight_offset, 1);
+        }
+        break;
+      }
+      case NODE_CLOSURE_SET_WEIGHT: {
+        SVMNodeClosureSetWeight n{};
+        read_node(n);
+        break;
+      }
+      case NODE_CLOSURE_WEIGHT: {
+        SVMNodeClosureWeight n{};
+        if (read_node(n)) {
+          record_slot(n.weight_offset, 3);
+        }
+        break;
+      }
+      case NODE_EMISSION_WEIGHT: {
+        SVMNodeEmissionWeight n{};
+        read_node(n);
+        break;
+      }
+      case NODE_MIX_CLOSURE: {
+        SVMNodeMixClosure n{};
+        if (read_node(n)) {
+          record_slot(n.in_weight_offset, 1);
+          record_slot(n.weight1_offset, 1);
+          record_slot(n.weight2_offset, 1);
+        }
+        break;
+      }
+      case NODE_JUMP_IF_ZERO: {
+        SVMNodeJumpIfZero n{};
+        if (read_node(n)) {
+          record_slot(n.stack_offset, 1);
+        }
+        break;
+      }
+      case NODE_JUMP_IF_ONE: {
+        SVMNodeJumpIfOne n{};
+        if (read_node(n)) {
+          record_slot(n.stack_offset, 1);
+        }
+        break;
+      }
+      case NODE_GEOMETRY:
+      case NODE_GEOMETRY_DERIVATIVE: {
+        SVMNodeGeometry n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, (node_type == NODE_GEOMETRY_DERIVATIVE) ? 9 : 3);
+        }
+        break;
+      }
+      case NODE_CONVERT:
+      case NODE_CONVERT_DERIVATIVE: {
+        SVMNodeConvert n{};
+        if (read_node(n)) {
+          const uint32_t w = (node_type == NODE_CONVERT_DERIVATIVE) ? 9 : 3;
+          record_slot(n.from_offset, w);
+          record_slot(n.to_offset, w);
+        }
+        break;
+      }
+      case NODE_TEX_COORD:
+      case NODE_TEX_COORD_DERIVATIVE: {
+        SVMNodeTexCoord n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, (node_type == NODE_TEX_COORD_DERIVATIVE) ? 9 : 3);
+          if (n.texco_type == NODE_TEXCO_OBJECT_WITH_TRANSFORM) {
+            constexpr size_t tfm_words = sizeof(PackedTransform) / sizeof(uint32_t);
+            if (off + tfm_words > num_uints) {
+              scan_ok = false;
+            }
+            else {
+              off += tfm_words;
+            }
+          }
+        }
+        break;
+      }
+      case NODE_VALUE_F:
+      case NODE_VALUE_F_DERIVATIVE: {
+        SVMNodeValueF n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, (node_type == NODE_VALUE_F_DERIVATIVE) ? 3 : 1);
+        }
+        break;
+      }
+      case NODE_VALUE_V:
+      case NODE_VALUE_V_DERIVATIVE: {
+        SVMNodeValueV n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, (node_type == NODE_VALUE_V_DERIVATIVE) ? 9 : 3);
+        }
+        break;
+      }
+      case NODE_ATTR:
+      case NODE_ATTR_DERIVATIVE: {
+        SVMNodeAttr n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, (node_type == NODE_ATTR_DERIVATIVE) ? 9 : 3);
+        }
+        break;
+      }
+      case NODE_SET_DISPLACEMENT: {
+        SVMNodeSetDisplacement n{};
+        if (read_node(n)) {
+          record_slot(n.fac_offset, 3);
+        }
+        break;
+      }
+      case NODE_DISPLACEMENT: {
+        SVMNodeDisplacement n{};
+        if (read_node(n)) {
+          record_slot(n.normal_offset, 3);
+          record_slot(n.out_offset, 3);
+        }
+        break;
+      }
+      case NODE_VECTOR_DISPLACEMENT: {
+        SVMNodeVectorDisplacement n{};
+        if (read_node(n)) {
+          record_slot(n.displacement_offset, 3);
+        }
+        break;
+      }
+      case NODE_TEX_IMAGE:
+      case NODE_TEX_IMAGE_DERIVATIVE: {
+        SVMNodeTexImage n{};
+        if (read_node(n)) {
+          const uint32_t w = (node_type == NODE_TEX_IMAGE_DERIVATIVE) ? 9 : 3;
+          record_slot(n.co, w);
+          record_slot(n.out_offset, 3);
+          record_slot(n.alpha_offset, 1);
+        }
+        break;
+      }
+      case NODE_TEX_IMAGE_BOX:
+      case NODE_TEX_IMAGE_BOX_DERIVATIVE: {
+        SVMNodeTexImageBox n{};
+        if (read_node(n)) {
+          const uint32_t w = (node_type == NODE_TEX_IMAGE_BOX_DERIVATIVE) ? 9 : 3;
+          record_slot(n.co, w);
+          record_slot(n.out_offset, 3);
+          record_slot(n.alpha_offset, 1);
+        }
+        break;
+      }
+      case NODE_TEX_NOISE: {
+        SVMNodeTexNoise n{};
+        if (read_node(n)) {
+          record_slot(n.vector, 3);
+          record_slot(n.value_offset, 1);
+          record_slot(n.color_offset, 3);
+        }
+        break;
+      }
+      case NODE_SET_BUMP: {
+        SVMNodeSetBump n{};
+        if (read_node(n)) {
+          record_slot(n.normal_offset, 3);
+          record_slot(n.center_offset, 1);
+          record_slot(n.dx_offset, 1);
+          record_slot(n.dy_offset, 1);
+          record_slot(n.out_offset, 3);
+          record_slot(n.bump_state_offset, 16);
+        }
+        break;
+      }
+      case NODE_CLOSURE_SET_NORMAL: {
+        SVMNodeClosureSetNormal n{};
+        if (read_node(n)) {
+          record_slot(n.direction_offset, 3);
+          record_slot(n.normal_offset, 3);
+        }
+        break;
+      }
+      case NODE_ENTER_BUMP_EVAL: {
+        SVMNodeEnterBumpEval n{};
+        if (read_node(n)) {
+          record_slot(n.state_offset, 16);
+        }
+        break;
+      }
+      case NODE_LEAVE_BUMP_EVAL: {
+        SVMNodeLeaveBumpEval n{};
+        if (read_node(n)) {
+          record_slot(n.state_offset, 16);
+        }
+        break;
+      }
+      case NODE_HSV: {
+        SVMNodeHSV n{};
+        if (read_node(n)) {
+          record_slot(n.out_color_offset, 3);
+        }
+        break;
+      }
+      case NODE_CLOSURE_HOLDOUT: {
+        SVMNodeClosureHoldout n{};
+        if (read_node(n)) {
+          record_slot(n.mix_weight_offset, 1);
+        }
+        break;
+      }
+      case NODE_FRESNEL: {
+        SVMNodeFresnel n{};
+        if (read_node(n)) {
+          record_slot(n.normal_offset, 3);
+          record_slot(n.out_offset, 1);
+        }
+        break;
+      }
+      case NODE_LAYER_WEIGHT: {
+        SVMNodeLayerWeight n{};
+        if (read_node(n)) {
+          record_slot(n.normal_offset, 3);
+          record_slot(n.out_offset, 1);
+        }
+        break;
+      }
+      case NODE_CLOSURE_VOLUME: {
+        SVMNodeClosureVolume n{};
+        if (read_node(n)) {
+          record_slot(n.mix_weight_offset, 1);
+        }
+        break;
+      }
+      case NODE_VOLUME_COEFFICIENTS: {
+        SVMNodeVolumeCoefficients n{};
+        if (read_node(n)) {
+          record_slot(n.mix_weight_offset, 1);
+        }
+        break;
+      }
+      case NODE_PRINCIPLED_VOLUME: {
+        SVMNodePrincipledVolume n{};
+        has_principled = true;
+        if (read_node(n)) {
+          record_slot(n.mix_weight_offset, 1);
+        }
+        break;
+      }
+      case NODE_MATH: {
+        SVMNodeMath n{};
+        if (read_node(n)) {
+          record_slot(n.result_offset, 1);
+        }
+        break;
+      }
+      case NODE_BOOLEAN_MATH: {
+        SVMNodeBooleanMath n{};
+        if (read_node(n)) {
+          record_slot(n.result_offset, 1);
+        }
+        break;
+      }
+      case NODE_INTEGER_MATH: {
+        SVMNodeIntegerMath n{};
+        if (read_node(n)) {
+          record_slot(n.result_offset, 1);
+        }
+        break;
+      }
+      case NODE_VECTOR_MATH:
+      case NODE_VECTOR_MATH_DERIVATIVE: {
+        SVMNodeVectorMath n{};
+        if (read_node(n)) {
+          const uint32_t w = (node_type == NODE_VECTOR_MATH_DERIVATIVE) ? 9 : 3;
+          record_slot(n.value_offset, (node_type == NODE_VECTOR_MATH_DERIVATIVE) ? 3 : 1);
+          record_slot(n.vector_offset, w);
+        }
+        break;
+      }
+      case NODE_RGB_RAMP: {
+        SVMNodeRGBRamp n{};
+        if (read_node(n)) {
+          record_slot(n.color_offset, 3);
+          record_slot(n.alpha_offset, 1);
+          const size_t table_words = size_t(n.table_size) * 4;
+          if (off + table_words > num_uints) {
+            scan_ok = false;
+          }
+          else {
+            off += table_words;
+          }
+        }
+        break;
+      }
+      case NODE_GAMMA: {
+        SVMNodeGamma n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, 3);
+        }
+        break;
+      }
+      case NODE_BRIGHTCONTRAST: {
+        SVMNodeBrightContrast n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, 3);
+        }
+        break;
+      }
+      case NODE_LIGHT_PATH: {
+        SVMNodeLightPath n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, 1);
+        }
+        break;
+      }
+      case NODE_OBJECT_INFO: {
+        SVMNodeObjectInfo n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, 3);
+        }
+        break;
+      }
+      case NODE_PARTICLE_INFO: {
+        SVMNodeParticleInfo n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, 3);
+        }
+        break;
+      }
+      case NODE_HAIR_INFO: {
+        SVMNodeHairInfo n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, 3);
+        }
+        break;
+      }
+      case NODE_POINT_INFO: {
+        SVMNodePointInfo n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, 3);
+        }
+        break;
+      }
+      case NODE_TEXTURE_MAPPING:
+      case NODE_TEXTURE_MAPPING_DERIVATIVE: {
+        SVMNodeTextureMapping n{};
+        if (read_node(n)) {
+          const uint32_t w = (node_type == NODE_TEXTURE_MAPPING_DERIVATIVE) ? 9 : 3;
+          record_slot(n.vec_offset, w);
+          record_slot(n.out_offset, w);
+        }
+        break;
+      }
+      case NODE_MAPPING:
+      case NODE_MAPPING_DERIVATIVE: {
+        SVMNodeMapping n{};
+        if (read_node(n)) {
+          record_slot(n.result_offset, (node_type == NODE_MAPPING_DERIVATIVE) ? 9 : 3);
+        }
+        break;
+      }
+      case NODE_MIN_MAX: {
+        SVMNodeMinMax n{};
+        if (read_node(n)) {
+          record_slot(n.vec_offset, 3);
+          record_slot(n.out_offset, 3);
+        }
+        break;
+      }
+      case NODE_CAMERA: {
+        SVMNodeCamera n{};
+        if (read_node(n)) {
+          record_slot(n.vector_offset, 3);
+          record_slot(n.zdepth_offset, 1);
+          record_slot(n.distance_offset, 1);
+        }
+        break;
+      }
+      case NODE_TEX_ENVIRONMENT:
+      case NODE_TEX_ENVIRONMENT_DERIVATIVE: {
+        SVMNodeTexEnvironment n{};
+        if (read_node(n)) {
+          record_slot(n.co, (node_type == NODE_TEX_ENVIRONMENT_DERIVATIVE) ? 9 : 3);
+          record_slot(n.out_offset, 3);
+          record_slot(n.alpha_offset, 1);
+        }
+        break;
+      }
+      case NODE_TEX_SKY: {
+        SVMNodeTexSky n{};
+        if (read_node(n)) {
+          record_slot(n.dir_offset, 3);
+          record_slot(n.out_offset, 3);
+          const size_t extra =
+              (n.sky_type == NODE_SKY_PREETHAM || n.sky_type == NODE_SKY_HOSEK) ?
+                  (sizeof(SVMNodeTexSkyPreethamData) / sizeof(uint32_t)) :
+                  (sizeof(SVMNodeTexSkyNishitaData) / sizeof(uint32_t));
+          if (off + extra > num_uints) {
+            scan_ok = false;
+          }
+          else {
+            off += extra;
+          }
+        }
+        break;
+      }
+      case NODE_TEX_GRADIENT: {
+        SVMNodeTexGradient n{};
+        if (read_node(n)) {
+          record_slot(n.co, 3);
+          record_slot(n.fac_offset, 1);
+          record_slot(n.color_offset, 3);
+        }
+        break;
+      }
+      case NODE_TEX_VORONOI: {
+        SVMNodeTexVoronoi n{};
+        if (read_node(n)) {
+          record_slot(n.coord, 3);
+          record_slot(n.distance_offset, 1);
+          record_slot(n.color_offset, 3);
+          record_slot(n.position_offset, 3);
+          record_slot(n.w_out_offset, 1);
+          record_slot(n.radius_offset, 1);
+        }
+        break;
+      }
+      case NODE_TEX_GABOR: {
+        SVMNodeTexGabor n{};
+        if (read_node(n)) {
+          record_slot(n.coordinates, 3);
+          record_slot(n.value_offset, 1);
+          record_slot(n.phase_offset, 1);
+          record_slot(n.intensity_offset, 1);
+        }
+        break;
+      }
+      case NODE_TEX_WAVE: {
+        SVMNodeTexWave n{};
+        if (read_node(n)) {
+          record_slot(n.co, 3);
+          record_slot(n.color_offset, 3);
+          record_slot(n.fac_offset, 1);
+        }
+        break;
+      }
+      case NODE_TEX_MAGIC: {
+        SVMNodeTexMagic n{};
+        if (read_node(n)) {
+          record_slot(n.co, 3);
+          record_slot(n.color_offset, 3);
+          record_slot(n.fac_offset, 1);
+        }
+        break;
+      }
+      case NODE_TEX_CHECKER: {
+        SVMNodeTexChecker n{};
+        if (read_node(n)) {
+          record_slot(n.co, 3);
+          record_slot(n.color_offset, 3);
+          record_slot(n.fac_offset, 1);
+        }
+        break;
+      }
+      case NODE_TEX_BRICK: {
+        SVMNodeTexBrick n{};
+        if (read_node(n)) {
+          record_slot(n.co, 3);
+          record_slot(n.color_offset, 3);
+          record_slot(n.fac_offset, 1);
+        }
+        break;
+      }
+      case NODE_TEX_WHITE_NOISE: {
+        SVMNodeTexWhiteNoise n{};
+        if (read_node(n)) {
+          record_slot(n.value_offset, 1);
+          record_slot(n.color_offset, 3);
+        }
+        break;
+      }
+      case NODE_NORMAL: {
+        SVMNodeNormal n{};
+        if (read_node(n)) {
+          record_slot(n.out_normal_offset, 3);
+          record_slot(n.out_dot_offset, 1);
+        }
+        break;
+      }
+      case NODE_LIGHT_FALLOFF: {
+        SVMNodeLightFalloff n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, 1);
+        }
+        break;
+      }
+      case NODE_IES: {
+        SVMNodeIES n{};
+        if (read_node(n)) {
+          record_slot(n.vector_offset, 3);
+          record_slot(n.fac_offset, 1);
+        }
+        break;
+      }
+      case NODE_CURVES: {
+        SVMNodeCurves n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, 3);
+          const size_t table_words = size_t(n.table_size) * 4;
+          if (off + table_words > num_uints) {
+            scan_ok = false;
+          }
+          else {
+            off += table_words;
+          }
+        }
+        break;
+      }
+      case NODE_TANGENT:
+      case NODE_TANGENT_DERIVATIVE: {
+        SVMNodeTangent n{};
+        if (read_node(n)) {
+          record_slot(n.tangent_offset, (node_type == NODE_TANGENT_DERIVATIVE) ? 9 : 3);
+        }
+        break;
+      }
+      case NODE_NORMAL_MAP: {
+        SVMNodeNormalMap n{};
+        if (read_node(n)) {
+          record_slot(n.normal_offset, 3);
+        }
+        break;
+      }
+      case NODE_RADIAL_TILING: {
+        SVMNodeRadialTiling n{};
+        if (read_node(n)) {
+          record_slot(n.segment_coordinates_offset, 3);
+          record_slot(n.segment_id_offset, 1);
+          record_slot(n.max_unit_parameter_offset, 1);
+          record_slot(n.x_axis_A_angle_bisector_offset, 1);
+        }
+        break;
+      }
+      case NODE_INVERT: {
+        SVMNodeInvert n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, 3);
+        }
+        break;
+      }
+      case NODE_MIX: {
+        SVMNodeMix n{};
+        if (read_node(n)) {
+          record_slot(n.result_offset, 3);
+        }
+        break;
+      }
+      case NODE_SEPARATE_COLOR: {
+        SVMNodeSeparateColor n{};
+        if (read_node(n)) {
+          record_slot(n.red_offset, 1);
+          record_slot(n.green_offset, 1);
+          record_slot(n.blue_offset, 1);
+        }
+        break;
+      }
+      case NODE_COMBINE_COLOR: {
+        SVMNodeCombineColor n{};
+        if (read_node(n)) {
+          record_slot(n.color_offset, 3);
+        }
+        break;
+      }
+      case NODE_SEPARATE_VECTOR:
+      case NODE_SEPARATE_VECTOR_DERIVATIVE: {
+        SVMNodeSeparateVector n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, (node_type == NODE_SEPARATE_VECTOR_DERIVATIVE) ? 3 : 1);
+        }
+        break;
+      }
+      case NODE_COMBINE_VECTOR:
+      case NODE_COMBINE_VECTOR_DERIVATIVE: {
+        SVMNodeCombineVector n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, (node_type == NODE_COMBINE_VECTOR_DERIVATIVE) ? 9 : 3);
+        }
+        break;
+      }
+      case NODE_GET_VECTOR_COMPONENT:
+      case NODE_GET_VECTOR_COMPONENT_DERIVATIVE: {
+        SVMNodeGetVectorComponent n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, (node_type == NODE_GET_VECTOR_COMPONENT_DERIVATIVE) ? 3 : 1);
+        }
+        break;
+      }
+      case NODE_VECTOR_ROTATE: {
+        SVMNodeVectorRotate n{};
+        if (read_node(n)) {
+          record_slot(n.result_offset, 3);
+        }
+        break;
+      }
+      case NODE_VECTOR_TRANSFORM: {
+        SVMNodeVectorTransform n{};
+        if (read_node(n)) {
+          record_slot(n.vector_out_offset, 3);
+        }
+        break;
+      }
+      case NODE_WIREFRAME: {
+        SVMNodeWireframe n{};
+        if (read_node(n)) {
+          record_slot(n.out_fac_offset, 1);
+        }
+        break;
+      }
+      case NODE_WAVELENGTH: {
+        SVMNodeWavelength n{};
+        if (read_node(n)) {
+          record_slot(n.color_offset, 3);
+        }
+        break;
+      }
+      case NODE_BLACKBODY: {
+        SVMNodeBlackbody n{};
+        if (read_node(n)) {
+          record_slot(n.color_offset, 3);
+        }
+        break;
+      }
+      case NODE_MAP_RANGE: {
+        SVMNodeMapRange n{};
+        if (read_node(n)) {
+          record_slot(n.result_offset, 1);
+        }
+        break;
+      }
+      case NODE_VECTOR_MAP_RANGE: {
+        SVMNodeVectorMapRange n{};
+        if (read_node(n)) {
+          record_slot(n.result_offset, 3);
+        }
+        break;
+      }
+      case NODE_CLAMP: {
+        SVMNodeClamp n{};
+        if (read_node(n)) {
+          record_slot(n.result_offset, 1);
+        }
+        break;
+      }
+      case NODE_BEVEL: {
+        SVMNodeBevel n{};
+        if (read_node(n)) {
+          record_slot(n.normal_offset, 3);
+          record_slot(n.out_offset, 3);
+        }
+        break;
+      }
+      case NODE_AMBIENT_OCCLUSION: {
+        SVMNodeAmbientOcclusion n{};
+        if (read_node(n)) {
+          record_slot(n.normal_offset, 3);
+          record_slot(n.out_ao_offset, 1);
+          record_slot(n.out_color_offset, 3);
+        }
+        break;
+      }
+      case NODE_RAYCAST: {
+        SVMNodeRaycast n{};
+        if (read_node(n)) {
+          record_slot(n.is_hit_offset, 1);
+          record_slot(n.is_self_hit_offset, 1);
+          record_slot(n.hit_distance_offset, 1);
+          record_slot(n.hit_position_offset, 3);
+          record_slot(n.hit_normal_offset, 3);
+        }
+        break;
+      }
+      case NODE_AOV_COLOR: {
+        SVMNodeAOVColor n{};
+        read_node(n);
+        break;
+      }
+      case NODE_AOV_VALUE: {
+        SVMNodeAOVValue n{};
+        read_node(n);
+        break;
+      }
+      case NODE_FLOAT_CURVE: {
+        SVMNodeFloatCurve n{};
+        if (read_node(n)) {
+          record_slot(n.out_offset, 1);
+          const size_t table_words = size_t(n.table_size);
+          if (off + table_words > num_uints) {
+            scan_ok = false;
+          }
+          else {
+            off += table_words;
+          }
+        }
+        break;
+      }
+      case NODE_MIX_COLOR: {
+        SVMNodeMixColor n{};
+        if (read_node(n)) {
+          record_slot(n.result_offset, 3);
+        }
+        break;
+      }
+      case NODE_MIX_FLOAT: {
+        SVMNodeMixFloat n{};
+        if (read_node(n)) {
+          record_slot(n.result_offset, 1);
+        }
+        break;
+      }
+      case NODE_MIX_VECTOR: {
+        SVMNodeMixVector n{};
+        if (read_node(n)) {
+          record_slot(n.result_offset, 3);
+        }
+        break;
+      }
+      case NODE_MIX_VECTOR_NON_UNIFORM: {
+        SVMNodeMixVectorNonUniform n{};
+        if (read_node(n)) {
+          record_slot(n.result_offset, 3);
+        }
+        break;
+      }
+      case NODE_SCENE_TIME: {
+        SVMNodeSceneTime n{};
+        if (read_node(n)) {
+          record_slot(n.seconds_out, 1);
+          record_slot(n.frame_out, 1);
+        }
+        break;
+      }
+      default:
+        scan_ok = false;
+        break;
+    }
+
+    if (!scan_ok) {
+      break;
+    }
+  }
+
+  /* Round up stack depth to clean specialization buckets, capped by device shared memory. */
+  const uint32_t max_shared_bytes = dev_props_.limits.maxComputeSharedMemorySize;
+  const uint32_t max_safe_slots =
+      (max_shared_bytes > 2048u) ?
+          ((max_shared_bytes - 2048u) / (VULKAN_LOCAL_SIZE_INTEGRATOR * sizeof(float))) :
+          32u;
+
+  uint32_t bucket = 64u;
+  if (scan_ok) {
+    if (max_slot_end <= 32u) {
+      bucket = 32u;
+    }
+    else if (max_slot_end <= 48u) {
+      bucket = 48u;
+    }
+    else if (max_slot_end <= 64u) {
+      bucket = 64u;
+    }
+    else if (max_slot_end <= 96u) {
+      bucket = 96u;
+    }
+    else {
+      bucket = 120u;
+    }
+  }
+  bucket = min(bucket, max(max_safe_slots, 32u));
+
+  LOG_INFO << "Vulkan SVM analysis: scan=" << (scan_ok ? "ok" : "fallback")
+           << ", peak_stack=" << max_slot_end << " -> spec_stack=" << bucket
+           << ", principled=" << (has_principled ? "yes" : "no")
+           << ", glossy_glass=" << (has_glossy_glass ? "yes" : "no");
+
+  kernels_.set_spec_from_svm_scan(bucket, scan_ok, has_principled, has_glossy_glass);
 }
 
 void VulkanDevice::unpack_integrator_state(const IntegratorStateGPU &st)

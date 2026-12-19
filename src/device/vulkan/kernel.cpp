@@ -27,6 +27,11 @@ CCL_NAMESPACE_BEGIN
 
 VulkanDeviceKernels::VulkanDeviceKernels()
 {
+  if (const char *env_spec = getenv("CYCLES_VULKAN_SPEC_CONSTANTS")) {
+    if (env_spec[0] != '\0') {
+      use_specialization_ = (atoi(env_spec) != 0);
+    }
+  }
   for (int i = 0; i < DEVICE_KERNEL_NUM; i++) {
     pipelines_[i] = VK_NULL_HANDLE;
     loaded_[i].store(false, std::memory_order_relaxed);
@@ -247,10 +252,13 @@ void VulkanDeviceKernels::destroy(VkDevice vk_device)
   save_pipeline_cache(vk_device);
 
   for (int i = 0; i < DEVICE_KERNEL_NUM; i++) {
-    if (pipelines_[i] != VK_NULL_HANDLE) {
-      vkDestroyPipeline(vk_device, pipelines_[i], nullptr);
-      pipelines_[i] = VK_NULL_HANDLE;
+    for (auto &entry : pipeline_variants_[i]) {
+      if (entry.second != VK_NULL_HANDLE) {
+        vkDestroyPipeline(vk_device, entry.second, nullptr);
+      }
     }
+    pipeline_variants_[i].clear();
+    pipelines_[i] = VK_NULL_HANDLE;
     loaded_[i].store(false, std::memory_order_relaxed);
   }
 
@@ -354,14 +362,181 @@ bool VulkanDeviceKernels::should_preload_kernel(const DeviceKernel kernel,
   }
 }
 
+bool VulkanDeviceKernels::kernel_uses_hwrt(const DeviceKernel kernel)
+{
+  switch (kernel) {
+    case DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST:
+    case DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW:
+    case DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE:
+    case DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK:
+    case DEVICE_KERNEL_INTEGRATOR_INTERSECT_DEDICATED_LIGHT:
+    case DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE:
+    case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool VulkanDeviceKernels::kernel_uses_svm(const DeviceKernel kernel)
+{
+  switch (kernel) {
+    case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE:
+    case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE:
+    case DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW:
+    case DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND:
+    case DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE:
+    case DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_FORWARD:
+    case DEVICE_KERNEL_INTEGRATOR_SHADE_DEDICATED_LIGHT:
+    case DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE:
+    case DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME:
+    case DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME_RAY_MARCHING:
+    case DEVICE_KERNEL_SHADER_EVAL_BACKGROUND:
+    case DEVICE_KERNEL_SHADER_EVAL_DISPLACE:
+    case DEVICE_KERNEL_SHADER_EVAL_VOLUME_DENSITY:
+      return true;
+    default:
+      return false;
+  }
+}
+
+VulkanSpecKey VulkanDeviceKernels::kernel_effective_spec(const DeviceKernel kernel,
+                                                         const VulkanSpecKey &raw)
+{
+  VulkanSpecKey eff{};
+  eff.use_hwrt = kernel_uses_hwrt(kernel) ? raw.use_hwrt : 1u;
+  if (kernel_uses_svm(kernel)) {
+    eff.svm_stack_size = raw.svm_stack_size;
+    eff.svm_features = raw.svm_features;
+    eff.max_closures = raw.max_closures;
+  }
+  else {
+    eff.svm_stack_size = 32u;
+    eff.svm_features = VULKAN_SVM_FEATURE_ALL;
+    eff.max_closures = 4u;
+  }
+  return eff;
+}
+
+void VulkanDeviceKernels::apply_spec_key_locked()
+{
+  for (int i = 0; i < DEVICE_KERNEL_NUM; i++) {
+    if (!loaded_[i].load(std::memory_order_relaxed)) {
+      continue;
+    }
+    const DeviceKernel kernel = static_cast<DeviceKernel>(i);
+    const VulkanSpecKey eff = kernel_effective_spec(kernel, spec_key_);
+    if (eff == active_specs_[i]) {
+      continue;
+    }
+
+    /* Check if this specialized pipeline variant was already compiled earlier. */
+    VkPipeline cached = VK_NULL_HANDLE;
+    for (const auto &entry : pipeline_variants_[i]) {
+      if (entry.first == eff) {
+        cached = entry.second;
+        break;
+      }
+    }
+    if (cached != VK_NULL_HANDLE) {
+      pipelines_[i] = cached;
+      active_specs_[i] = eff;
+    }
+    else {
+      loaded_[i].store(false, std::memory_order_release);
+    }
+  }
+}
+
+void VulkanDeviceKernels::set_spec_hwrt(const bool use_hwrt)
+{
+  const thread_scoped_lock lock(kernel_mutex_);
+  const uint32_t hwrt_val = use_hwrt ? 1u : 0u;
+  if (spec_key_.use_hwrt == hwrt_val) {
+    return;
+  }
+  spec_key_.use_hwrt = hwrt_val;
+  apply_spec_key_locked();
+}
+
+void VulkanDeviceKernels::set_spec_from_kernel_data(const uint32_t svm_features,
+                                                    const uint32_t max_closures)
+{
+  const thread_scoped_lock lock(kernel_mutex_);
+  kd_svm_features_ = svm_features;
+  uint32_t merged_features = kd_svm_features_;
+  if (bsdf_scan_valid_) {
+    if (!bsdf_has_principled_) {
+      merged_features &= ~VULKAN_SVM_FEATURE_PRINCIPLED;
+    }
+    if (!bsdf_has_glossy_glass_) {
+      merged_features &= ~VULKAN_SVM_FEATURE_GLOSSY_GLASS;
+    }
+  }
+
+  const uint32_t clamped_closures = (max_closures <= 4u) ? 4u : 8u;
+  const bool changed = (spec_key_.svm_features != merged_features) ||
+                       (spec_key_.max_closures != clamped_closures);
+  spec_key_.svm_features = merged_features;
+  spec_key_.max_closures = clamped_closures;
+  svm_spec_ready_ = true;
+  if (changed) {
+    apply_spec_key_locked();
+  }
+}
+
+void VulkanDeviceKernels::set_spec_from_svm_scan(const uint32_t svm_stack_size,
+                                                 const bool refine_bsdf,
+                                                 const bool has_principled,
+                                                 const bool has_glossy_glass)
+{
+  const thread_scoped_lock lock(kernel_mutex_);
+  bsdf_scan_valid_ = refine_bsdf;
+  bsdf_has_principled_ = has_principled;
+  bsdf_has_glossy_glass_ = has_glossy_glass;
+
+  uint32_t merged_features = kd_svm_features_;
+  if (bsdf_scan_valid_) {
+    if (!bsdf_has_principled_) {
+      merged_features &= ~VULKAN_SVM_FEATURE_PRINCIPLED;
+    }
+    if (!bsdf_has_glossy_glass_) {
+      merged_features &= ~VULKAN_SVM_FEATURE_GLOSSY_GLASS;
+    }
+  }
+
+  const bool changed = (spec_key_.svm_stack_size != svm_stack_size) ||
+                       (spec_key_.svm_features != merged_features);
+  spec_key_.svm_stack_size = svm_stack_size;
+  spec_key_.svm_features = merged_features;
+  svm_spec_ready_ = true;
+  if (changed) {
+    apply_spec_key_locked();
+  }
+}
+
 bool VulkanDeviceKernels::load_kernel_locked(VulkanDevice *device,
                                              const string &shader_dir,
                                              const DeviceKernel kernel,
                                              const bool log_timing)
 {
   const int idx = static_cast<int>(kernel);
-  if (loaded_[idx].load(std::memory_order_relaxed)) {
+  const VulkanSpecKey raw_spec = use_specialization_ ? spec_key_ :
+                                                       VulkanSpecKey{1u, 64u, VULKAN_SVM_FEATURE_ALL, 4u};
+  const VulkanSpecKey eff_spec = kernel_effective_spec(kernel, raw_spec);
+
+  if (loaded_[idx].load(std::memory_order_relaxed) && active_specs_[idx] == eff_spec) {
     return true;
+  }
+
+  /* Check per-kernel compiled variant cache first. */
+  for (const auto &entry : pipeline_variants_[idx]) {
+    if (entry.first == eff_spec && entry.second != VK_NULL_HANDLE) {
+      pipelines_[idx] = entry.second;
+      active_specs_[idx] = eff_spec;
+      loaded_[idx].store(true, std::memory_order_release);
+      return true;
+    }
   }
 
   if (!device_kernel_has_gpu_function(kernel)) {
@@ -404,12 +579,31 @@ bool VulkanDeviceKernels::load_kernel_locked(VulkanDevice *device,
     return false;
   }
 
+  const uint32_t spec_data[4] = {
+      eff_spec.use_hwrt,
+      eff_spec.svm_stack_size,
+      eff_spec.svm_features,
+      eff_spec.max_closures,
+  };
+  const VkSpecializationMapEntry spec_entries[4] = {
+      {VULKAN_SPEC_ID_USE_HWRT, 0 * sizeof(uint32_t), sizeof(uint32_t)},
+      {VULKAN_SPEC_ID_SVM_STACK_SIZE, 1 * sizeof(uint32_t), sizeof(uint32_t)},
+      {VULKAN_SPEC_ID_SVM_FEATURES, 2 * sizeof(uint32_t), sizeof(uint32_t)},
+      {VULKAN_SPEC_ID_MAX_CLOSURES, 3 * sizeof(uint32_t), sizeof(uint32_t)},
+  };
+  VkSpecializationInfo spec_info{};
+  spec_info.mapEntryCount = 4;
+  spec_info.pMapEntries = spec_entries;
+  spec_info.dataSize = sizeof(spec_data);
+  spec_info.pData = spec_data;
+
   VkComputePipelineCreateInfo cp_info{};
   cp_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
   cp_info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   cp_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
   cp_info.stage.module = shader_module;
   cp_info.stage.pName = "main";
+  cp_info.stage.pSpecializationInfo = use_specialization_ ? &spec_info : nullptr;
   cp_info.layout = pipeline_layout_;
 
   VkPipeline pipeline = VK_NULL_HANDLE;
@@ -425,13 +619,18 @@ bool VulkanDeviceKernels::load_kernel_locked(VulkanDevice *device,
     return false;
   }
 
+  pipeline_variants_[idx].emplace_back(eff_spec, pipeline);
   pipelines_[idx] = pipeline;
+  active_specs_[idx] = eff_spec;
   local_sizes_[idx] = vulkan_kernel_local_size(kernel);
   pipeline_cache_dirty_ = true;
   loaded_[idx].store(true, std::memory_order_release);
 
   if (log_timing) {
-    LOG_INFO << "Vulkan: Lazily compiled pipeline " << kernel_name << " in "
+    LOG_INFO << "Vulkan: Lazily compiled pipeline " << kernel_name << " (hwrt=" << eff_spec.use_hwrt
+             << ", stack=" << eff_spec.svm_stack_size
+             << ", svm_feat=0x" << string_printf("%x", eff_spec.svm_features)
+             << ", closures=" << eff_spec.max_closures << ") in "
              << string_printf("%.1f ms", (time_dt() - start_time) * 1000.0);
   }
   else {
@@ -465,6 +664,14 @@ bool VulkanDeviceKernels::load(VulkanDevice *device, const uint64_t kernel_featu
   shader_dir_ = resolve_shader_dir();
   LOG_INFO << "Vulkan: Loading SPIR-V kernels from " << shader_dir_;
 
+  /* Set initial HWRT specialization from BVH layout mask before preloading intersect kernels. */
+  const uint32_t hwrt_val =
+      (device->get_bvh_layout_mask(kernel_features) == BVH_LAYOUT_VULKAN) ? 1u : 0u;
+  if (spec_key_.use_hwrt != hwrt_val) {
+    spec_key_.use_hwrt = hwrt_val;
+    apply_spec_key_locked();
+  }
+
   const double start_time = time_dt();
   int loaded_count = 0;
   int already_loaded_count = 0;
@@ -476,6 +683,19 @@ bool VulkanDeviceKernels::load(VulkanDevice *device, const uint64_t kernel_featu
       continue;
     }
     if (!should_preload_kernel(kernel, kernel_features)) {
+      continue;
+    }
+
+    /* Defer compiling heavy SVM shaders until KernelData & svm_nodes arrive so we never
+     * double-compile them once with unspecialized defaults and again with scene features. */
+    if (use_specialization_ && kernel_uses_svm(kernel) && !svm_spec_ready_) {
+      const string spv_path = path_join(shader_dir_, string(device_kernel_as_string(kernel)) + ".spv");
+      if (!path_exists(spv_path) && is_core_kernel(kernel)) {
+        if (!missing_core.empty()) {
+          missing_core += ", ";
+        }
+        missing_core += device_kernel_as_string(kernel);
+      }
       continue;
     }
 

@@ -233,6 +233,7 @@ class VulkanDevice : public Device {
 
   void unpack_kernel_data(const KernelData &kd);
   void unpack_integrator_state(const IntegratorStateGPU &st);
+  void analyze_svm_nodes(const uint32_t *nodes, size_t num_uints);
 
   VkInstance vk_instance_ = VK_NULL_HANDLE;
   VkPhysicalDevice vk_phys_device_ = VK_NULL_HANDLE;

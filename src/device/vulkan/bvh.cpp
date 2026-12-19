@@ -839,6 +839,7 @@ void VulkanDevice::build_bvh_vulkan(BVHVulkan *bvh_vk, Progress &progress, bool 
       const thread_scoped_lock p_lock(params_mutex_);
       params_mapped_->data_ext.integrator.bvh_use_hwrt = 1;
     }
+    kernels_.set_spec_hwrt(true);
   }
 }
 
@@ -849,8 +850,11 @@ void VulkanDevice::build_bvh(BVH *bvh, Progress &progress, const bool refit)
   }
   else {
     if (params_mapped_ && bvh->params.top_level) {
-      const thread_scoped_lock p_lock(params_mutex_);
-      params_mapped_->data_ext.integrator.bvh_use_hwrt = 0;
+      {
+        const thread_scoped_lock p_lock(params_mutex_);
+        params_mapped_->data_ext.integrator.bvh_use_hwrt = 0;
+      }
+      kernels_.set_spec_hwrt(false);
     }
     Device::build_bvh(bvh, progress, refit);
   }
