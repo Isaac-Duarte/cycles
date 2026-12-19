@@ -31,6 +31,7 @@ VulkanDeviceKernels::~VulkanDeviceKernels() = default;
 bool VulkanDeviceKernels::init_layouts(VulkanDevice *device)
 {
   const bool bindless = device->support().has_bindless_textures;
+  const bool hwrt = device->support().has_hwrt;
 
   vector<VkDescriptorSetLayoutBinding> bindings;
   vector<VkDescriptorBindingFlags> binding_flags;
@@ -44,8 +45,18 @@ bool VulkanDeviceKernels::init_layouts(VulkanDevice *device)
   bindings.push_back(params_binding);
   binding_flags.push_back(0);
 
+  /* binding 1: Top-level acceleration structure (TLAS) for VK_KHR_ray_query */
+  if (hwrt) {
+    VkDescriptorSetLayoutBinding tlas_binding{};
+    tlas_binding.binding = 1;
+    tlas_binding.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+    tlas_binding.descriptorCount = 1;
+    tlas_binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings.push_back(tlas_binding);
+    binding_flags.push_back(0);
+  }
+
   if (bindless) {
-    /* binding 1 reserved for Milestone C TLAS (VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR). */
     const VkDescriptorBindingFlags bindless_flags =
         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
 

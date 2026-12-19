@@ -49,7 +49,8 @@ inline uint32_t vulkan_kernel_local_size(const DeviceKernel kernel)
  *
  * Descriptor set 0:
  *   binding 0: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER          -> VulkanKernelParams (scalar, read-only)
- *   binding 1: (reserved for Milestone C TLAS: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+ *   binding 1: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR -> scene TLAS (or empty dummy TLAS
+ *              when BVH2 mode is active; bound whenever device supports VK_KHR_ray_query)
  *   binding 2: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER[] -> bindless 2D textures (up to 4096,
  *              PARTIALLY_BOUND | UPDATE_AFTER_BIND; indexed by uint(KernelImageInfo.data))
  *   binding 3: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER[] -> bindless 3D textures (up to 512,

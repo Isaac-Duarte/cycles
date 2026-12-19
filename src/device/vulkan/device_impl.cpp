@@ -56,6 +56,8 @@ VulkanDevice::~VulkanDevice()
       image_map_.clear();
     }
 
+    destroy_rt();
+
     if (image_info_mem_.buffer != VK_NULL_HANDLE) {
       destroy_buffer(image_info_mem_);
     }
@@ -130,18 +132,36 @@ bool VulkanDevice::init_vulkan()
   queue_info.pQueuePriorities = &queue_priority;
 
   vector<const char *> enabled_exts;
+  void *dev_feat_tail = nullptr;
+
+  VkPhysicalDeviceRayQueryFeaturesKHR ray_query_feats{};
+  ray_query_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+  VkPhysicalDeviceAccelerationStructureFeaturesKHR accel_struct_feats{};
+  accel_struct_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+  if (support_.has_hwrt) {
+    enabled_exts.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+    enabled_exts.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+    enabled_exts.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+    ray_query_feats.rayQuery = VK_TRUE;
+    ray_query_feats.pNext = dev_feat_tail;
+    accel_struct_feats.accelerationStructure = VK_TRUE;
+    accel_struct_feats.pNext = &ray_query_feats;
+    dev_feat_tail = &accel_struct_feats;
+  }
 
   VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atomic_float_feats{};
   atomic_float_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
   if (support_.has_atomic_float_add) {
     enabled_exts.push_back(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
     atomic_float_feats.shaderBufferFloat32AtomicAdd = VK_TRUE;
+    atomic_float_feats.pNext = dev_feat_tail;
+    dev_feat_tail = &atomic_float_feats;
   }
 
   VkPhysicalDeviceVulkan13Features vk13_feats{};
   vk13_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
   vk13_feats.synchronization2 = support_.has_synchronization2 ? VK_TRUE : VK_FALSE;
-  vk13_feats.pNext = support_.has_atomic_float_add ? &atomic_float_feats : nullptr;
+  vk13_feats.pNext = dev_feat_tail;
 
   VkPhysicalDeviceVulkan12Features vk12_feats{};
   vk12_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -203,6 +223,13 @@ bool VulkanDevice::init_vulkan()
   ssbo_pool.descriptorCount = 1;
   pool_sizes.push_back(ssbo_pool);
 
+  if (support_.has_hwrt) {
+    VkDescriptorPoolSize as_pool{};
+    as_pool.type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+    as_pool.descriptorCount = 1;
+    pool_sizes.push_back(as_pool);
+  }
+
   if (support_.has_bindless_textures) {
     VkDescriptorPoolSize img_pool{};
     img_pool.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -259,11 +286,20 @@ bool VulkanDevice::init_vulkan()
     return false;
   }
 
+  use_hwrt_ = support_.has_hwrt && info.use_hardware_raytracing;
+  if (support_.has_hwrt) {
+    if (!init_rt()) {
+      return false;
+    }
+  }
+
   LOG_INFO << "Vulkan: Initialized device \"" << dev_props_.deviceName
            << "\" (queue_family=" << compute_queue_family_
            << ", subgroup=" << support_.subgroup_size
            << ", atomic_float=" << (support_.has_atomic_float_add ? "yes" : "no")
-           << ", bindless_tex=" << (support_.has_bindless_textures ? "yes" : "no") << ").";
+           << ", bindless_tex=" << (support_.has_bindless_textures ? "yes" : "no")
+           << ", hwrt=" << (support_.has_hwrt ? (use_hwrt_ ? "active" : "available") : "no")
+           << ").";
   return true;
 }
 
@@ -282,6 +318,18 @@ uint32_t VulkanDevice::find_memory_type(const uint32_t type_bits,
 
 bool VulkanDevice::create_buffer(const size_t size, VulkanMem &out_mem)
 {
+  return create_buffer_with_usage(size,
+                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  out_mem);
+}
+
+bool VulkanDevice::create_buffer_with_usage(const size_t size,
+                                            const VkBufferUsageFlags usage,
+                                            VulkanMem &out_mem)
+{
   /* Round allocation up to 16-byte multiple (ensures vkCmdFillBuffer 4-byte alignment
    * and safe scalar loads near buffer boundaries). */
   const size_t alloc_size = align_up(max(size, size_t(16)), size_t(16));
@@ -289,8 +337,7 @@ bool VulkanDevice::create_buffer(const size_t size, VulkanMem &out_mem)
   VkBufferCreateInfo buf_info{};
   buf_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
   buf_info.size = alloc_size;
-  buf_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  buf_info.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
   buf_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
   VkBuffer buffer = VK_NULL_HANDLE;
@@ -420,7 +467,7 @@ bool VulkanDevice::find_mem(const device_ptr ptr, VulkanMem &out_mem) const
 
 BVHLayoutMask VulkanDevice::get_bvh_layout_mask(uint64_t /*kernel_features*/) const
 {
-  return BVH_LAYOUT_BVH2;
+  return use_hwrt_ ? BVH_LAYOUT_VULKAN : BVH_LAYOUT_BVH2;
 }
 
 bool VulkanDevice::load_kernels(const uint64_t kernel_features)
@@ -938,6 +985,8 @@ bool VulkanDevice::load_image_info()
 
   const size_t bytes = image_info_host_.size() * sizeof(KernelImageInfo);
   if (image_info_mem_.buffer == VK_NULL_HANDLE || image_info_mem_.alloc_size < bytes) {
+    destroy_rt();
+
     if (image_info_mem_.buffer != VK_NULL_HANDLE) {
       destroy_buffer(image_info_mem_);
     }
@@ -1364,7 +1413,7 @@ void VulkanDevice::unpack_kernel_data(const KernelData &kd)
   ext.integrator.direct_light_sampling_type = kd.integrator.direct_light_sampling_type;
   ext.integrator.background_map_dD = kd.background.map_dD;
   ext.integrator.bvh_curve_subdivisions = kd.bvh.curve_subdivisions;
-  ext.integrator.bvh_use_hwrt = 0;
+  ext.integrator.bvh_use_hwrt = (use_hwrt_ && active_tlas_ != VK_NULL_HANDLE) ? 1u : 0u;
   ext.integrator.volume_stack_size = kd.volume_stack_size;
 
   /* FilmExt */

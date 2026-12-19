@@ -6,8 +6,11 @@
 #include "device/device.h"
 
 #include "util/log.h"
+#include "util/path.h"
 #include "util/set.h"
 #include "util/string.h"
+
+#include <cstdlib>
 
 #ifdef WITH_VULKAN
 #  include "device/vulkan/device_impl.h"
@@ -105,6 +108,27 @@ void device_vulkan_info(vector<DeviceInfo> &devices)
     }
     unique_ids.insert(id);
 
+    /* Enable MNEE automatically when integrator_intersect_mnee.spv is present. */
+    string shader_dir;
+    if (const char *env_dir = getenv("CYCLES_VULKAN_SHADER_DIR")) {
+      if (env_dir[0] != '\0') {
+        shader_dir = env_dir;
+      }
+    }
+    if (shader_dir.empty()) {
+      shader_dir = path_get("lib/vulkan");
+    }
+    const bool has_mnee_shader = path_exists(
+        path_join(shader_dir, "integrator_intersect_mnee.spv"));
+
+    /* Gate HWRT on CYCLES_VULKAN_HWRT (default 0 until rayQueryEXT shaders land). */
+    bool use_hwrt = false;
+    if (support.has_hwrt) {
+      if (const char *env_hwrt = getenv("CYCLES_VULKAN_HWRT")) {
+        use_hwrt = (atoi(env_hwrt) != 0);
+      }
+    }
+
     DeviceInfo info;
     info.type = DEVICE_VULKAN;
     info.description = string_remove_trademark(string(props.deviceName));
@@ -112,11 +136,11 @@ void device_vulkan_info(vector<DeviceInfo> &devices)
     info.num = static_cast<int>(i);
     info.display_device = false;
     info.has_nanovdb = false;
-    info.has_mnee_ = false;
+    info.has_mnee_ = has_mnee_shader;
     info.has_osl = false;
     info.has_guiding = false;
     info.has_gpu_queue = true;
-    info.use_hardware_raytracing = false;
+    info.use_hardware_raytracing = use_hwrt;
     info.denoisers = DENOISER_NONE;
 
     devices.push_back(info);
@@ -127,6 +151,7 @@ void device_vulkan_info(vector<DeviceInfo> &devices)
              << VK_API_VERSION_PATCH(props.apiVersion)
              << ", subgroup=" << support.subgroup_size
              << ", atomic_float=" << (support.has_atomic_float_add ? "yes" : "no")
+             << ", hwrt=" << (support.has_hwrt ? "yes" : "no")
              << ") with id \"" << info.id << "\".";
   }
 

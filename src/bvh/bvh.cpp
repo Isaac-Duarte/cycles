@@ -22,6 +22,9 @@
 #ifdef WITH_OPTIX
 #  include "bvh/optix.h"
 #endif
+#ifdef WITH_VULKAN
+#  include "bvh/vulkan.h"
+#endif
 
 #include "util/log.h"
 
@@ -46,6 +49,8 @@ const char *bvh_layout_name(BVHLayout layout)
       return "HIPRT";
     case BVH_LAYOUT_EMBREEGPU:
       return "EMBREEGPU";
+    case BVH_LAYOUT_VULKAN:
+      return "VULKAN";
     case BVH_LAYOUT_MULTI_OPTIX:
     case BVH_LAYOUT_MULTI_METAL:
     case BVH_LAYOUT_MULTI_HIPRT:
@@ -126,6 +131,13 @@ unique_ptr<BVH> BVH::create(const BVHParams &params,
     case BVH_LAYOUT_HIPRT:
 #ifdef WITH_HIPRT
       return make_unique<BVHHIPRT>(params, geometry, objects, device);
+#else
+      (void)device;
+      break;
+#endif
+    case BVH_LAYOUT_VULKAN:
+#ifdef WITH_VULKAN
+      return make_unique<BVHVulkan>(params, geometry, objects, device);
 #else
       (void)device;
       break;

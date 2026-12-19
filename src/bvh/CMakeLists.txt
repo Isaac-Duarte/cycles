@@ -23,6 +23,7 @@ set(SRC
   sort.cpp
   split.cpp
   unaligned.cpp
+  vulkan.cpp
 )
 
 set(SRC_METAL
@@ -52,6 +53,7 @@ set(SRC_HEADERS
   split.h
   unaligned.h
   metal.h
+  vulkan.h
 )
 
 set(LIB

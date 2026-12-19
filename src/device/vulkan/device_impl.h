@@ -19,6 +19,7 @@
 CCL_NAMESPACE_BEGIN
 
 class DeviceQueue;
+class BVHVulkan;
 
 struct VulkanMem {
   VkBuffer buffer = VK_NULL_HANDLE;
@@ -27,6 +28,21 @@ struct VulkanMem {
   void *mapped = nullptr;
   size_t size = 0;
   size_t alloc_size = 0;
+};
+
+struct VulkanAS {
+  VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
+  VulkanMem buffer{};
+  VkDeviceAddress address = 0;
+  bool top_level = false;
+};
+
+struct VulkanRTFuncs {
+  PFN_vkCreateAccelerationStructureKHR create_as = nullptr;
+  PFN_vkDestroyAccelerationStructureKHR destroy_as = nullptr;
+  PFN_vkGetAccelerationStructureBuildSizesKHR get_as_build_sizes = nullptr;
+  PFN_vkCmdBuildAccelerationStructuresKHR cmd_build_as = nullptr;
+  PFN_vkGetAccelerationStructureDeviceAddressKHR get_as_device_address = nullptr;
 };
 
 struct VulkanImage {
@@ -46,6 +62,9 @@ class VulkanDevice : public Device {
   ~VulkanDevice() override;
 
   BVHLayoutMask get_bvh_layout_mask(uint64_t kernel_features) const override;
+
+  void build_bvh(BVH *bvh, Progress &progress, bool refit) override;
+  void release_bvh(BVH *bvh) override;
 
   bool load_kernels(uint64_t kernel_features) override;
 
@@ -104,9 +123,19 @@ class VulkanDevice : public Device {
 
  private:
   bool init_vulkan();
+  bool init_rt();
+  void destroy_rt();
   bool create_buffer(size_t size, VulkanMem &out_mem);
+  bool create_buffer_with_usage(size_t size, VkBufferUsageFlags usage, VulkanMem &out_mem);
   void destroy_buffer(VulkanMem &mem);
   uint32_t find_memory_type(uint32_t type_bits, VkMemoryPropertyFlags required_flags) const;
+
+  void build_bvh_vulkan(BVHVulkan *bvh_vk, Progress &progress, bool refit);
+  bool build_blas(BVHVulkan *bvh_vk, VulkanAS &out_as);
+  bool build_tlas(BVHVulkan *bvh_vk, VulkanAS &out_as);
+  bool build_empty_tlas(VulkanAS &out_as);
+  void destroy_as(VulkanAS &as);
+  void update_tlas_descriptor(VkAccelerationStructureKHR tlas);
 
   void generic_alloc(device_memory &mem);
   void generic_copy_to(device_memory &mem);
@@ -156,6 +185,15 @@ class VulkanDevice : public Device {
   vector<KernelImageInfo> image_info_host_;
   VulkanMem image_info_mem_{};
   bool need_image_info_ = false;
+
+  /* Hardware ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query). */
+  bool use_hwrt_ = false;
+  VulkanRTFuncs rt_funcs_{};
+  VulkanAS dummy_tlas_{};
+  VkAccelerationStructureKHR active_tlas_ = VK_NULL_HANDLE;
+  BVH *active_tlas_bvh_ = nullptr;
+  mutable thread_mutex bvh_mutex_;
+  std::unordered_map<BVH *, VulkanAS> bvh_as_map_;
 };
 
 CCL_NAMESPACE_END

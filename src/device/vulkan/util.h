@@ -109,7 +109,9 @@ struct VulkanPhysicalDeviceSupport {
   bool has_atomic_float_add = false;
   bool has_synchronization2 = false;
   bool has_bindless_textures = false;
+  bool has_hwrt = false;
   uint32_t subgroup_size = 32;
+  uint32_t min_as_scratch_alignment = 256;
   string unsupported_reason;
 };
 
@@ -158,14 +160,34 @@ inline VulkanPhysicalDeviceSupport vulkan_check_physical_device(VkPhysicalDevice
 
   const bool has_atomic_float_ext = vulkan_device_has_extension(
       exts, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
+  const bool has_hwrt_exts =
+      vulkan_device_has_extension(exts, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
+      vulkan_device_has_extension(exts, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+      vulkan_device_has_extension(exts, VK_KHR_RAY_QUERY_EXTENSION_NAME);
 
   /* Query features2 chain. */
+  void *feat_tail = nullptr;
+
+  VkPhysicalDeviceRayQueryFeaturesKHR ray_query_feats{};
+  ray_query_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+  VkPhysicalDeviceAccelerationStructureFeaturesKHR accel_struct_feats{};
+  accel_struct_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+  if (has_hwrt_exts) {
+    ray_query_feats.pNext = feat_tail;
+    accel_struct_feats.pNext = &ray_query_feats;
+    feat_tail = &accel_struct_feats;
+  }
+
   VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atomic_float_feats{};
   atomic_float_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+  if (has_atomic_float_ext) {
+    atomic_float_feats.pNext = feat_tail;
+    feat_tail = &atomic_float_feats;
+  }
 
   VkPhysicalDeviceVulkan13Features vk13_feats{};
   vk13_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-  vk13_feats.pNext = has_atomic_float_ext ? &atomic_float_feats : nullptr;
+  vk13_feats.pNext = feat_tail;
 
   VkPhysicalDeviceVulkan12Features vk12_feats{};
   vk12_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -200,14 +222,22 @@ inline VulkanPhysicalDeviceSupport vulkan_check_physical_device(VkPhysicalDevice
     return out;
   }
 
-  /* Query subgroup size. */
+  /* Query subgroup size and acceleration structure properties. */
+  VkPhysicalDeviceAccelerationStructurePropertiesKHR accel_props{};
+  accel_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+
   VkPhysicalDeviceSubgroupProperties subgroup_props{};
   subgroup_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+  subgroup_props.pNext = has_hwrt_exts ? &accel_props : nullptr;
+
   VkPhysicalDeviceProperties2 props2{};
   props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
   props2.pNext = &subgroup_props;
   vkGetPhysicalDeviceProperties2(phys, &props2);
   out.subgroup_size = subgroup_props.subgroupSize ? subgroup_props.subgroupSize : 32;
+  if (has_hwrt_exts && accel_props.minAccelerationStructureScratchOffsetAlignment > 0) {
+    out.min_as_scratch_alignment = accel_props.minAccelerationStructureScratchOffsetAlignment;
+  }
 
   out.has_synchronization2 = (vk13_feats.synchronization2 == VK_TRUE);
   out.has_atomic_float_add = has_atomic_float_ext &&
@@ -217,6 +247,8 @@ inline VulkanPhysicalDeviceSupport vulkan_check_physical_device(VkPhysicalDevice
                               (vk12_feats.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE) &&
                               (vk12_feats.descriptorBindingPartiallyBound == VK_TRUE) &&
                               (vk12_feats.runtimeDescriptorArray == VK_TRUE);
+  out.has_hwrt = has_hwrt_exts && (accel_struct_feats.accelerationStructure == VK_TRUE) &&
+                 (ray_query_feats.rayQuery == VK_TRUE);
   out.supported = true;
   return out;
 }
