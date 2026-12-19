@@ -10,6 +10,7 @@
 #include "util/string.h"
 
 #ifdef WITH_VULKAN
+#  include "device/vulkan/device_impl.h"
 #  include "device/vulkan/util.h"
 #endif
 
@@ -53,12 +54,16 @@ unique_ptr<Device> device_vulkan_create(const DeviceInfo &info,
                                         Profiler &profiler,
                                         const bool headless)
 {
+#ifdef WITH_VULKAN
+  return make_unique<VulkanDevice>(info, stats, profiler, headless);
+#else
   (void)info;
   (void)stats;
   (void)profiler;
   (void)headless;
-  LOG_ERROR << "VulkanDevice implementation not yet linked.";
+  LOG_FATAL << "Request to create Vulkan device without compiled-in support.";
   return nullptr;
+#endif
 }
 
 void device_vulkan_info(vector<DeviceInfo> &devices)

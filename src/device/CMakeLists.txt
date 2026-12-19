@@ -124,6 +124,12 @@ set(SRC_OPTIX
 set(SRC_VULKAN
   vulkan/device.cpp
   vulkan/device.h
+  vulkan/device_impl.cpp
+  vulkan/device_impl.h
+  vulkan/kernel.cpp
+  vulkan/kernel.h
+  vulkan/queue.cpp
+  vulkan/queue.h
   vulkan/util.h
 )
 
