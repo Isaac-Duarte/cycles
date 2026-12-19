@@ -3081,11 +3081,12 @@ void VulkanDevice::analyze_svm_nodes(const uint32_t *nodes, const size_t num_uin
     }
   }
 
-  /* Round up stack depth to clean specialization buckets, capped by device shared memory. */
+  /* Round up stack depth to clean specialization buckets, capped by device shared memory
+   * (SVM shading kernels use VULKAN_LOCAL_SIZE_SVM = 32 threads per workgroup). */
   const uint32_t max_shared_bytes = dev_props_.limits.maxComputeSharedMemorySize;
   const uint32_t max_safe_slots =
       (max_shared_bytes > 2048u) ?
-          ((max_shared_bytes - 2048u) / (VULKAN_LOCAL_SIZE_INTEGRATOR * sizeof(float))) :
+          ((max_shared_bytes - 2048u) / (VULKAN_LOCAL_SIZE_SVM * sizeof(float))) :
           32u;
 
   uint32_t bucket = 64u;
@@ -3102,8 +3103,11 @@ void VulkanDevice::analyze_svm_nodes(const uint32_t *nodes, const size_t num_uin
     else if (max_slot_end <= 96u) {
       bucket = 96u;
     }
+    else if (max_slot_end <= 128u) {
+      bucket = 128u;
+    }
     else {
-      bucket = 120u;
+      bucket = 240u;
     }
   }
   bucket = min(bucket, max(max_safe_slots, 32u));
