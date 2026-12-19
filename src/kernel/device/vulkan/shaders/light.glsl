@@ -1272,14 +1272,16 @@ bool lamp_light_sample_pos(int lamp,
     }
   }
   else if (kl.type == LIGHT_AREA) {
-    ls.P = kl.co;
+    vec3 lp = kl.co;
+    ls.P = lp;
     ls.Ng = vec3(kl.u[8], kl.u[9], kl.u[10]);
-    if (dot(ls.P - P, ls.Ng) > 0.0) {
+    if (dot(lp - P, ls.Ng) > 0.0) {
       return false;
     }
-    if (!area_light_eval_common(kl, P, ls.P, ls, rand, true)) {
+    if (!area_light_eval_common(kl, P, lp, ls, rand, true)) {
       return false;
     }
+    ls.P = lp;
     if (kl.u[13] > 0.0) {
       vec3 inplane = ls.P - kl.co;
       float lu = dot(inplane, vec3(kl.u[0], kl.u[1], kl.u[2]));
