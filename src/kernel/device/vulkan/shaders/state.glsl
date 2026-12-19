@@ -288,18 +288,44 @@ void shadow_set_ray_dD(int s, float val) { U16Buf(params.state.shadow_ray_dD).v[
 
 /* --------------------------------------------------------------------
  * Wavefront Queue Transitions (matches src/kernel/integrator/state_flow.h)
+ * Subgroup-coalesced atomic updates cut global queue_counter and
+ * next_shadow_path_index atomic traffic up to 32x on wide SIMD GPUs.
  */
+
+void queue_counter_add_uniform(uint kernel, int delta_sign)
+{
+  uint cnt = subgroupBallotBitCount(subgroupBallot(true));
+  if (subgroupElect()) {
+    atomicAdd(QueueCounterBuf(params.state.queue_counter).num_queued[kernel],
+              int(cnt) * delta_sign);
+  }
+}
+
+void queue_counter_add_coalesced(uint kernel, int delta_sign)
+{
+  for (;;) {
+    uint cur_k = subgroupBroadcastFirst(kernel);
+    if (kernel == cur_k) {
+      uint cnt = subgroupBallotBitCount(subgroupBallot(true));
+      if (subgroupElect()) {
+        atomicAdd(QueueCounterBuf(params.state.queue_counter).num_queued[cur_k],
+                  int(cnt) * delta_sign);
+      }
+      break;
+    }
+  }
+}
 
 void integrator_path_init(int state, uint next_kernel)
 {
-  atomicAdd(QueueCounterBuf(params.state.queue_counter).num_queued[next_kernel], 1);
+  queue_counter_add_coalesced(next_kernel, 1);
   state_set_queued_kernel(state, next_kernel);
 }
 
 void integrator_path_next(int state, uint current_kernel, uint next_kernel)
 {
-  atomicAdd(QueueCounterBuf(params.state.queue_counter).num_queued[current_kernel], -1);
-  atomicAdd(QueueCounterBuf(params.state.queue_counter).num_queued[next_kernel], 1);
+  queue_counter_add_uniform(current_kernel, -1);
+  queue_counter_add_coalesced(next_kernel, 1);
   state_set_queued_kernel(state, next_kernel);
 }
 
@@ -307,8 +333,8 @@ void integrator_path_next_sorted(int state, uint current_kernel, uint next_kerne
 {
   uint divisor = max(params.state.sort_partition_divisor, 1u);
   uint key = shader_key + params.data.max_shaders * (uint(state) / divisor);
-  atomicAdd(QueueCounterBuf(params.state.queue_counter).num_queued[current_kernel], -1);
-  atomicAdd(QueueCounterBuf(params.state.queue_counter).num_queued[next_kernel], 1);
+  queue_counter_add_uniform(current_kernel, -1);
+  queue_counter_add_coalesced(next_kernel, 1);
   state_set_queued_kernel(state, next_kernel);
   state_set_shader_sort_key(state, key);
 
@@ -320,28 +346,35 @@ void integrator_path_next_sorted(int state, uint current_kernel, uint next_kerne
 
 void integrator_path_terminate(int state, uint current_kernel)
 {
-  atomicAdd(QueueCounterBuf(params.state.queue_counter).num_queued[current_kernel], -1);
+  queue_counter_add_uniform(current_kernel, -1);
   state_set_queued_kernel(state, 0u);
 }
 
 int integrator_shadow_path_init(uint next_kernel)
 {
-  int shadow_state = atomicAdd(I32Buf(params.state.next_shadow_path_index).v[0], 1);
-  atomicAdd(QueueCounterBuf(params.state.queue_counter).num_queued[next_kernel], 1);
+  uvec4 active_mask = subgroupBallot(true);
+  uint cnt = subgroupBallotBitCount(active_mask);
+  uint lane_off = subgroupBallotExclusiveBitCount(active_mask);
+  int base = 0;
+  if (subgroupElect()) {
+    base = atomicAdd(I32Buf(params.state.next_shadow_path_index).v[0], int(cnt));
+  }
+  int shadow_state = subgroupBroadcastFirst(base) + int(lane_off);
+  queue_counter_add_coalesced(next_kernel, 1);
   shadow_set_queued_kernel(shadow_state, next_kernel);
   return shadow_state;
 }
 
 void integrator_shadow_path_next(int shadow_state, uint current_kernel, uint next_kernel)
 {
-  atomicAdd(QueueCounterBuf(params.state.queue_counter).num_queued[current_kernel], -1);
-  atomicAdd(QueueCounterBuf(params.state.queue_counter).num_queued[next_kernel], 1);
+  queue_counter_add_uniform(current_kernel, -1);
+  queue_counter_add_coalesced(next_kernel, 1);
   shadow_set_queued_kernel(shadow_state, next_kernel);
 }
 
 void integrator_shadow_path_terminate(int shadow_state, uint current_kernel)
 {
-  atomicAdd(QueueCounterBuf(params.state.queue_counter).num_queued[current_kernel], -1);
+  queue_counter_add_uniform(current_kernel, -1);
   shadow_set_queued_kernel(shadow_state, 0u);
 }
 
@@ -464,6 +497,8 @@ void copy_half3(uint64_t bda, int dst, int src)
 
 void integrator_state_move(int to_s, int from_s)
 {
+  uint64_t feat = params.data.kernel_features;
+
   copy_u32(params.state.path_render_pixel_index, to_s, from_s);
   copy_u32(params.state.path_sample, to_s, from_s);
   copy_u16(params.state.path_bounce, to_s, from_s);
@@ -471,15 +506,11 @@ void integrator_state_move(int to_s, int from_s)
   copy_u16(params.state.path_diffuse_bounce, to_s, from_s);
   copy_u16(params.state.path_glossy_bounce, to_s, from_s);
   copy_u16(params.state.path_transmission_bounce, to_s, from_s);
-  copy_u16(params.state.path_volume_bounce, to_s, from_s);
-  copy_u16(params.state.path_volume_bounds_bounce, to_s, from_s);
   copy_u16(params.state.path_queued_kernel, to_s, from_s);
   copy_u32(params.state.path_rng_pixel, to_s, from_s);
   copy_u16(params.state.path_rng_offset, to_s, from_s);
   copy_u8(params.state.path_visibility, to_s, from_s);
   copy_u32(params.state.path_flag, to_s, from_s);
-  copy_u8(params.state.path_mnee, to_s, from_s);
-  copy_f32(params.state.path_optical_depth, to_s, from_s);
   copy_f32(params.state.path_mis_ray_pdf, to_s, from_s);
   copy_vec3(params.state.path_mis_origin_n, to_s, from_s);
   copy_f32(params.state.path_min_ray_pdf, to_s, from_s);
@@ -494,7 +525,6 @@ void integrator_state_move(int to_s, int from_s)
   copy_f32(params.state.ray_dP, to_s, from_s);
   copy_u16(params.state.ray_dD, to_s, from_s);
   copy_u16(params.state.ray_time, to_s, from_s);
-  copy_f32(params.state.ray_previous_dt, to_s, from_s);
 
   copy_f32(params.state.isect_t, to_s, from_s);
   copy_f32(params.state.isect_u, to_s, from_s);
@@ -503,38 +533,74 @@ void integrator_state_move(int to_s, int from_s)
   copy_i32(params.state.isect_object, to_s, from_s);
   copy_i32(params.state.isect_type, to_s, from_s);
 
-  /* Extended state fields (SSS, MNEE, volumes, passes) */
+  /* Optional feature-gated SoA blocks */
   copy_u16(params.state_ext.path_portal_bounce, to_s, from_s);
-  copy_i32(params.state_ext.path_mnee_shadow_state, to_s, from_s);
   copy_i32(params.state_ext.path_mis_ray_object, to_s, from_s);
-  copy_half3(params.state_ext.path_pass_diffuse_weight, to_s, from_s);
-  copy_half3(params.state_ext.path_pass_glossy_weight, to_s, from_s);
-  copy_half3(params.state_ext.path_denoising_feature_throughput, to_s, from_s);
-  copy_vec3(params.state_ext.subsurface_radius, to_s, from_s);
-  copy_vec3(params.state_ext.subsurface_N, to_s, from_s);
-  copy_half3(params.state_ext.subsurface_albedo, to_s, from_s);
-  copy_u16(params.state_ext.subsurface_anisotropy, to_s, from_s);
-  copy_u16(params.state_ext.shadow_link_dedicated_light_weight, to_s, from_s);
-  copy_i32(params.state_ext.shadow_link_last_isect_prim, to_s, from_s);
-  copy_i32(params.state_ext.shadow_link_last_isect_object, to_s, from_s);
-  uint vstack_sz = min(params.data_ext.integrator.volume_stack_size, 32u);
-  for (uint vi = 0u; vi < vstack_sz; ++vi) {
-    copy_i32(params.state_ext.volume_stack_object[vi], to_s, from_s);
-    copy_i32(params.state_ext.volume_stack_shader[vi], to_s, from_s);
+
+  if ((feat & KERNEL_FEATURE_LIGHT_PASSES) != 0ul) {
+    copy_half3(params.state_ext.path_pass_diffuse_weight, to_s, from_s);
+    copy_half3(params.state_ext.path_pass_glossy_weight, to_s, from_s);
+  }
+
+  if ((feat & KERNEL_FEATURE_DENOISING) != 0ul) {
+    copy_half3(params.state_ext.path_denoising_feature_throughput, to_s, from_s);
+  }
+
+  if ((feat & KERNEL_FEATURE_SUBSURFACE) != 0ul) {
+    copy_vec3(params.state_ext.subsurface_radius, to_s, from_s);
+    copy_vec3(params.state_ext.subsurface_N, to_s, from_s);
+    copy_half3(params.state_ext.subsurface_albedo, to_s, from_s);
+    copy_u16(params.state_ext.subsurface_anisotropy, to_s, from_s);
+  }
+
+  if ((feat & KERNEL_FEATURE_SHADOW_LINKING) != 0ul) {
+    copy_u16(params.state_ext.shadow_link_dedicated_light_weight, to_s, from_s);
+    copy_i32(params.state_ext.shadow_link_last_isect_prim, to_s, from_s);
+    copy_i32(params.state_ext.shadow_link_last_isect_object, to_s, from_s);
+  }
+
+  if ((feat & KERNEL_FEATURE_VOLUME) != 0ul) {
+    copy_u16(params.state.path_volume_bounce, to_s, from_s);
+    copy_u16(params.state.path_volume_bounds_bounce, to_s, from_s);
+    copy_f32(params.state.path_optical_depth, to_s, from_s);
+    copy_f32(params.state.ray_previous_dt, to_s, from_s);
+    uint vstack_sz = min(params.data_ext.integrator.volume_stack_size, 32u);
+    for (uint vi = 0u; vi < vstack_sz; ++vi) {
+      uint64_t obj_bda = params.state_ext.volume_stack_object[vi];
+      uint64_t sh_bda = params.state_ext.volume_stack_shader[vi];
+      if (obj_bda != 0ul) {
+        I32Buf(obj_bda).v[to_s] = I32Buf(obj_bda).v[from_s];
+      }
+      int sh = SHADER_NONE;
+      if (sh_bda != 0ul) {
+        sh = I32Buf(sh_bda).v[from_s];
+        I32Buf(sh_bda).v[to_s] = sh;
+      }
+      if (sh == SHADER_NONE) {
+        break;
+      }
+    }
+  }
+
+  if ((feat & KERNEL_FEATURE_MNEE) != 0ul) {
+    copy_u8(params.state.path_mnee, to_s, from_s);
+    copy_i32(params.state_ext.path_mnee_shadow_state, to_s, from_s);
+    if ((state_get_mnee(to_s) & PATH_MNEE_SAMPLED) != 0u) {
+      int slot = state_get_mnee_shadow_state(to_s);
+      if (slot >= 0 && params.state.shadow_isect_prim[2] != 0ul) {
+        I32Buf(params.state.shadow_isect_prim[2]).v[slot] = to_s;
+      }
+    }
   }
 
   state_set_queued_kernel(from_s, 0u);
-
-  if ((state_get_mnee(to_s) & PATH_MNEE_SAMPLED) != 0u) {
-    int slot = state_get_mnee_shadow_state(to_s);
-    if (slot >= 0 && params.state.shadow_isect_prim[2] != 0ul) {
-      I32Buf(params.state.shadow_isect_prim[2]).v[slot] = to_s;
-    }
-  }
 }
 
 void integrator_shadow_state_move(int to_s, int from_s)
 {
+  uint64_t feat = params.data.kernel_features;
+  uint queued_k = shadow_get_queued_kernel(from_s);
+
   copy_u32(params.state.shadow_path_render_pixel_index, to_s, from_s);
   copy_u32(params.state.shadow_path_sample, to_s, from_s);
   copy_u32(params.state.shadow_path_rng_pixel, to_s, from_s);
@@ -544,12 +610,12 @@ void integrator_shadow_state_move(int to_s, int from_s)
   copy_u16(params.state.shadow_path_diffuse_bounce, to_s, from_s);
   copy_u16(params.state.shadow_path_glossy_bounce, to_s, from_s);
   copy_u16(params.state.shadow_path_transmission_bounce, to_s, from_s);
-  copy_u16(params.state.shadow_path_volume_bounds_bounce, to_s, from_s);
-  copy_u16(params.state.shadow_path_queued_kernel, to_s, from_s);
+  shadow_set_queued_kernel(to_s, queued_k);
   copy_u8(params.state.shadow_path_visibility, to_s, from_s);
   copy_u32(params.state.shadow_path_flag, to_s, from_s);
   copy_vec3(params.state.shadow_path_throughput, to_s, from_s);
-  copy_u16(params.state.shadow_path_packed_num_hits, to_s, from_s);
+  uint packed_hits = shadow_get_packed_num_hits(from_s);
+  shadow_set_packed_num_hits(to_s, packed_hits);
   copy_u8(params.state.shadow_path_lightgroup, to_s, from_s);
   copy_f32(params.state.shadow_path_bsdf_eval_average, to_s, from_s);
 
@@ -563,28 +629,70 @@ void integrator_shadow_state_move(int to_s, int from_s)
   copy_u16(params.state.shadow_ray_time, to_s, from_s);
   copy_u16(params.state.shadow_ray_dD, to_s, from_s);
 
-  for (int i = 0; i < 4; ++i) {
-    copy_f32(params.state.shadow_isect_t[i], to_s, from_s);
-    copy_f32(params.state.shadow_isect_u[i], to_s, from_s);
-    copy_f32(params.state.shadow_isect_v[i], to_s, from_s);
-    copy_i32(params.state.shadow_isect_prim[i], to_s, from_s);
-    copy_i32(params.state.shadow_isect_object[i], to_s, from_s);
-    copy_i32(params.state.shadow_isect_type[i], to_s, from_s);
+  /* Copy only the shadow_isect slots actually live for this queued kernel. */
+  if (queued_k == DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING) {
+    for (int i = 0; i < 3; ++i) {
+      copy_f32(params.state.shadow_isect_t[i], to_s, from_s);
+      copy_f32(params.state.shadow_isect_u[i], to_s, from_s);
+      copy_f32(params.state.shadow_isect_v[i], to_s, from_s);
+      copy_i32(params.state.shadow_isect_prim[i], to_s, from_s);
+      copy_i32(params.state.shadow_isect_object[i], to_s, from_s);
+      copy_i32(params.state.shadow_isect_type[i], to_s, from_s);
+    }
+  }
+  else if (queued_k == DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW ||
+           queued_k == DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE)
+  {
+    /* Pre-intersection shadow paths only store (self_obj, self_prim) in slot 3. */
+    copy_i32(params.state.shadow_isect_object[3], to_s, from_s);
+    copy_i32(params.state.shadow_isect_prim[3], to_s, from_s);
+  }
+  else {
+    uint num_hits = min(packed_hits & 0xFFFu, 4u);
+    for (uint i = 0u; i < num_hits; ++i) {
+      copy_f32(params.state.shadow_isect_t[i], to_s, from_s);
+      copy_f32(params.state.shadow_isect_u[i], to_s, from_s);
+      copy_f32(params.state.shadow_isect_v[i], to_s, from_s);
+      copy_i32(params.state.shadow_isect_prim[i], to_s, from_s);
+      copy_i32(params.state.shadow_isect_object[i], to_s, from_s);
+      copy_i32(params.state.shadow_isect_type[i], to_s, from_s);
+    }
   }
 
   copy_u16(params.state_ext.shadow_path_portal_bounce, to_s, from_s);
-  copy_vec3(params.state_ext.shadow_path_unshadowed_throughput, to_s, from_s);
-  copy_half3(params.state_ext.shadow_path_pass_diffuse_weight, to_s, from_s);
-  copy_half3(params.state_ext.shadow_path_pass_glossy_weight, to_s, from_s);
-  uint vstack_sz = min(params.data_ext.integrator.volume_stack_size, 32u);
-  for (uint vi = 0u; vi < vstack_sz; ++vi) {
-    copy_i32(params.state_ext.shadow_volume_stack_object[vi], to_s, from_s);
-    copy_i32(params.state_ext.shadow_volume_stack_shader[vi], to_s, from_s);
+
+  if ((feat & KERNEL_FEATURE_SHADOW_CATCHER) != 0ul) {
+    copy_vec3(params.state_ext.shadow_path_unshadowed_throughput, to_s, from_s);
+  }
+
+  if ((feat & KERNEL_FEATURE_LIGHT_PASSES) != 0ul) {
+    copy_half3(params.state_ext.shadow_path_pass_diffuse_weight, to_s, from_s);
+    copy_half3(params.state_ext.shadow_path_pass_glossy_weight, to_s, from_s);
+  }
+
+  if ((feat & KERNEL_FEATURE_VOLUME) != 0ul) {
+    copy_u16(params.state.shadow_path_volume_bounds_bounce, to_s, from_s);
+    uint vstack_sz = min(params.data_ext.integrator.volume_stack_size, 32u);
+    for (uint vi = 0u; vi < vstack_sz; ++vi) {
+      uint64_t obj_bda = params.state_ext.shadow_volume_stack_object[vi];
+      uint64_t sh_bda = params.state_ext.shadow_volume_stack_shader[vi];
+      if (obj_bda != 0ul) {
+        I32Buf(obj_bda).v[to_s] = I32Buf(obj_bda).v[from_s];
+      }
+      int sh = SHADER_NONE;
+      if (sh_bda != 0ul) {
+        sh = I32Buf(sh_bda).v[from_s];
+        I32Buf(sh_bda).v[to_s] = sh;
+      }
+      if (sh == SHADER_NONE) {
+        break;
+      }
+    }
   }
 
   shadow_set_queued_kernel(from_s, 0u);
 
-  if (shadow_get_queued_kernel(to_s) == DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING &&
+  if (queued_k == DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING &&
       params.state.shadow_isect_prim[2] != 0ul)
   {
     int main_s = I32Buf(params.state.shadow_isect_prim[2]).v[to_s];
@@ -605,24 +713,40 @@ uint64_t film_pixel_base_addr(uint64_t render_buffer, uint pixel_index)
 
 void film_add_float(uint64_t pixel_base, int pass_offset, float val)
 {
-  atomicAdd(F32Buf(pixel_base + uint64_t(pass_offset) * 4ul).v[0], val);
+  if (val != 0.0) {
+    atomicAdd(F32Buf(pixel_base + uint64_t(pass_offset) * 4ul).v[0], val);
+  }
 }
 
 void film_add_vec3(uint64_t pixel_base, int pass_offset, vec3 val)
 {
   F32Buf buf = F32Buf(pixel_base + uint64_t(pass_offset) * 4ul);
-  atomicAdd(buf.v[0], val.x);
-  atomicAdd(buf.v[1], val.y);
-  atomicAdd(buf.v[2], val.z);
+  if (val.x != 0.0) {
+    atomicAdd(buf.v[0], val.x);
+  }
+  if (val.y != 0.0) {
+    atomicAdd(buf.v[1], val.y);
+  }
+  if (val.z != 0.0) {
+    atomicAdd(buf.v[2], val.z);
+  }
 }
 
 void film_add_vec4(uint64_t pixel_base, int pass_offset, vec4 val)
 {
   F32Buf buf = F32Buf(pixel_base + uint64_t(pass_offset) * 4ul);
-  atomicAdd(buf.v[0], val.x);
-  atomicAdd(buf.v[1], val.y);
-  atomicAdd(buf.v[2], val.z);
-  atomicAdd(buf.v[3], val.w);
+  if (val.x != 0.0) {
+    atomicAdd(buf.v[0], val.x);
+  }
+  if (val.y != 0.0) {
+    atomicAdd(buf.v[1], val.y);
+  }
+  if (val.z != 0.0) {
+    atomicAdd(buf.v[2], val.z);
+  }
+  if (val.w != 0.0) {
+    atomicAdd(buf.v[3], val.w);
+  }
 }
 
 vec3 film_clamp_light(vec3 L, int bounce)
@@ -640,7 +764,7 @@ vec3 film_clamp_light(vec3 L, int bounce)
 void film_write_adaptive_buffer(uint64_t pixel_base, uint sample_idx, vec3 contribution)
 {
   int aux_off = params.data.film.pass_adaptive_aux_buffer;
-  if (aux_off == PASS_UNUSED) {
+  if (aux_off == PASS_UNUSED || is_zero_v3(contribution)) {
     return;
   }
   if (sample_is_class_A(sample_idx)) {
@@ -677,7 +801,7 @@ void film_write_combined(uint64_t render_buffer,
                          uint sample_idx,
                          vec3 contribution)
 {
-  if (render_buffer == 0ul) {
+  if (render_buffer == 0ul || is_zero_v3(contribution)) {
     return;
   }
   uint64_t pixel_base = film_pixel_base_addr(render_buffer, pixel_index);
@@ -695,7 +819,7 @@ void film_write_combined_transparent(uint64_t render_buffer,
                                      vec3 contribution,
                                      float transparent)
 {
-  if (render_buffer == 0ul) {
+  if (render_buffer == 0ul || (is_zero_v3(contribution) && transparent == 0.0)) {
     return;
   }
   uint64_t pixel_base = film_pixel_base_addr(render_buffer, pixel_index);
@@ -709,7 +833,7 @@ void film_write_combined_transparent(uint64_t render_buffer,
 
 void film_write_transparent(uint64_t render_buffer, uint pixel_index, float transparent)
 {
-  if (render_buffer == 0ul) {
+  if (render_buffer == 0ul || transparent == 0.0) {
     return;
   }
   uint64_t pixel_base = film_pixel_base_addr(render_buffer, pixel_index);

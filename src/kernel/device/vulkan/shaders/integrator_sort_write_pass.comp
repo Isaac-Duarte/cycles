@@ -1,0 +1,94 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#version 460
+
+#include "state.glsl"
+
+/* Matches GPU_PARALLEL_SORT_BLOCK_SIZE (1024) in src/kernel/device/gpu/block_sizes.h */
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+
+const uint SORT_MAX_LOCAL_SHADERS = 4096u;
+shared int s_local_offset[SORT_MAX_LOCAL_SHADERS];
+shared int s_partition_offset;
+
+void main()
+{
+  int num_states_i = arg_int(0);
+  int partition_size_i = arg_int(1);
+  int num_states_limit = arg_int(2);
+  uint64_t indices_ptr = arg_ptr(3);
+  uint queued_kernel = arg_uint(4);
+
+  uint max_shaders = uint(params.data.max_shaders);
+  if (max_shaders == 0u || indices_ptr == 0ul || params.state.sort_partition_key_offsets == 0ul) {
+    return;
+  }
+
+  uint num_states = uint(max(num_states_i, 0));
+  uint partition_size = uint(max(partition_size_i, 0));
+  uint local_id = gl_LocalInvocationID.x;
+  uint local_size = gl_WorkGroupSize.x;
+  uint grid_id = gl_WorkGroupID.x;
+
+  I32Buf partition_key_offsets = I32Buf(params.state.sort_partition_key_offsets);
+
+  /* Compute this partition's global base offset once per workgroup. */
+  if (local_id == 0u) {
+    int part_off = 0;
+    for (uint i = 0u; i < grid_id; ++i) {
+      part_off += partition_key_offsets.v[max_shaders + i * (max_shaders + 1u)];
+    }
+    s_partition_offset = part_off;
+  }
+  barrier();
+
+  int partition_offset = s_partition_offset;
+  uint part_base = grid_id * (max_shaders + 1u);
+  uint partition_start = partition_size * grid_id;
+  uint partition_end = min(num_states, partition_start + partition_size);
+
+  U16Buf d_queued_kernel = U16Buf(params.state.path_queued_kernel);
+  U32Buf d_shader_sort_key = U32Buf(params.state.path_shader_sort_key);
+  I32Buf indices = I32Buf(indices_ptr);
+
+  if (max_shaders <= SORT_MAX_LOCAL_SHADERS) {
+    for (uint i = local_id; i < max_shaders; i += local_size) {
+      s_local_offset[i] = partition_key_offsets.v[part_base + i] + partition_offset;
+    }
+    barrier();
+
+    for (uint state_index = partition_start + local_id; state_index < partition_end;
+         state_index += local_size)
+    {
+      if (uint(d_queued_kernel.v[state_index]) == queued_kernel) {
+        uint key = d_shader_sort_key.v[state_index] % max_shaders;
+        int out_index = atomicAdd(s_local_offset[key], 1);
+        if (out_index < num_states_limit) {
+          indices.v[out_index] = int(state_index);
+        }
+      }
+    }
+  }
+  else {
+    /* Fallback for > 4096 shaders: slots 0..max_shaders-1 are private to this workgroup
+     * (other workgroups only read the partition total at slot max_shaders). */
+    for (uint i = local_id; i < max_shaders; i += local_size) {
+      partition_key_offsets.v[part_base + i] += partition_offset;
+    }
+    barrier();
+
+    for (uint state_index = partition_start + local_id; state_index < partition_end;
+         state_index += local_size)
+    {
+      if (uint(d_queued_kernel.v[state_index]) == queued_kernel) {
+        uint key = d_shader_sort_key.v[state_index] % max_shaders;
+        int out_index = atomicAdd(partition_key_offsets.v[part_base + key], 1);
+        if (out_index < num_states_limit) {
+          indices.v[out_index] = int(state_index);
+        }
+      }
+    }
+  }
+}

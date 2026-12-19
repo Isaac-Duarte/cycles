@@ -593,19 +593,21 @@ vec3 mnee_eval_bsdf_contribution(VkClosure sc, vec3 wi, vec3 wo)
   }
 
   float alpha2 = sc.roughness * sc.alpha_y;
-  bool is_beckmann = (sc.type == VK_BSDF_GLASS_BECKMANN || sc.type == VK_BSDF_REFRACTION_BECKMANN);
+  uint sc_type = closure_get_type(sc);
+  uint sc_fresnel = closure_get_fresnel_type(sc);
+  bool is_beckmann = (sc_type == VK_BSDF_GLASS_BECKMANN || sc_type == VK_BSDF_REFRACTION_BECKMANN);
   float G = 1.0 / (1.0 + mnee_lambda(is_beckmann, alpha2, cosNI) +
                    mnee_lambda(is_beckmann, alpha2, cosNO));
 
   vec3 trans_w = vec3(1.0);
-  if (sc.fresnel_type == VK_FRESNEL_GEN_SCHLICK) {
+  if (sc_fresnel == VK_FRESNEL_GEN_SCHLICK) {
     float F_d = mnee_fresnel_dielectric(cosHI, sc.ior);
     float F0_ior = F0_from_ior(sc.ior);
     float s = saturatef(inverse_lerp(F0_ior, 1.0, F_d));
     vec3 F_col = mix(sc.color, vec3(1.0), s);
     trans_w = (vec3(1.0) - F_col) * sc.f90_or_b;
   }
-  else if (sc.fresnel_type == VK_FRESNEL_DIELECTRIC) {
+  else if (sc_fresnel == VK_FRESNEL_DIELECTRIC) {
     float F = mnee_fresnel_dielectric(cosHI, sc.ior);
     trans_w = vec3(1.0 - F);
   }
@@ -861,7 +863,7 @@ void main()
             bool found_ref = false;
             VkClosure sc_ref;
             for (int ci = 0; ci < g_svm_num_closures; ++ci) {
-              uint ct = g_svm_closures[ci].type;
+              uint ct = closure_get_type(g_svm_closures[ci]);
               if (ct == VK_BSDF_GLASS_GGX || ct == VK_BSDF_GLASS_BECKMANN ||
                   ct == VK_BSDF_REFRACTION_GGX || ct == VK_BSDF_REFRACTION_BECKMANN)
               {
@@ -881,8 +883,11 @@ void main()
               if (sc_ref.roughness > 0.0 && sc_ref.alpha_y > 0.0) {
                 vec2 bsdf_uv = path_rng_2D(
                     rng_pixel, sample_idx, rng_offset + uint(PRNG_SURFACE_BSDF));
-                h = mnee_sample_bsdf_dh(
-                    sc_ref.type, sc_ref.roughness, sc_ref.alpha_y, bsdf_uv.x, bsdf_uv.y);
+                h = mnee_sample_bsdf_dh(closure_get_type(sc_ref),
+                                        sc_ref.roughness,
+                                        sc_ref.alpha_y,
+                                        bsdf_uv.x,
+                                        bsdf_uv.y);
               }
               mnee_setup_manifold_vertex_geom(g_mnee_v[vertex_count].g, eta, h, pisect);
               g_mnee_v[vertex_count].a = vec4(0.0);

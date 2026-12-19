@@ -210,14 +210,11 @@ const uint VK_FRESNEL_DIELECTRIC = 1u;
 const uint VK_FRESNEL_GEN_SCHLICK = 2u;
 const uint VK_FRESNEL_F82 = 3u;
 
-const int VK_MAX_CLOSURES = 8;
-
 struct VkClosure {
-  uint type;
-  uint fresnel_type;
+  uint type_fresnel; /* low 16 bits: VK_BSDF_* type; high 16 bits: fresnel/sss type */
   vec3 weight;
   vec3 color;     /* Oren-Nayar albedo / F0 / reflection tint */
-  vec3 f90_or_b;  /* F90 / F82 B term / transmission tint for glass */
+  vec3 f90_or_b;  /* F90 / F82 B term / transmission tint for glass / BSSRDF radius */
   vec3 N;
   vec3 T;         /* Tangent (anisotropic microfacet or sheen LTC) */
   float roughness; /* raw roughness for Oren-Nayar / alpha_x for Microfacet / transformA for Sheen */
@@ -225,6 +222,15 @@ struct VkClosure {
   float ior;
   float sample_weight;
 };
+
+uint closure_get_type(VkClosure sc)
+{
+  return sc.type_fresnel & 0xFFFFu;
+}
+uint closure_get_fresnel_type(VkClosure sc)
+{
+  return sc.type_fresnel >> 16u;
+}
 
 struct VkShaderData {
   vec3 P;
@@ -252,7 +258,7 @@ vec3 g_svm_transparent_weight;
 bool g_svm_has_holdout;
 #ifndef SVM_NO_SURFACE_BSDF
 int g_svm_num_closures;
-VkClosure g_svm_closures[VK_MAX_CLOSURES];
+VkClosure g_svm_closures[SPEC_MAX_CLOSURES];
 #endif
 
 /* --------------------------------------------------------------------
@@ -1133,10 +1139,9 @@ void svm_add_closure_ext(uint type,
   if (reduce_max_v3(weight) <= 1e-5 || sample_weight <= 1e-6) {
     return;
   }
-  if (g_svm_num_closures < VK_MAX_CLOSURES) {
+  if (g_svm_num_closures < int(SPEC_MAX_CLOSURES)) {
     int idx = g_svm_num_closures++;
-    g_svm_closures[idx].type = type;
-    g_svm_closures[idx].fresnel_type = fresnel_type;
+    g_svm_closures[idx].type_fresnel = (type & 0xFFFFu) | ((fresnel_type & 0xFFFFu) << 16u);
     g_svm_closures[idx].weight = weight;
     g_svm_closures[idx].color = color;
     g_svm_closures[idx].f90_or_b = f90_or_b;

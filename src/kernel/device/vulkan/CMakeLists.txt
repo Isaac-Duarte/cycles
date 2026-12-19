@@ -168,6 +168,8 @@ set(VULKAN_COMPUTE_SHADERS
   integrator_queued_shadow_paths_array
   integrator_active_paths_array
   integrator_sorted_paths_array
+  integrator_sort_bucket_pass
+  integrator_sort_write_pass
   integrator_terminated_paths_array
   integrator_terminated_shadow_paths_array
   integrator_compact_paths_array

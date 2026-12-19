@@ -220,6 +220,14 @@ const int PRNG_SURFACE_BSDF = 3;
 const int PRNG_BOUNCE_NUM = 16;
 
 /* Kernel features (src/kernel/features.h) */
+const uint64_t KERNEL_FEATURE_SUBSURFACE = (uint64_t(1) << 17);
+const uint64_t KERNEL_FEATURE_VOLUME = (uint64_t(1) << 18);
+const uint64_t KERNEL_FEATURE_TRANSPARENT = (uint64_t(1) << 19);
+const uint64_t KERNEL_FEATURE_SHADOW_CATCHER = (uint64_t(1) << 20);
+const uint64_t KERNEL_FEATURE_LIGHT_PASSES = (uint64_t(1) << 21);
+const uint64_t KERNEL_FEATURE_MNEE = (uint64_t(1) << 24);
+const uint64_t KERNEL_FEATURE_SHADOW_LINKING = (uint64_t(1) << 29);
+const uint64_t KERNEL_FEATURE_DENOISING = (uint64_t(1) << 30);
 const uint64_t KERNEL_FEATURE_LIGHT_TREE = (uint64_t(1) << 31);
 
 /* --------------------------------------------------------------------
@@ -229,6 +237,7 @@ const uint64_t KERNEL_FEATURE_LIGHT_TREE = (uint64_t(1) << 31);
 layout(constant_id = 0) const uint SPEC_USE_HWRT = 1u;
 layout(constant_id = 1) const uint SPEC_SVM_STACK_SIZE = 32u;
 layout(constant_id = 2) const uint SPEC_SVM_FEATURES = 0xFFFFFFFFu;
+layout(constant_id = 3) const uint SPEC_MAX_CLOSURES = 4u;
 
 const uint SVM_FEAT_PRINCIPLED = (1u << 0u);
 const uint SVM_FEAT_NOISE_PROCEDURAL = (1u << 1u);
