@@ -150,18 +150,30 @@ const uint CLOSURE_BSSRDF_RANDOM_WALK_LEGACY_ID = 33u;
 const uint CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID = 34u;
 const uint CLOSURE_BSDF_PRINCIPLED_ID = 43u;
 
-/* Attribute constants (src/kernel/types.h) */
+/* Attribute constants (src/kernel/types.h & src/kernel/svm/types.h) */
 const int ATTR_STD_NONE = 0;
 const int ATTR_STD_UV = 5;
 const int ATTR_STD_GENERATED = 11;
 const int ATTR_STD_POSITION_UNDISPLACED = 14;
 const uint ATTR_ELEMENT_NONE = 0u;
+const uint ATTR_ELEMENT_OBJECT = (1u << 0u);
+const uint ATTR_ELEMENT_MESH = (1u << 1u);
 const uint ATTR_ELEMENT_FACE = (1u << 2u);
 const uint ATTR_ELEMENT_VERTEX = (1u << 3u);
 const uint ATTR_ELEMENT_CORNER = (1u << 4u);
+const uint ATTR_ELEMENT_IS_NORMAL = (1u << 9u);
+const uint ATTR_ELEMENT_IS_BYTE = (1u << 10u);
 const uint NODE_ATTR_FLOAT = 0u;
 const uint NODE_ATTR_FLOAT2 = 1u;
 const uint NODE_ATTR_FLOAT3 = 2u;
+const uint NODE_ATTR_FLOAT4 = 3u;
+const uint NODE_ATTR_RGBA = 4u;
+const uint NODE_ATTR_MATRIX = 5u;
+const uint NODE_ATTR_QUATERNION = 6u;
+const uint NODE_ATTR_SPHERICAL_HARMONICS_REST = 7u;
+const uint NODE_ATTR_OUTPUT_FLOAT3 = 0u;
+const uint NODE_ATTR_OUTPUT_FLOAT = 1u;
+const uint NODE_ATTR_OUTPUT_FLOAT_ALPHA = 2u;
 
 const uint NODE_BUMP_OFFSET_CENTER = 0u;
 const uint NODE_BUMP_OFFSET_DX = 1u;
@@ -511,9 +523,28 @@ vec3 maybe_ensure_valid_specular_reflection(VkShaderData sd, vec3 N)
   return ensure_valid_specular_reflection(sd.Ng, sd.wi, N);
 }
 
-bool find_triangle_attribute(int obj, int prim, float su, float sv, int attr_id, out vec3 val)
+vec4 vk_fetch_attr_uchar4(int offset)
 {
-  val = vec3(0.0);
+  uint packed = U32Buf(params.arrays.attributes_uchar4).v[offset];
+  vec4 rec709 = color_srgb_to_linear_v4(unpackUnorm4x8(packed));
+  vec3 rgb = (params.data.film.is_rec709 != 0) ?
+                 rec709.xyz :
+                 vec3(dot(params.data_ext.film.rec709_to_r.xyz, rec709.xyz),
+                      dot(params.data_ext.film.rec709_to_g.xyz, rec709.xyz),
+                      dot(params.data_ext.film.rec709_to_b.xyz, rec709.xyz));
+  return vec4(rgb, rec709.w);
+}
+
+bool find_triangle_attribute_ex(int obj,
+                                int prim,
+                                float su,
+                                float sv,
+                                int attr_id,
+                                out vec4 val,
+                                out uint out_atype)
+{
+  val = vec4(0.0, 0.0, 0.0, 1.0);
+  out_atype = NODE_ATTR_FLOAT3;
   if (obj == OBJECT_NONE || params.arrays.attributes_map == 0ul) {
     return false;
   }
@@ -542,52 +573,112 @@ bool find_triangle_attribute(int obj, int prim, float su, float sv, int attr_id,
   uint elem = uint(entry.element);
   uint atype = uint(entry.type);
   int base = entry.offset;
+  out_atype = atype;
+
+  if (atype == NODE_ATTR_SPHERICAL_HARMONICS_REST) {
+    val = vec4(0.0, 0.0, 0.0, 1.0);
+    return true;
+  }
 
   int i0 = 0, i1 = 0, i2 = 0;
   bool is_tri_interp = false;
-  if ((elem & ATTR_ELEMENT_VERTEX) != 0u && prim != PRIM_NONE) {
+  if ((elem & (ATTR_ELEMENT_OBJECT | ATTR_ELEMENT_MESH)) != 0u) {
+    i0 = 0;
+  }
+  else if (prim == PRIM_NONE) {
+    return false;
+  }
+  else if ((elem & ATTR_ELEMENT_VERTEX) != 0u) {
     uvec3 vidx = Uvec3Buf(params.arrays.tri_vindex).v[prim];
     i0 = int(vidx.x);
     i1 = int(vidx.y);
     i2 = int(vidx.z);
     is_tri_interp = true;
   }
-  else if ((elem & ATTR_ELEMENT_CORNER) != 0u && prim != PRIM_NONE) {
+  else if ((elem & ATTR_ELEMENT_CORNER) != 0u) {
     i0 = prim * 3 + 0;
     i1 = prim * 3 + 1;
     i2 = prim * 3 + 2;
     is_tri_interp = true;
   }
+  else if ((elem & ATTR_ELEMENT_FACE) != 0u) {
+    i0 = prim;
+  }
+  else {
+    return false;
+  }
 
   float w = 1.0 - su - sv;
-  if (atype == NODE_ATTR_FLOAT3 && params.arrays.attributes_float3 != 0ul) {
-    Vec3Buf buf = Vec3Buf(params.arrays.attributes_float3);
-    if (is_tri_interp) {
-      val = w * buf.v[base + i0] + su * buf.v[base + i1] + sv * buf.v[base + i2];
+  if (atype == NODE_ATTR_FLOAT4 || atype == NODE_ATTR_RGBA) {
+    if ((elem & ATTR_ELEMENT_IS_BYTE) != 0u) {
+      if (params.arrays.attributes_uchar4 != 0ul) {
+        val = is_tri_interp ?
+                  (w * vk_fetch_attr_uchar4(base + i0) + su * vk_fetch_attr_uchar4(base + i1) +
+                   sv * vk_fetch_attr_uchar4(base + i2)) :
+                  vk_fetch_attr_uchar4(base + i0);
+        return true;
+      }
+    }
+    else if (params.arrays.attributes_float4 != 0ul) {
+      Vec4Buf buf = Vec4Buf(params.arrays.attributes_float4);
+      val = is_tri_interp ? (w * buf.v[base + i0] + su * buf.v[base + i1] + sv * buf.v[base + i2]) :
+                            buf.v[base + i0];
       return true;
     }
-    else if ((elem & ATTR_ELEMENT_FACE) != 0u && prim != PRIM_NONE) {
-      val = buf.v[base + prim];
+  }
+  else if (atype == NODE_ATTR_FLOAT3) {
+    if ((elem & ATTR_ELEMENT_IS_NORMAL) != 0u) {
+      if (params.arrays.attributes_normal != 0ul) {
+        U32Buf buf = U32Buf(params.arrays.attributes_normal);
+        vec3 v3 = is_tri_interp ? (w * decode_packed_normal(buf.v[base + i0]) +
+                                   su * decode_packed_normal(buf.v[base + i1]) +
+                                   sv * decode_packed_normal(buf.v[base + i2])) :
+                                  decode_packed_normal(buf.v[base + i0]);
+        val = vec4(v3, 1.0);
+        return true;
+      }
+    }
+    else if (params.arrays.attributes_float3 != 0ul) {
+      Vec3Buf buf = Vec3Buf(params.arrays.attributes_float3);
+      vec3 v3 = is_tri_interp ?
+                    (w * buf.v[base + i0] + su * buf.v[base + i1] + sv * buf.v[base + i2]) :
+                    buf.v[base + i0];
+      val = vec4(v3, 1.0);
       return true;
     }
   }
   else if (atype == NODE_ATTR_FLOAT2 && params.arrays.attributes_float2 != 0ul) {
     Vec2Buf buf = Vec2Buf(params.arrays.attributes_float2);
-    if (is_tri_interp) {
-      vec2 v2 = w * buf.v[base + i0] + su * buf.v[base + i1] + sv * buf.v[base + i2];
-      val = vec3(v2, 0.0);
-      return true;
-    }
+    vec2 v2 = is_tri_interp ?
+                  (w * buf.v[base + i0] + su * buf.v[base + i1] + sv * buf.v[base + i2]) :
+                  buf.v[base + i0];
+    val = vec4(v2, 0.0, 1.0);
+    return true;
   }
   else if (atype == NODE_ATTR_FLOAT && params.arrays.attributes_float != 0ul) {
     F32Buf buf = F32Buf(params.arrays.attributes_float);
-    if (is_tri_interp) {
-      float f = w * buf.v[base + i0] + su * buf.v[base + i1] + sv * buf.v[base + i2];
-      val = vec3(f);
-      return true;
-    }
+    float f = is_tri_interp ?
+                  (w * buf.v[base + i0] + su * buf.v[base + i1] + sv * buf.v[base + i2]) :
+                  buf.v[base + i0];
+    val = vec4(f, f, f, 1.0);
+    return true;
+  }
+  else if (atype == NODE_ATTR_QUATERNION && params.arrays.attributes_quaternion != 0ul) {
+    Vec4Buf buf = Vec4Buf(params.arrays.attributes_quaternion);
+    val = is_tri_interp ? (w * buf.v[base + i0] + su * buf.v[base + i1] + sv * buf.v[base + i2]) :
+                          buf.v[base + i0];
+    return true;
   }
   return false;
+}
+
+bool find_triangle_attribute(int obj, int prim, float su, float sv, int attr_id, out vec3 val)
+{
+  vec4 v4;
+  uint atype;
+  bool found = find_triangle_attribute_ex(obj, prim, su, sv, attr_id, v4, atype);
+  val = v4.xyz;
+  return found;
 }
 
 /* --------------------------------------------------------------------
@@ -2762,24 +2853,29 @@ void svm_eval_surface(inout VkShaderData sd, uint path_visibility, uint path_fla
         }
       }
 
-      vec3 aval;
-      bool found = find_triangle_attribute(sd.object, sd.prim, su, sv, attr_id, aval);
+      vec4 aval;
+      uint atype;
+      bool found = find_triangle_attribute_ex(sd.object, sd.prim, su, sv, attr_id, aval, atype);
       if (!found) {
         if (attr_id == ATTR_STD_GENERATED) {
-          aval = object_inverse_pos(sd.object, P_eval);
-        }
-        else if (out_type == 2u) {
-          aval = vec3(missing_a);
+          aval = vec4(object_inverse_pos(sd.object, P_eval), 1.0);
         }
         else {
-          aval = missing;
+          aval = vec4(missing, missing_a);
         }
+        atype = NODE_ATTR_FLOAT3;
       }
-      if (out_type == 0u) {
-        svm_stack_set3(out_off, aval);
+      if (out_type == NODE_ATTR_OUTPUT_FLOAT3) {
+        svm_stack_set3(out_off, aval.xyz);
+      }
+      else if (out_type == NODE_ATTR_OUTPUT_FLOAT_ALPHA) {
+        svm_stack_set(out_off, aval.w);
+      }
+      else if (atype == NODE_ATTR_FLOAT2) {
+        svm_stack_set(out_off, aval.x);
       }
       else {
-        svm_stack_set(out_off, average_v3(aval));
+        svm_stack_set(out_off, average_v3(aval.xyz));
       }
       break;
     }

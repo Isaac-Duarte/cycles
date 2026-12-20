@@ -15,6 +15,19 @@ const uint DISP_SPACE_WORLD = 2u;
 const uint DISP_ATTR_FACE = (1u << 2u);
 const uint DISP_ATTR_VERTEX = (1u << 3u);
 const uint DISP_ATTR_CORNER = (1u << 4u);
+const uint DISP_ATTR_IS_BYTE = (1u << 10u);
+
+vec4 disp_fetch_attr_uchar4(int offset)
+{
+  uint packed = U32Buf(params.arrays.attributes_uchar4).v[offset];
+  vec4 rec709 = color_srgb_to_linear_v4(unpackUnorm4x8(packed));
+  vec3 rgb = (params.data.film.is_rec709 != 0) ?
+                 rec709.xyz :
+                 vec3(dot(params.data_ext.film.rec709_to_r.xyz, rec709.xyz),
+                      dot(params.data_ext.film.rec709_to_g.xyz, rec709.xyz),
+                      dot(params.data_ext.film.rec709_to_b.xyz, rec709.xyz));
+  return vec4(rgb, rec709.w);
+}
 
 vec3 disp_object_dir(int obj, vec3 D)
 {
@@ -96,13 +109,23 @@ bool disp_find_tri_attr(int obj, int prim, float su, float sv, int attr_id, out 
     out_val = vec4(f, 1.0);
     return true;
   }
-  else if ((atype == VATTR_NODE_FLOAT4 || atype == VATTR_NODE_RGBA) &&
-           params.arrays.attributes_float4 != 0ul)
-  {
-    Vec4Buf b = Vec4Buf(params.arrays.attributes_float4);
-    out_val = is_tri ? (w * b.v[base + i0] + su * b.v[base + i1] + sv * b.v[base + i2]) :
-                       b.v[base + i0];
-    return true;
+  else if (atype == VATTR_NODE_FLOAT4 || atype == VATTR_NODE_RGBA) {
+    if ((elem & DISP_ATTR_IS_BYTE) != 0u) {
+      if (params.arrays.attributes_uchar4 != 0ul) {
+        out_val = is_tri ?
+                      (w * disp_fetch_attr_uchar4(base + i0) +
+                       su * disp_fetch_attr_uchar4(base + i1) +
+                       sv * disp_fetch_attr_uchar4(base + i2)) :
+                      disp_fetch_attr_uchar4(base + i0);
+        return true;
+      }
+    }
+    else if (params.arrays.attributes_float4 != 0ul) {
+      Vec4Buf b = Vec4Buf(params.arrays.attributes_float4);
+      out_val = is_tri ? (w * b.v[base + i0] + su * b.v[base + i1] + sv * b.v[base + i2]) :
+                         b.v[base + i0];
+      return true;
+    }
   }
   return false;
 }
